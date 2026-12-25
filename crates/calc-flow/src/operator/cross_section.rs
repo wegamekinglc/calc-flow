@@ -642,14 +642,13 @@ impl CrossSectionOperator {
             && table.schema().field(partition.index).data_type() == &DataType::Utf8
             && let Some(record) = columnar::ordered_record_batch(table.batches(), &self.compiled)
         {
-            return columnar::build_partitioned(
+            return columnar::build_partitioned_batch(
                 record,
                 partition.index,
                 &self.compiled,
                 self.output_schema(),
                 &self.name,
-            )
-            .map(|r| vec![r]);
+            );
         }
         let rows = read_rows(table, &self.compiled, &self.name)?;
         let groups = self.assemble(rows, &self.name)?;

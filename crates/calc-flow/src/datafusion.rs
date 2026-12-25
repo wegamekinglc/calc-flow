@@ -954,6 +954,24 @@ impl DataFusionRuntime {
         self.metrics.lock().clone()
     }
 
+    pub(crate) fn metrics_len(&self) -> usize {
+        self.metrics.lock().len()
+    }
+
+    pub(crate) fn reorder_metrics_since(&self, start: usize, wave_order: &[&str]) {
+        let mut guard = self.metrics.lock();
+        if start >= guard.len() {
+            return;
+        }
+        guard[start..].sort_by_key(|metric| {
+            let id = metric.node_id.as_deref();
+            wave_order
+                .iter()
+                .position(|&name| Some(name) == id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
     }

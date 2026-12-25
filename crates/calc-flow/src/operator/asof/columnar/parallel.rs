@@ -330,6 +330,69 @@ fn run_take_task(task: TakeTask, lease: &MorselLease) -> Result<ArrayRef> {
     Ok(result)
 }
 
+pub(super) enum ColumnMaterializeWork {
+    Take {
+        column: ArrayRef,
+        indices: UInt32Array,
+    },
+    Interleave {
+        arrays: Vec<ArrayRef>,
+        positions: Arc<Vec<(usize, usize)>>,
+    },
+}
+
+fn run_interleave_work(arrays: &[ArrayRef], positions: &[(usize, usize)]) -> Result<ArrayRef> {
+    if let Some(taken) = try_single_source_take(arrays, positions) {
+        return taken;
+    }
+    let refs = arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    interleave(&refs, positions).map_err(|error| arrow_error(&error))
+}
+
+fn run_column_materialize(work: ColumnMaterializeWork, lease: &MorselLease) -> Result<ArrayRef> {
+    lease.check()?;
+    let result = match work {
+        ColumnMaterializeWork::Take { column, indices } => {
+            take(column.as_ref(), &indices, None).map_err(|error| arrow_error(&error))?
+        }
+        ColumnMaterializeWork::Interleave { arrays, positions } => {
+            run_interleave_work(&arrays, &positions)?
+        }
+    };
+    lease.check()?;
+    Ok(result)
+}
+
+pub(super) async fn materialize_columns_parallel(
+    name: &str,
+    tasks: Vec<(usize, ColumnMaterializeWork, usize)>,
+    rows: usize,
+    context: &dyn KernelContext,
+) -> Result<Option<Vec<(usize, ArrayRef)>>> {
+    if tasks.len() < 2 {
+        return Ok(None);
+    }
+    let Some((job, task_id, lanes)) = parallel_lanes(context, rows) else {
+        return Ok(None);
+    };
+    let runner = ManagedMorselRunner::new(job, Some(lanes))?;
+    let futures = tasks.into_iter().map(|(ordinal, work, row_bytes)| {
+        let cost = MorselCost {
+            rows,
+            scratch_bytes: 4_096,
+            output_bytes: rows.saturating_mul(row_bytes),
+        };
+        let runner_fut = runner.execute(
+            name,
+            task_id,
+            ManagedMorsel::new(work, cost, run_column_materialize),
+            |error| admission_error(name, error),
+        );
+        async move { runner_fut.await.map(|array| (ordinal, array)) }
+    });
+    try_join_all(futures).await.map(Some)
+}
+
 pub(super) async fn take_column_parallel(
     name: &str,
     column: &ArrayRef,

@@ -55,6 +55,7 @@ const WINDOW_SEGMENT_LAYOUT_VERSION: u32 = 2;
 const MAX_GROUP_KEY_BYTES: usize = 65_536;
 const MAX_WINDOW_DELTA_SEGMENTS: usize = 32;
 
+mod batch_parallel;
 #[path = "window/kernels.rs"]
 mod kernels;
 mod keys;
@@ -789,6 +790,13 @@ impl<'a> BatchScratch<'a> {
         }
     }
 
+    fn intern_empty_group(&mut self) -> usize {
+        if self.group_keys.is_empty() {
+            self.group_keys.push(Arc::from([]));
+        }
+        0
+    }
+
     /// Borrow single string keys directly from Arrow. Canonical keys are
     /// created only for a distinct batch group. Repeated integer and
     /// string keys can reuse a verified group index without hashing.
@@ -846,6 +854,38 @@ impl<'a> BatchScratch<'a> {
             self.group_ids.insert(key, group);
         }
         Ok(group)
+    }
+
+    fn into_sorted_entries(mut self) -> Vec<(WindowKey, AccumulatorRow)> {
+        let ranks = group_ranks(&self.group_keys);
+        let mut order = self
+            .entries
+            .iter()
+            .zip(&self.origins)
+            .enumerate()
+            .map(|(index, ((key, _), origin))| (key.start, ranks[origin.group], index))
+            .collect::<Vec<_>>();
+        order.sort_unstable();
+        let mut entries = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        order
+            .into_iter()
+            .map(|(_, _, index)| {
+                let (key, mut row) = entries[index]
+                    .take()
+                    .expect("every scratch entry moves once");
+                if !self.columns.is_empty() {
+                    row.aggregates = self
+                        .columns
+                        .iter_mut()
+                        .map(|column| column.take(index))
+                        .collect();
+                }
+                (key, row)
+            })
+            .collect()
     }
 
     /// Orders entries by window start and the byte rank of their group key,
@@ -1355,6 +1395,97 @@ impl WindowAggregateOperator {
                 run: None,
             },
         )
+    }
+
+    fn prepare_finite_rowwise_entries(
+        &self,
+        batch: &Batch,
+        context: &WindowInputContext<'_>,
+    ) -> Result<Vec<(WindowKey, AccumulatorRow)>> {
+        let table = batch.table_payload()?;
+        let mut scratch = self.new_scratch();
+        for record in table.batches() {
+            context.check_cancelled()?;
+            let columns =
+                RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
+            for row in 0..record.num_rows() {
+                self.prepare_row(&columns, row, context, &mut scratch)?;
+            }
+        }
+        Ok(scratch.into_sorted_entries())
+    }
+
+    fn try_finite_periodic_sum(
+        &self,
+        columns: &RecordColumns<'_>,
+        layout: Option<&partitioned::Utf8Tiles<'_>>,
+        single_batch: bool,
+        context: &WindowInputContext<'_>,
+    ) -> Result<Option<Vec<(WindowKey, AccumulatorRow)>>> {
+        if !single_batch {
+            return Ok(None);
+        }
+        let Some(layout) = layout else {
+            return Ok(None);
+        };
+        Ok(self
+            .periodic_sum(columns, layout, context)?
+            .map(|update| update.accumulators.into_iter().collect()))
+    }
+
+    fn prepare_finite_columnar_record<'a>(
+        &'a self,
+        record: &'a RecordBatch,
+        single_batch: bool,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+    ) -> Result<Option<Vec<(WindowKey, AccumulatorRow)>>> {
+        context.check_cancelled()?;
+        let columns =
+            RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
+        let layout = group_tile_layout(&columns, self.compiled.geometry.overlap);
+        if let Some(entries) =
+            self.try_finite_periodic_sum(&columns, layout.as_ref(), single_batch, context)?
+        {
+            return Ok(Some(entries));
+        }
+        let mut pairs = std::mem::take(&mut scratch.pairs);
+        pairs.clear();
+        pairs.reserve(record.num_rows());
+        self.prepare_record_slots(&columns, layout.as_ref(), context, scratch, &mut pairs)?;
+        Self::update_record_slots(scratch, &columns, &pairs, context.operator_id())?;
+        scratch.pairs = pairs;
+        Ok(None)
+    }
+
+    fn prepare_finite_columnar_entries(
+        &self,
+        batch: &Batch,
+        context: &WindowInputContext<'_>,
+    ) -> Result<Vec<(WindowKey, AccumulatorRow)>> {
+        let table = batch.table_payload()?;
+        let single_batch = table.batches().len() == 1;
+        let mut scratch = self.new_columnar_scratch();
+        for record in table.batches() {
+            if let Some(entries) =
+                self.prepare_finite_columnar_record(record, single_batch, context, &mut scratch)?
+            {
+                return Ok(entries);
+            }
+        }
+        Ok(scratch.into_sorted_entries())
+    }
+
+    fn prepare_finite_serial_entries(
+        &self,
+        batch: &Batch,
+        context: &WindowInputContext<'_>,
+    ) -> Result<Vec<(WindowKey, AccumulatorRow)>> {
+        if self.use_rowwise_kernel() {
+            return self.prepare_finite_rowwise_entries(batch, context);
+        }
+        self.prepare_finite_columnar_entries(batch, context)
+            .or_else(|_| self.prepare_finite_rowwise_entries(batch, context))
     }
 
     fn prepare_window_input(
@@ -2164,7 +2295,8 @@ impl super::BatchOperator for WindowAggregateOperator {
             self.spec.clone(),
         )?;
         fresh.state_budget = self.state_budget;
-        let update = fresh.prepare_window_input(
+        let entries = batch_parallel::prepare_finite_entries(
+            &fresh,
             batch,
             &WindowInputContext {
                 operator_id: &self.name,
@@ -2172,8 +2304,8 @@ impl super::BatchOperator for WindowAggregateOperator {
                 run: Some(context.run),
             },
         )?;
-        let record = build_output_record(
-            &update.accumulators,
+        let record = build_output_record_slice(
+            &entries,
             &self.spec,
             &self.compiled,
             self.output_ports[0].schema().expect("exact output"),
@@ -3498,6 +3630,108 @@ fn increment_average_count(count: &mut u64) -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn build_output_record_slice(
+    entries: &[(WindowKey, AccumulatorRow)],
+    spec: &WindowSpec,
+    compiled: &CompiledWindowSpec,
+    schema: &SchemaRef,
+    operator_id: &str,
+) -> Result<RecordBatch> {
+    let starts = entries
+        .iter()
+        .map(|(key, _)| key.start.as_micros())
+        .collect::<Vec<_>>();
+    let ends = entries
+        .iter()
+        .map(|(key, _)| key.end.as_micros())
+        .collect::<Vec<_>>();
+    let mut arrays: Vec<ArrayRef> = vec![
+        Arc::new(TimestampMicrosecondArray::from(starts).with_timezone("UTC")),
+        Arc::new(TimestampMicrosecondArray::from(ends).with_timezone("UTC")),
+    ];
+
+    for (ordinal, group) in compiled.group_columns.iter().enumerate() {
+        arrays.push(group_output_array_iter(
+            entries.iter().map(|(_, row)| row),
+            ordinal,
+            &group.data_type,
+            operator_id,
+        )?);
+    }
+    for (ordinal, (aggregate, compiled_aggregate)) in
+        spec.aggregates.iter().zip(&compiled.aggregates).enumerate()
+    {
+        arrays.push(aggregate_output_array_iter(
+            entries.iter().map(|(_, row)| row),
+            ordinal,
+            &compiled_aggregate.output_type,
+            operator_id,
+        )?);
+        debug_assert_eq!(
+            schema
+                .field(2 + compiled.group_columns.len() + ordinal)
+                .name(),
+            &aggregate.output
+        );
+    }
+    RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|error| {
+        operator_error(
+            operator_id,
+            &format!("window output RecordBatch construction failed: {error}"),
+        )
+    })
+}
+
+fn float64_output_array<'a>(
+    rows: impl Iterator<Item = &'a AccumulatorRow>,
+    ordinal: usize,
+) -> Result<ArrayRef> {
+    let mut values = Vec::new();
+    for entry in rows {
+        let cell = match finalize_accumulator(&entry.aggregates[ordinal])? {
+            None => None,
+            Some(ScalarValue::Float64(bits)) => Some(f64::from_bits(bits)),
+            Some(_) => return Err(internal_error("output scalar type mismatch")),
+        };
+        values.push(cell);
+    }
+    Ok(Arc::new(Float64Array::from(values)))
+}
+
+fn uint64_output_array<'a>(
+    rows: impl Iterator<Item = &'a AccumulatorRow>,
+    ordinal: usize,
+) -> Result<ArrayRef> {
+    let mut values = Vec::new();
+    for entry in rows {
+        let cell = match finalize_accumulator(&entry.aggregates[ordinal])? {
+            None => None,
+            Some(ScalarValue::Unsigned(v)) => Some(v),
+            Some(_) => return Err(internal_error("output scalar type mismatch")),
+        };
+        values.push(cell);
+    }
+    Ok(Arc::new(UInt64Array::from(values)))
+}
+
+fn aggregate_output_array_iter<'a>(
+    rows: impl Iterator<Item = &'a AccumulatorRow>,
+    ordinal: usize,
+    data_type: &DataType,
+    operator_id: &str,
+) -> Result<ArrayRef> {
+    if *data_type == DataType::Float64 {
+        return float64_output_array(rows, ordinal);
+    }
+    if *data_type == DataType::UInt64 {
+        return uint64_output_array(rows, ordinal);
+    }
+    let values = rows
+        .map(|entry| finalize_accumulator(&entry.aggregates[ordinal]))
+        .collect::<Result<Vec<_>>>()?;
+    scalar_array(data_type, &values, operator_id)
+}
+
 fn build_output_record(
     entries: &BTreeMap<WindowKey, AccumulatorRow>,
     spec: &WindowSpec,
@@ -3519,8 +3753,8 @@ fn build_output_record(
     ];
 
     for (ordinal, group) in compiled.group_columns.iter().enumerate() {
-        arrays.push(group_output_array(
-            entries,
+        arrays.push(group_output_array_iter(
+            entries.values(),
             ordinal,
             &group.data_type,
             operator_id,
@@ -3529,13 +3763,10 @@ fn build_output_record(
     for (ordinal, (aggregate, compiled_aggregate)) in
         spec.aggregates.iter().zip(&compiled.aggregates).enumerate()
     {
-        let values = entries
-            .values()
-            .map(|entry| finalize_accumulator(&entry.aggregates[ordinal]))
-            .collect::<Result<Vec<_>>>()?;
-        arrays.push(scalar_array(
+        arrays.push(aggregate_output_array_iter(
+            entries.values(),
+            ordinal,
             &compiled_aggregate.output_type,
-            &values,
             operator_id,
         )?);
         debug_assert_eq!(
@@ -3555,8 +3786,8 @@ fn build_output_record(
 
 /// Builds one group column straight from owned entries: string values are
 /// borrowed into the Arrow builder, skipping the per-cell `String` clone.
-fn group_output_array(
-    entries: &BTreeMap<WindowKey, AccumulatorRow>,
+fn group_output_array_iter<'a>(
+    entries: impl Iterator<Item = &'a AccumulatorRow>,
     ordinal: usize,
     data_type: &DataType,
     operator_id: &str,
@@ -3564,21 +3795,18 @@ fn group_output_array(
     match data_type {
         DataType::Utf8 => {
             let values = entries
-                .values()
                 .map(|entry| borrowed_group_string(entry, ordinal))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(StringArray::from(values)))
         }
         DataType::LargeUtf8 => {
             let values = entries
-                .values()
                 .map(|entry| borrowed_group_string(entry, ordinal))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(LargeStringArray::from(values)))
         }
         _ => {
             let values = entries
-                .values()
                 .map(|entry| entry.group_values[ordinal].clone())
                 .collect::<Vec<_>>();
             scalar_array(data_type, &values, operator_id)

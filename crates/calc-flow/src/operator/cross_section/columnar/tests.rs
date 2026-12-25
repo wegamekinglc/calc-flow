@@ -607,3 +607,120 @@ async fn serial_cross_section_fast_ops_match_reference_oracle() {
         assert_record_bit_equal(label, &payload.batches()[0], &expected);
     }
 }
+
+fn partitioned_test_record(timestamps: usize, entities: usize, sectors: usize) -> RecordBatch {
+    use datafusion::arrow::datatypes::{Field, TimeUnit};
+    let rows = timestamps * entities;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("entity", DataType::Utf8, false),
+        Field::new("sector", DataType::Utf8, true),
+        Field::new("seq", DataType::UInt64, false),
+        Field::new("x", DataType::Float64, true),
+    ]));
+    let mut times = Vec::with_capacity(rows);
+    let mut ents = Vec::with_capacity(rows);
+    let mut partitions: Vec<Option<String>> = Vec::with_capacity(rows);
+    let mut seqs = Vec::with_capacity(rows);
+    let mut xs = Vec::with_capacity(rows);
+    let mut seq = 0_u64;
+    for t in 0..timestamps {
+        let ts = 1_700_000_000_000_000_i64 + i64::try_from(t).unwrap() * 1_000_000;
+        for e in 0..entities {
+            times.push(ts);
+            ents.push(format!("E{e:05}"));
+            let sec = if (e + t).is_multiple_of(19) {
+                None
+            } else {
+                Some(format!("SEC_{:02}", (e * 7 + 3) % sectors))
+            };
+            partitions.push(sec);
+            seqs.push(seq);
+            xs.push(if seq.is_multiple_of(23) {
+                None
+            } else {
+                let scaled = u32::try_from((seq * 37) % 1000).unwrap();
+                Some(f64::from(scaled) * 0.1 - 50.0)
+            });
+            seq += 1;
+        }
+    }
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+            Arc::new(StringArray::from(ents)),
+            Arc::new(StringArray::from(partitions)),
+            Arc::new(UInt64Array::from(seqs)),
+            Arc::new(Float64Array::from(xs)),
+        ],
+    )
+    .unwrap()
+}
+
+fn partitioned_test_spec() -> crate::CrossSectionSpec {
+    serde_json::from_value(serde_json::json!({
+        "configuration_version": 1,
+        "state_layout_version": 1,
+        "event_time": "event_time",
+        "entity_by": ["entity"],
+        "partition_by": ["sector"],
+        "sequence_by": ["seq"],
+        "grouping": {"kind": "exact_time"},
+        "outputs": [
+            {"kind": "rank", "primitive_version": 1, "input": "x", "output": "rk",
+             "direction": "ascending", "tie_method": "average", "null_placement": "exclude", "min_samples": 2},
+            {"kind": "zscore", "primitive_version": 1, "input": "x", "output": "zs", "min_samples": 2, "ddof": 1},
+            {"kind": "demean", "primitive_version": 1, "input": "x", "output": "dm", "min_samples": 2}
+        ],
+        "allowed_lateness_micros": 0,
+        "late_policy": {"kind": "drop", "metrics_version": 1},
+        "value_policy": "nan_exclude_preserve_v1"
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_partitioned_cross_section_matches_serial_multi_and_single_stamp() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        Batch, BatchMetadata, BatchOperator, BatchOperatorContext, CancellationToken, RunContext,
+    };
+
+    for (label, record) in [
+        ("multi_stamp", partitioned_test_record(180, 200, 8)),
+        ("single_stamp", partitioned_test_record(1, 36_000, 12)),
+    ] {
+        let schema = record.schema();
+        let spec = partitioned_test_spec();
+        let mut op = crate::CrossSectionOperator::new("cs", Arc::clone(&schema), spec).unwrap();
+        let expected =
+            eval_partitioned_slice(record.clone(), 2, &op.compiled, op.output_schema(), "cs")
+                .unwrap();
+        let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+        let out = op
+            .process(
+                &BTreeMap::from([(
+                    "input".into(),
+                    Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+                )]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let payload = out.table_payload().unwrap();
+        assert!(
+            payload.batches().len() > 1,
+            "{label} should split into parallel lanes"
+        );
+        let combined = concat_batches(payload.schema(), payload.batches()).unwrap();
+        assert_record_bit_equal(label, &combined, &expected);
+    }
+}

@@ -13,7 +13,7 @@ use crate::operator::keyed::{KeySchema, KeyStore, MORSEL_ROWS};
 use crate::state::v4::native::{NativeCapture, NativePage, NativePageChange, NativePartition};
 use crate::{Batch, EventTime, Result, StreamCollector, StreamOperatorContext};
 use datafusion::arrow::{
-    array::{BooleanArray, TimestampMicrosecondArray},
+    array::{Array, BooleanArray, StringArray, TimestampMicrosecondArray},
     record_batch::{RecordBatch, RecordBatchOptions},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -471,6 +471,10 @@ impl RunCore {
         self.state.rows(side)
     }
 
+    pub(super) fn set_finite_parallel_workers(&mut self, workers: usize) {
+        self.state.set_finite_parallel_workers(workers);
+    }
+
     #[cfg(test)]
     pub(super) fn hot_enabled(&self) -> bool {
         !matches!(self.deferred_left, DeferredLeft::Disabled)
@@ -895,6 +899,54 @@ fn retained_left_record(
     .map_err(|error| operator_error(&operator.name, &format!("hot history: {error}")))
 }
 
+fn single_utf8_key<'a>(record: &'a RecordBatch, key_indices: &[usize]) -> Option<&'a StringArray> {
+    let &[index] = key_indices else {
+        return None;
+    };
+    let strings = record
+        .column(index)
+        .as_any()
+        .downcast_ref::<StringArray>()?;
+    (strings.null_count() == 0).then_some(strings)
+}
+
+fn repeats_utf8_morsel(prev: &StringArray, curr: &StringArray) -> bool {
+    if curr.len() > prev.len() {
+        return false;
+    }
+    let len = curr.len();
+    let prev_offsets = prev.value_offsets();
+    let curr_offsets = curr.value_offsets();
+    let curr_bytes = curr_offsets[len] - curr_offsets[0];
+    if curr_bytes != prev_offsets[len] - prev_offsets[0] {
+        return false;
+    }
+    prev.slice(0, len).to_data() == curr.to_data()
+}
+
+fn route_or_reuse(
+    prev_payload: Option<&RecordBatch>,
+    prev_inc: Option<&Incoming>,
+    payload: &RecordBatch,
+    key_indices: &[usize],
+    route_input: RouteInput<'_>,
+    keys: &mut KeyStore,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Incoming> {
+    let reused = prev_payload.zip(prev_inc).and_then(|(prev_rec, inc)| {
+        let prev_str = single_utf8_key(prev_rec, key_indices)?;
+        let curr_str = single_utf8_key(payload, key_indices)?;
+        repeats_utf8_morsel(prev_str, curr_str).then(|| inc.groups_prefix(payload.num_rows()))
+    });
+    match reused {
+        Some(groups) => {
+            check()?;
+            Incoming::new(route_input, groups)
+        }
+        None => Incoming::route(route_input, keys, check),
+    }
+}
+
 fn route(
     admitted: &AdmittedBatch,
     key_indices: &[usize],
@@ -902,36 +954,44 @@ fn route(
     check: &mut dyn FnMut() -> Result<()>,
     #[cfg(feature = "benchmark-internals")] mut visits: Option<&mut usize>,
 ) -> Result<Vec<Incoming>> {
-    (0..admitted.len())
-        .step_by(MORSEL_ROWS)
-        .map(|start| {
-            let range = start..start.saturating_add(MORSEL_ROWS).min(admitted.len());
-            let (payload, row_ids) = if let Some((record, first)) = admitted.dense_record(&range) {
-                let ids = (0..range.len())
-                    .map(|offset| first + offset as u64)
-                    .collect::<Vec<_>>();
-                (record, ids)
-            } else {
-                let rows = admitted.iter_range(range.clone());
-                #[cfg(feature = "benchmark-internals")]
-                let rows = rows.count_visits(visits.as_deref_mut());
-                let rows = rows.collect::<Vec<_>>();
-                (morsel(&rows)?, rows.iter().map(|row| row.row_id).collect())
-            };
-            let next_row_id = row_ids
-                .last()
-                .expect("nonempty morsel")
-                .checked_add(1)
-                .ok_or_else(|| counter_overflow("Join runs", "row_id"))?;
-            let times = admitted.event_times(range.clone());
-            let retain = admitted.retain_mask(range);
-            Incoming::route(
-                RouteInput::new(&payload, key_indices, times, row_ids, retain, next_row_id)?,
-                keys,
-                check,
-            )
-        })
-        .collect()
+    let mut out = Vec::with_capacity(admitted.len().div_ceil(MORSEL_ROWS));
+    let mut prev_payload: Option<RecordBatch> = None;
+    for start in (0..admitted.len()).step_by(MORSEL_ROWS) {
+        let range = start..start.saturating_add(MORSEL_ROWS).min(admitted.len());
+        let (payload, row_ids) = if let Some((record, first)) = admitted.dense_record(&range) {
+            let ids = (0..range.len())
+                .map(|offset| first + offset as u64)
+                .collect::<Vec<_>>();
+            (record, ids)
+        } else {
+            let rows = admitted.iter_range(range.clone());
+            #[cfg(feature = "benchmark-internals")]
+            let rows = rows.count_visits(visits.as_deref_mut());
+            let rows = rows.collect::<Vec<_>>();
+            (morsel(&rows)?, rows.iter().map(|row| row.row_id).collect())
+        };
+        let next_row_id = row_ids
+            .last()
+            .expect("nonempty morsel")
+            .checked_add(1)
+            .ok_or_else(|| counter_overflow("Join runs", "row_id"))?;
+        let times = admitted.event_times(range.clone());
+        let retain = admitted.retain_mask(range);
+        let route_input =
+            RouteInput::new(&payload, key_indices, times, row_ids, retain, next_row_id)?;
+        let incoming = route_or_reuse(
+            prev_payload.as_ref(),
+            out.last(),
+            &payload,
+            key_indices,
+            route_input,
+            keys,
+            check,
+        )?;
+        prev_payload = Some(payload);
+        out.push(incoming);
+    }
+    Ok(out)
 }
 
 fn morsel(rows: &[AdmittedRef<'_>]) -> Result<RecordBatch> {

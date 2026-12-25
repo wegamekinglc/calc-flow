@@ -125,6 +125,14 @@ impl CompiledBatchOperator {
         }
     }
 
+    fn uses_shared_datafusion_session(&self) -> bool {
+        match self {
+            Self::Sql(_) => true,
+            Self::Expression(expr) => !expr.is_sessionless_batch(),
+            _ => false,
+        }
+    }
+
     async fn process(
         &mut self,
         inputs: &BTreeMap<String, Batch>,
@@ -252,6 +260,7 @@ impl std::fmt::Debug for BatchExecutionPlan {
 pub struct BatchExecutionPlan {
     pub(crate) name: String,
     pub(crate) nodes: Vec<CompiledNode<CompiledBatchOperator>>,
+    execution_waves: Vec<Vec<usize>>,
     pub(crate) external_inputs: BTreeMap<String, PortEndpoint>,
     pub(crate) external_outputs: BTreeMap<String, PortEndpoint>,
     pub(crate) fingerprint: String,
@@ -320,6 +329,127 @@ fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScop
     }
 }
 
+type WaveTaskOutcome = (usize, BTreeMap<String, Batch>, BTreeMap<String, Batch>, u64);
+type WaveTaskHandle = tokio::task::JoinHandle<Result<WaveTaskOutcome>>;
+
+fn compute_execution_waves(nodes: &[CompiledNode<CompiledBatchOperator>]) -> Vec<Vec<usize>> {
+    let mut node_wave = BTreeMap::<&str, usize>::new();
+    let mut waves = Vec::<Vec<usize>>::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let wave = node
+            .inbound
+            .values()
+            .filter_map(|ep| node_wave.get(ep.node_id.as_str()).map(|&w| w + 1))
+            .max()
+            .unwrap_or(0);
+        if wave >= waves.len() {
+            waves.resize_with(wave + 1, Vec::new);
+        }
+        waves[wave].push(idx);
+        node_wave.insert(node.node_id.as_str(), wave);
+    }
+    waves
+}
+
+struct WaveRunEnv<'a> {
+    external_values: &'a BTreeMap<PortEndpoint, Batch>,
+    external_names: &'a BTreeMap<PortEndpoint, String>,
+    context: &'a RunContext,
+    runtime: Option<&'a Arc<DataFusionRuntime>>,
+}
+
+struct WaveExecutionState {
+    produced_values: BTreeMap<PortEndpoint, Batch>,
+    timings: BTreeMap<String, NodeTiming>,
+    remaining_consumers: BTreeMap<PortEndpoint, usize>,
+}
+
+impl WaveExecutionState {
+    fn new(plan: &BatchExecutionPlan) -> Self {
+        let mut remaining_consumers = BTreeMap::<PortEndpoint, usize>::new();
+        for node in &plan.nodes {
+            for source in node.inbound.values() {
+                *remaining_consumers.entry(source.clone()).or_default() += 1;
+            }
+        }
+        for endpoint in plan.external_outputs.values() {
+            *remaining_consumers.entry(endpoint.clone()).or_default() += 1;
+        }
+        Self {
+            produced_values: BTreeMap::new(),
+            timings: BTreeMap::new(),
+            remaining_consumers,
+        }
+    }
+
+    fn release_inputs(&mut self, node: &CompiledNode<CompiledBatchOperator>) {
+        for source in node.inbound.values() {
+            let exhausted = self.remaining_consumers.get_mut(source).is_some_and(|c| {
+                *c -= 1;
+                *c == 0
+            });
+            if exhausted {
+                self.remaining_consumers.remove(source);
+                self.produced_values.remove(source);
+            }
+        }
+    }
+
+    fn drop_unused_outputs(&mut self, node: &CompiledNode<CompiledBatchOperator>) {
+        for port in &node.output_ports {
+            let endpoint = PortEndpoint {
+                node_id: node.node_id.clone(),
+                port: port.name().into(),
+            };
+            if !self.remaining_consumers.contains_key(&endpoint) {
+                self.produced_values.remove(&endpoint);
+            }
+        }
+    }
+
+    fn commit_node(
+        &mut self,
+        node: &CompiledNode<CompiledBatchOperator>,
+        operator_inputs: &BTreeMap<String, Batch>,
+        operator_outputs: &BTreeMap<String, Batch>,
+        duration_ns: u64,
+    ) -> Result<()> {
+        validate_and_store_outputs(node, operator_outputs, &mut self.produced_values)?;
+        self.release_inputs(node);
+        self.drop_unused_outputs(node);
+        self.timings.insert(
+            node.node_id.clone(),
+            NodeTiming {
+                duration_ns,
+                input_rows: row_counts(operator_inputs),
+                output_rows: row_counts(operator_outputs),
+            },
+        );
+        Ok(())
+    }
+}
+
+async fn join_wave_tasks(handles: Vec<WaveTaskHandle>) -> Result<Vec<WaveTaskOutcome>> {
+    let mut outcomes = Vec::with_capacity(handles.len());
+    let mut first_error = None;
+    for handle in handles {
+        let joined = handle.await.unwrap_or_else(|error| {
+            Err(CalcFlowError::Internal {
+                message: format!("batch DAG wave task failed: {error}"),
+            })
+        });
+        match joined {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) if first_error.is_none() => first_error = Some(error),
+            Err(_) => {}
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(outcomes)
+}
+
 fn validate_finite_node(node_id: &str, operator: &NodeOperator) -> Result<()> {
     match operator {
         NodeOperator::Union(union) => union.validate_batch(),
@@ -378,9 +508,11 @@ impl PipelineBuilder {
             CompiledBatchOperator::try_convert(definition)
                 .expect("batch-only nodes were validated before conversion")
         });
+        let execution_waves = compute_execution_waves(&nodes);
         Ok(BatchExecutionPlan {
             name,
             nodes,
+            execution_waves,
             external_inputs: graph.external_inputs,
             external_outputs: graph.external_outputs,
             fingerprint: graph.fingerprint,
@@ -617,7 +749,7 @@ impl BatchExecutionPlan {
             .native_statics
             .prepare_batch(Arc::clone(&inputs), context)
             .await?;
-        let mut runtime = self
+        let runtime = self
             .table
             .as_ref()
             .map(|table| {
@@ -629,17 +761,17 @@ impl BatchExecutionPlan {
                 runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
                 runtime.set_input_partitions(self.input_partitions)?;
                 self.prepare_parallelism(table.config, &mut runtime, &inputs);
-                Ok::<DataFusionRuntime, CalcFlowError>(runtime)
+                Ok::<Arc<DataFusionRuntime>, CalcFlowError>(Arc::new(runtime))
             })
             .transpose()?;
         let execution = self
             .execute_nodes(&inputs, &context, runtime.as_ref())
             .await;
-        if let Some(runtime) = &mut runtime {
+        if let Some(runtime) = &runtime {
             runtime.close();
         }
         let mut datafusion_metrics = runtime
-            .as_ref()
+            .as_deref()
             .map_or_else(Vec::new, DataFusionRuntime::metrics);
         let (outputs, node_timings) = execution?;
         let run_result_start = Instant::now();
@@ -706,7 +838,7 @@ impl BatchExecutionPlan {
         &self,
         inputs: &BTreeMap<String, Batch>,
         context: &RunContext,
-        runtime: Option<&DataFusionRuntime>,
+        runtime: Option<&Arc<DataFusionRuntime>>,
     ) -> Result<(BTreeMap<String, Batch>, BTreeMap<String, NodeTiming>)> {
         let external_names = self
             .external_inputs
@@ -723,77 +855,184 @@ impl BatchExecutionPlan {
                     .map(|batch| (endpoint.clone(), batch))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut produced_values = BTreeMap::new();
-        let mut timings = BTreeMap::new();
-        let mut remaining_consumers = BTreeMap::<PortEndpoint, usize>::new();
-        for node in &self.nodes {
-            for source in node.inbound.values() {
-                *remaining_consumers.entry(source.clone()).or_default() += 1;
-            }
-        }
-        for endpoint in self.external_outputs.values() {
-            *remaining_consumers.entry(endpoint.clone()).or_default() += 1;
-        }
+        let mut state = WaveExecutionState::new(self);
+        let env = WaveRunEnv {
+            external_values: &external_values,
+            external_names: &external_names,
+            context,
+            runtime,
+        };
+        let workers = tokio::runtime::Handle::try_current()
+            .map_or(1, |handle| handle.metrics().num_workers());
 
         context.check_cancelled()?;
-        for node in &self.nodes {
-            let node_context = context.for_node(&node.node_id)?;
-            let mut operator = node.operator.lock().await;
-            let operator_inputs =
-                gather_node_inputs(node, &produced_values, &external_values, &external_names)?;
-
-            node_context.check_cancelled()?;
-            let started = Instant::now();
-            let process_result = operator
-                .process(&operator_inputs, &node_context, runtime)
-                .await;
-            let duration_ns = nanos(started.elapsed());
-            node_context.check_cancelled()?;
-            let operator_outputs = process_result?;
-            validate_and_store_outputs(node, &operator_outputs, &mut produced_values)?;
-            for source in node.inbound.values() {
-                let exhausted = {
-                    let Some(count) = remaining_consumers.get_mut(source) else {
-                        continue;
-                    };
-                    *count -= 1;
-                    *count == 0
-                };
-                if exhausted {
-                    remaining_consumers.remove(source);
-                    produced_values.remove(source);
-                }
-            }
-            for port in &node.output_ports {
-                let endpoint = PortEndpoint {
-                    node_id: node.node_id.clone(),
-                    port: port.name().into(),
-                };
-                if !remaining_consumers.contains_key(&endpoint) {
-                    produced_values.remove(&endpoint);
-                }
-            }
-            timings.insert(
-                node.node_id.clone(),
-                NodeTiming {
-                    duration_ns,
-                    input_rows: row_counts(&operator_inputs),
-                    output_rows: row_counts(&operator_outputs),
-                },
-            );
+        for wave in &self.execution_waves {
+            self.execute_wave(wave, workers, &env, &mut state).await?;
         }
 
         let outputs = self
             .external_outputs
             .iter()
             .filter_map(|(name, endpoint)| {
-                produced_values
+                state
+                    .produced_values
                     .get(endpoint)
                     .cloned()
                     .map(|batch| (name.clone(), batch))
             })
             .collect::<BTreeMap<_, _>>();
-        Ok((outputs, timings))
+        Ok((outputs, state.timings))
+    }
+
+    async fn execute_wave(
+        &self,
+        wave: &[usize],
+        workers: usize,
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        if wave.len() < 2 || self.has_operator_state || workers < 2 {
+            return self.execute_serial_indices(wave, env, state).await;
+        }
+        self.execute_parallel_wave(wave, env, state).await
+    }
+
+    async fn execute_single_node(
+        &self,
+        idx: usize,
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        let node = &self.nodes[idx];
+        let node_context = env.context.for_node(&node.node_id)?;
+        let mut operator = node.operator.lock().await;
+        let operator_inputs = gather_node_inputs(
+            node,
+            &state.produced_values,
+            env.external_values,
+            env.external_names,
+        )?;
+        node_context.check_cancelled()?;
+        let started = Instant::now();
+        let process_result = operator
+            .process(
+                &operator_inputs,
+                &node_context,
+                env.runtime.map(Arc::as_ref),
+            )
+            .await;
+        let duration_ns = nanos(started.elapsed());
+        node_context.check_cancelled()?;
+        let operator_outputs = process_result?;
+        state.commit_node(node, &operator_inputs, &operator_outputs, duration_ns)
+    }
+
+    async fn partition_wave(&self, wave: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let mut parallel = Vec::with_capacity(wave.len());
+        let mut deferred = Vec::new();
+        let mut seen_df_session = false;
+        for &idx in wave {
+            let uses_df = self.nodes[idx]
+                .operator
+                .lock()
+                .await
+                .uses_shared_datafusion_session();
+            if uses_df && seen_df_session {
+                deferred.push(idx);
+            } else {
+                seen_df_session |= uses_df;
+                parallel.push(idx);
+            }
+        }
+        (parallel, deferred)
+    }
+
+    async fn execute_serial_indices(
+        &self,
+        indices: &[usize],
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        for &idx in indices {
+            self.execute_single_node(idx, env, state).await?;
+        }
+        Ok(())
+    }
+
+    fn commit_wave_outcomes(
+        &self,
+        outcomes: Vec<WaveTaskOutcome>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        for (idx, operator_inputs, operator_outputs, duration_ns) in outcomes {
+            state.commit_node(
+                &self.nodes[idx],
+                &operator_inputs,
+                &operator_outputs,
+                duration_ns,
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn execute_parallel_wave(
+        &self,
+        wave: &[usize],
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        let (parallel, deferred) = self.partition_wave(wave).await;
+        if parallel.len() < 2 {
+            return self.execute_serial_indices(wave, env, state).await;
+        }
+        let metrics_start = env.runtime.map_or(0, |rt| rt.metrics_len());
+        let tasks = self.spawn_wave_tasks(&parallel, &state.produced_values, env)?;
+        let outcomes = join_wave_tasks(tasks).await?;
+        if let Some(rt) = env.runtime {
+            let order: Vec<&str> = parallel
+                .iter()
+                .map(|&idx| self.nodes[idx].node_id.as_str())
+                .collect();
+            rt.reorder_metrics_since(metrics_start, &order);
+        }
+        self.commit_wave_outcomes(outcomes, state)?;
+        self.execute_serial_indices(&deferred, env, state).await
+    }
+
+    fn spawn_wave_tasks(
+        &self,
+        indices: &[usize],
+        produced_values: &BTreeMap<PortEndpoint, Batch>,
+        env: &WaveRunEnv<'_>,
+    ) -> Result<Vec<WaveTaskHandle>> {
+        let mut handles = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let node = &self.nodes[idx];
+            let node_context = env.context.for_node(&node.node_id)?;
+            let operator_inputs = gather_node_inputs(
+                node,
+                produced_values,
+                env.external_values,
+                env.external_names,
+            )?;
+            node_context.check_cancelled()?;
+            let operator = Arc::clone(&node.operator);
+            let runtime = env.runtime.cloned();
+            let handle = tokio::task::spawn(async move {
+                let mut guard = operator.lock().await;
+                node_context.check_cancelled()?;
+                let started = Instant::now();
+                let process_result = guard
+                    .process(&operator_inputs, &node_context, runtime.as_deref())
+                    .await;
+                let duration_ns = nanos(started.elapsed());
+                node_context.check_cancelled()?;
+                let operator_outputs = process_result?;
+                Ok((idx, operator_inputs, operator_outputs, duration_ns))
+            });
+            handles.push(handle);
+        }
+        Ok(handles)
     }
 
     async fn snapshot_unlocked(&self) -> Result<BTreeMap<String, Value>> {
@@ -1836,5 +2075,191 @@ mod join_tests {
             metric.physical_plan
         );
         assert_eq!(metric.sort_operator_count, 0);
+    }
+
+    fn make_fanout_expr(
+        id: &str,
+        exprs: Vec<String>,
+        in_fields: Vec<Field>,
+        out_fields: Vec<Field>,
+    ) -> crate::ExpressionOperator {
+        use crate::{BatchKind, ExpressionOperator, Port};
+        ExpressionOperator::new(id, "", exprs, None, vec![])
+            .unwrap()
+            .with_ports(
+                Port::new("input", BatchKind::Table, true, Some(in_fields)).unwrap(),
+                Port::new("output", BatchKind::Table, true, Some(out_fields)).unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn build_fanout_wave_batch(schema: Arc<Schema>) -> Batch {
+        use datafusion::arrow::array::{Float64Array, StringArray, TimestampMicrosecondArray};
+        use datafusion::arrow::record_batch::RecordBatch;
+        let rows = 4_096_usize;
+        let times = (0..rows)
+            .map(|r| 1_700_000_000_000_000_i64 + i64::try_from(r / 32).unwrap() * 1_000_000)
+            .collect::<Vec<_>>();
+        let syms = (0..rows)
+            .map(|r| format!("S{}", r % 16))
+            .collect::<Vec<_>>();
+        let vals = (0..rows)
+            .map(|r| f64::from(u32::try_from(r).unwrap()) * 0.25)
+            .collect::<Vec<_>>();
+        let rec = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+                Arc::new(StringArray::from(syms)),
+                Arc::new(Float64Array::from(vals)),
+            ],
+        )
+        .unwrap();
+        Batch::table(vec![rec], BatchMetadata::default()).unwrap()
+    }
+
+    fn build_fanout_wave_plan() -> (crate::BatchExecutionPlan, Batch) {
+        use crate::{
+            AggregateFunction, Edge, NodeOperator, PipelineBuilder, PortEndpoint, UdfRegistry,
+            WindowAggregateOperator, WindowSpec,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let fields: Vec<Field> = schema.fields().iter().map(|f| (**f).clone()).collect();
+        let root = make_fanout_expr(
+            "root",
+            vec!["event_time".into(), "symbol".into(), "value".into()],
+            fields.clone(),
+            fields.clone(),
+        );
+        let expr_a = make_fanout_expr(
+            "expr_a",
+            vec!["value * 2.0 + 1.0 AS doubled".into()],
+            fields.clone(),
+            vec![Field::new("doubled", DataType::Float64, false)],
+        );
+        let expr_b = make_fanout_expr(
+            "expr_b",
+            vec!["value * 3.0 - 2.0 AS tripled".into()],
+            fields,
+            vec![Field::new("tripled", DataType::Float64, false)],
+        );
+        let win_spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
+            .unwrap()
+            .group_by(["symbol"])
+            .unwrap()
+            .aggregate(AggregateFunction::Sum, "value", "v_sum")
+            .unwrap();
+        let win = WindowAggregateOperator::new("win", Arc::clone(&schema), win_spec).unwrap();
+        let plan = PipelineBuilder::new("fanout-wave-test")
+            .unwrap()
+            .add_node("root", NodeOperator::Expression(root))
+            .unwrap()
+            .add_node("expr_a", NodeOperator::Expression(expr_a))
+            .unwrap()
+            .add_node("expr_b", NodeOperator::Expression(expr_b))
+            .unwrap()
+            .add_node("win", win)
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("root", "output").unwrap(),
+                PortEndpoint::new("expr_a", "input").unwrap(),
+            ))
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("root", "output").unwrap(),
+                PortEndpoint::new("expr_b", "input").unwrap(),
+            ))
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("root", "output").unwrap(),
+                PortEndpoint::new("win", "input").unwrap(),
+            ))
+            .unwrap()
+            .compile_batch(&UdfRegistry::new().snapshot())
+            .unwrap();
+        let batch = build_fanout_wave_batch(schema);
+        (plan, batch)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_wave_fanout_matches_serial_and_preserves_metric_order() {
+        use crate::ExecutionOptions;
+        let (plan, batch) = build_fanout_wave_plan();
+        assert_eq!(plan.execution_waves.len(), 2);
+        assert_eq!(plan.execution_waves[1].len(), 3);
+        let in_key = plan.single_external_input().unwrap().to_owned();
+        let inputs = BTreeMap::from([(in_key, batch)]);
+
+        let parallel_res = plan
+            .execute(inputs.clone(), ExecutionOptions::default())
+            .await
+            .unwrap();
+        let serial_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let serial_res = tokio::task::spawn_blocking(move || {
+            serial_rt.block_on(plan.execute(inputs, ExecutionOptions::default()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            parallel_res.outputs.keys().collect::<Vec<_>>(),
+            serial_res.outputs.keys().collect::<Vec<_>>()
+        );
+        for (name, par_batch) in &parallel_res.outputs {
+            let par_recs = par_batch.table_payload().unwrap().batches();
+            let ser_recs = serial_res.outputs[name].table_payload().unwrap().batches();
+            assert_eq!(par_recs, ser_recs, "output mismatch on {name}");
+        }
+        let par_metric_nodes: Vec<_> = parallel_res
+            .datafusion_metrics
+            .iter()
+            .map(|m| m.node_id.clone())
+            .collect();
+        let ser_metric_nodes: Vec<_> = serial_res
+            .datafusion_metrics
+            .iter()
+            .map(|m| m.node_id.clone())
+            .collect();
+        assert_eq!(par_metric_nodes, ser_metric_nodes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_wave_cancellation_releases_locks_for_subsequent_run() {
+        use crate::{CalcFlowError, ExecutionOptions};
+        let (plan, batch) = build_fanout_wave_plan();
+        let in_key = plan.single_external_input().unwrap().to_owned();
+        let inputs = BTreeMap::from([(in_key, batch)]);
+        let token = CancellationToken::new();
+        token.cancel();
+        let err = plan
+            .execute(
+                inputs.clone(),
+                ExecutionOptions {
+                    cancellation: token,
+                    ..ExecutionOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CalcFlowError::Cancelled { .. }));
+        let ok = plan
+            .execute(inputs, ExecutionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(ok.outputs.len(), 3);
     }
 }

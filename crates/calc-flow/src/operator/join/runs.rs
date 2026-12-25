@@ -30,6 +30,7 @@ use std::{
 };
 
 mod delivery;
+mod finite_parallel;
 mod projected;
 use delivery::{ChunkRanges, PlannedOutput};
 
@@ -169,6 +170,10 @@ pub(super) struct Incoming {
 }
 
 impl Incoming {
+    pub(super) fn groups_prefix(&self, len: usize) -> Vec<GroupId> {
+        self.groups[..len].to_vec()
+    }
+
     pub(super) fn new(input: RouteInput<'_>, groups: Vec<GroupId>) -> Result<Self> {
         if groups.len() != input.payload.num_rows() {
             return Err(run_error("invalid admitted run columns or row-ID frontier"));
@@ -767,8 +772,52 @@ fn incoming_locators(
     (grouped, expiration)
 }
 
+fn merge_one_bucket(
+    side: &Side,
+    group: GroupId,
+    mut entries: Vec<LocatorEntry>,
+) -> (GroupId, Bucket) {
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].identity() >= pair[1].identity())
+    {
+        entries.sort_unstable_by_key(|entry| entry.identity());
+    }
+    let merged = side.buckets.get(&group).map_or_else(
+        || merge(&[], &entries),
+        |bucket| merge(bucket.active(), &entries),
+    );
+    (
+        group,
+        Bucket {
+            entries: merged,
+            head: 0,
+        },
+    )
+}
+
+fn prepare_side_buckets(
+    side: &Side,
+    grouped: impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
+    added_rows: usize,
+    workers: usize,
+) -> Vec<(GroupId, Bucket)> {
+    if workers >= 2 && added_rows >= finite_parallel::MIN_PARALLEL_ROWS {
+        finite_parallel::merge_buckets_parallel(side, grouped.collect(), workers)
+    } else {
+        grouped
+            .map(|(group, entries)| merge_one_bucket(side, group, entries))
+            .collect()
+    }
+}
+
 impl SideUpdate {
-    fn prepare(side: &Side, runs: Vec<Arc<Run>>, limits: JoinStateLimits) -> Result<Self> {
+    fn prepare(
+        side: &Side,
+        runs: Vec<Arc<Run>>,
+        limits: JoinStateLimits,
+        workers: usize,
+    ) -> Result<Self> {
         let mut rows = side.rows;
         let mut run_bytes = 0usize;
         for run in &runs {
@@ -779,34 +828,15 @@ impl SideUpdate {
                 .checked_add(run.bytes)
                 .ok_or_else(|| run_error("state run charge overflowed"))?;
         }
-        let (grouped, mut expiration_entries) = incoming_locators(&runs, rows - side.rows);
+        let added_rows = rows - side.rows;
+        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
         if expiration_entries
             .windows(2)
             .any(|pair| pair[0].identity() >= pair[1].identity())
         {
             expiration_entries.sort_unstable_by_key(|entry| entry.identity());
         }
-        let buckets = grouped
-            .map(|(group, mut entries)| {
-                if entries
-                    .windows(2)
-                    .any(|pair| pair[0].identity() >= pair[1].identity())
-                {
-                    entries.sort_unstable_by_key(|entry| entry.identity());
-                }
-                let merged = side.buckets.get(&group).map_or_else(
-                    || merge(&[], &entries),
-                    |bucket| merge(bucket.active(), &entries),
-                );
-                (
-                    group,
-                    Bucket {
-                        entries: merged,
-                        head: 0,
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
+        let buckets = prepare_side_buckets(side, grouped, added_rows, workers);
         let expiration = merge_expiration(side.live_expiration(), expiration_entries);
         let new_owner_bytes = buckets.iter().try_fold(run_bytes, |total, (_, bucket)| {
             total.checked_add(bucket.charge())
@@ -1395,6 +1425,7 @@ pub(super) struct RunState {
     next_output: u64,
     match_limit_failures: u64,
     dirty: DirtyLineage,
+    finite_parallel_workers: usize,
 }
 
 pub(super) struct DenseDimensionRun<'a> {
@@ -1473,7 +1504,12 @@ impl RunState {
             next_output: 0,
             match_limit_failures: 0,
             dirty: DirtyLineage::default(),
+            finite_parallel_workers: 1,
         })
+    }
+
+    pub(super) fn set_finite_parallel_workers(&mut self, workers: usize) {
+        self.finite_parallel_workers = workers.clamp(1, 8);
     }
 
     pub(super) fn rows(&self, side: JoinSide) -> usize {
@@ -1698,28 +1734,13 @@ impl RunState {
             matches.count = input.null_ids.len();
             self.check_match_limit(matches.count)?;
         }
-        let mut next_run = self.next_run;
-        let mut next_row_id = self.next_row_id(incoming_side);
-        let mut prepared = Vec::<Prepared>::new();
-        let mut runs = Vec::new();
-        for incoming in incoming {
-            next_row_id = incoming.next_row_id;
-            let (next, run) = self.prepare(
-                incoming_side,
-                incoming,
-                RunId(next_run),
-                &output,
-                check,
-                &mut matches,
-            )?;
-            if let Some(run) = run {
-                next_run = next_run
-                    .checked_add(1)
-                    .ok_or_else(|| run_error("run-ID frontier overflowed"))?;
-                runs.push(run);
-            }
-            prepared.push(next);
-        }
+        let (prepared, runs, next_run, next_row_id) = if self
+            .can_parallel_prepare_inner(&incoming, output.join_type)
+        {
+            finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, &mut matches)?
+        } else {
+            self.prepare_morsels_serial(incoming_side, incoming, &output, check, &mut matches)?
+        };
         #[cfg(feature = "benchmark-internals")]
         let merge_span = output.trace.map(|trace| {
             trace.stage(
@@ -1735,6 +1756,7 @@ impl RunState {
                 &self.sides[incoming_side.index()],
                 runs,
                 self.limits,
+                self.finite_parallel_workers,
             )?)
         };
         #[cfg(feature = "benchmark-internals")]
@@ -1779,6 +1801,59 @@ impl RunState {
         })
     }
 
+    fn can_parallel_prepare_inner(&self, incoming: &[Incoming], join_type: StreamJoinType) -> bool {
+        if self.finite_parallel_workers < 2
+            || join_type != StreamJoinType::Inner
+            || incoming.len() < 2
+        {
+            return false;
+        }
+        let rows: usize = incoming.iter().map(Incoming::len).sum();
+        rows >= finite_parallel::MIN_PARALLEL_ROWS
+    }
+
+    #[inline]
+    fn prepare_morsels_serial(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        let mut next_run = self.next_run;
+        let mut next_row_id = self.next_row_id(incoming_side);
+        let mut prepared = Vec::with_capacity(incoming.len());
+        let mut runs = Vec::new();
+        for morsel in incoming {
+            next_row_id = morsel.next_row_id;
+            let (next, run) = self.prepare(
+                incoming_side,
+                morsel,
+                RunId(next_run),
+                output,
+                check,
+                matches,
+            )?;
+            if let Some(run) = run {
+                next_run = next_run
+                    .checked_add(1)
+                    .ok_or_else(|| run_error("run-ID frontier overflowed"))?;
+                runs.push(run);
+            }
+            prepared.push(next);
+        }
+        Ok((prepared, runs, next_run, next_row_id))
+    }
+
+    fn can_parallel_materialize(&self, prepared: &[Prepared]) -> bool {
+        if self.finite_parallel_workers < 2 || prepared.len() < 2 {
+            return false;
+        }
+        let total_matched: usize = prepared.iter().map(|p| p.probe.len()).sum();
+        total_matched >= finite_parallel::MIN_PARALLEL_ROWS
+    }
+
     fn materialize_outputs(
         &self,
         prepared: Vec<Prepared>,
@@ -1786,6 +1861,11 @@ impl RunState {
         pack: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(Vec<Vec<Batch>>, u64)> {
+        if self.can_parallel_materialize(&prepared) {
+            return finite_parallel::materialize_outputs_parallel(
+                self, &prepared, output, pack, check,
+            );
+        }
         let mut sequence = (!pack).then_some(self.next_output);
         let mut metadata = None;
         let mut outputs = Vec::with_capacity(prepared.len());
@@ -2392,6 +2472,7 @@ impl RunState {
             next_output: snapshot.next_output,
             match_limit_failures: snapshot.match_limit_failures,
             dirty: DirtyLineage::default(),
+            finite_parallel_workers: 1,
         })
     }
 }
@@ -3025,6 +3106,7 @@ fn test_run_charge_enforces_the_variable_payload_byte_limit() {
         &side,
         vec![Arc::clone(&run)],
         JoinStateLimits::new(2, limit, 100).unwrap(),
+        1,
     )
     .unwrap();
     assert_eq!(admitted.bytes, expected_bytes);
@@ -3032,7 +3114,8 @@ fn test_run_charge_enforces_the_variable_payload_byte_limit() {
         SideUpdate::prepare(
             &side,
             vec![run],
-            JoinStateLimits::new(2, limit - 1, 100).unwrap()
+            JoinStateLimits::new(2, limit - 1, 100).unwrap(),
+            1,
         ),
         Err(CalcFlowError::OperatorReason {
             reason_code: StreamingFailureReason::JoinStateLimitExceeded,

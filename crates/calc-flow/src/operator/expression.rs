@@ -426,6 +426,12 @@ impl ExpressionOperator {
         })
     }
 
+    /// True when finite batch evaluation never registers tables in the shared
+    /// `DataFusion` `SessionContext`, making concurrent DAG wave execution safe.
+    pub(crate) fn is_sessionless_batch(&self) -> bool {
+        self.udfs.is_empty() && (self.native_batch.is_some() || self.is_pure_column_projection())
+    }
+
     pub(crate) fn can_prepare_computed_chain_stage(&self) -> bool {
         self.column_projection.is_none()
             && !self.has_stream_udfs()
