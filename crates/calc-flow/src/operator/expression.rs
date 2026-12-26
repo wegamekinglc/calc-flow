@@ -432,6 +432,24 @@ impl ExpressionOperator {
         self.udfs.is_empty() && (self.native_batch.is_some() || self.is_pure_column_projection())
     }
 
+    pub(crate) fn batch_fusion_stage(&self) -> Option<native_batch::chain::ChainStageSpec> {
+        if !self.udfs.is_empty() {
+            return None;
+        }
+        let stage = if let Some(proj) = &self.column_projection {
+            native_batch::chain::ChainStageTemplate::Projection(proj.clone())
+        } else if let Some(tpl) = &self.native_batch {
+            native_batch::chain::ChainStageTemplate::Native(Arc::clone(tpl))
+        } else {
+            return None;
+        };
+        Some(native_batch::chain::ChainStageSpec {
+            stage,
+            input_schema: self.input_ports[0].schema().cloned(),
+            output_schema: self.output_ports[0].schema().cloned(),
+        })
+    }
+
     pub(crate) fn can_prepare_computed_chain_stage(&self) -> bool {
         self.column_projection.is_none()
             && !self.has_stream_udfs()

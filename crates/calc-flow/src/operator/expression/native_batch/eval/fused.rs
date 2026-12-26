@@ -200,8 +200,65 @@ fn try_fused_float_binary(
             },
             rhs,
         ) => try_fused_float_chain(*op1, l1, r1, op, rhs, batch, range),
+        (
+            FloatExpr::Col(a),
+            FloatExpr::Binary {
+                op: op2,
+                left: l2,
+                right: r2,
+            },
+        ) => try_fused_float_rhs_chain(op, *a, *op2, l2, r2, batch, range),
         _ => None,
     }
+}
+
+fn f64_col_lit_col_loop<const OP1: u8, const OP2: u8>(a: &[f64], c1: f64, b: &[f64]) -> Vec<f64> {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| apply_f64::<OP2>(apply_f64::<OP1>(x, c1), y))
+        .collect()
+}
+
+fn dispatch_f64_col_lit_col(
+    op1: BinArith,
+    op2: BinArith,
+    a: &[f64],
+    c1: f64,
+    b: &[f64],
+) -> Vec<f64> {
+    match (op1, op2) {
+        (BinArith::Mul, BinArith::Add) => f64_col_lit_col_loop::<OP_MUL, OP_ADD>(a, c1, b),
+        (BinArith::Mul, BinArith::Sub) => f64_col_lit_col_loop::<OP_MUL, OP_SUB>(a, c1, b),
+        (BinArith::Add, BinArith::Mul) => f64_col_lit_col_loop::<OP_ADD, OP_MUL>(a, c1, b),
+        (BinArith::Sub, BinArith::Mul) => f64_col_lit_col_loop::<OP_SUB, OP_MUL>(a, c1, b),
+        _ => a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| apply_op_val(op2, apply_op_val(op1, x, c1), y))
+            .collect(),
+    }
+}
+
+fn try_fused_float_rhs_chain(
+    op1: BinArith,
+    a: usize,
+    op2: BinArith,
+    l2: &FloatExpr,
+    r2: &FloatExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<Vec<f64>> {
+    let (FloatExpr::Col(b), FloatExpr::Lit(c)) = (l2, r2) else {
+        return None;
+    };
+    let sa = &f64_col(batch, a).values()[range.clone()];
+    let sb = &f64_col(batch, *b).values()[range.clone()];
+    Some(
+        sa.iter()
+            .zip(sb)
+            .map(|(&x, &y)| apply_op_val(op1, x, apply_op_val(op2, y, *c)))
+            .collect(),
+    )
 }
 
 fn try_fused_float_chain(
@@ -228,6 +285,15 @@ fn try_fused_float_chain(
             *c1,
             *c2,
         )),
+        (FloatExpr::Col(a), FloatExpr::Lit(c1), FloatExpr::Col(b)) => {
+            Some(dispatch_f64_col_lit_col(
+                op1,
+                op2,
+                &f64_col(batch, *a).values()[range.clone()],
+                *c1,
+                &f64_col(batch, *b).values()[range.clone()],
+            ))
+        }
         _ => None,
     }
 }
@@ -527,6 +593,22 @@ pub(super) fn try_fused_float_selected(
             i64_col(batch, *b).values(),
             sel,
         ),
+        (
+            FloatExpr::Binary {
+                op: op1,
+                left: l1,
+                right: r1,
+            },
+            FloatExpr::Lit(c2),
+        ) => {
+            let (FloatExpr::Col(a), FloatExpr::Lit(c1)) = (l1.as_ref(), r1.as_ref()) else {
+                return None;
+            };
+            let sa = f64_col(batch, *a).values();
+            sel.iter()
+                .map(|&i| apply_op_val(*op, apply_op_val(*op1, sa[i], *c1), *c2))
+                .collect()
+        }
         (
             FloatExpr::Binary {
                 op: op1,

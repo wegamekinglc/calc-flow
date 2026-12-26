@@ -1,18 +1,17 @@
-//! Native single-pass `Float64` projection for single-table batch SQL.
+//! Native single-pass vectorized projection and infallible `WHERE` filter
+//! execution for single-table batch SQL.
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use datafusion::{
     arrow::{
-        array::{Array, ArrayRef, AsArray, Float64Array},
-        buffer::ScalarBuffer,
-        datatypes::{DataType, Float64Type, Schema, SchemaRef},
+        array::{Array, ArrayRef, AsArray, BooleanBufferBuilder, Float64Array},
+        buffer::{NullBuffer, ScalarBuffer},
+        datatypes::{Float64Type, Schema, SchemaRef},
         record_batch::RecordBatch,
     },
-    common::{DataFusionError, Result as DataFusionResult, ScalarValue, runtime::SpawnedTask},
-    logical_expr::{
-        BinaryExpr, Cast, Expr, LogicalPlan, Operator, Projection, TableScan, expr::ScalarFunction,
-    },
+    common::{DataFusionError, Result as DataFusionResult, runtime::SpawnedTask},
+    logical_expr::{Expr, LogicalPlan, TableScan},
     physical_plan::{
         SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
     },
@@ -21,8 +20,21 @@ use futures::{StreamExt, stream};
 
 use crate::{
     Batch,
-    operator::expression::native_batch::eval::{BinArith, FloatExpr, eval_float_expr_slice},
+    operator::expression::native_batch::{
+        eval::{
+            FilterSelection, eval_bool_expr_selected, eval_bool_expr_slice, eval_f32_expr_selected,
+            eval_f32_expr_slice, eval_filter_selection, eval_float_expr_selected,
+            eval_float_expr_slice, eval_utf8_expr_selected, eval_utf8_expr_slice,
+            filter_pass_through,
+        },
+        ir::{BoolExpr, Float32Expr, FloatExpr, Utf8Expr},
+    },
 };
+
+#[path = "projection_parse.rs"]
+mod parse;
+
+use parse::{column_index, parse_filters, resolve_column};
 
 /// Keeps each projected `Float64Array` at 64 KiB (below glibc `M_MMAP_THRESHOLD`)
 /// so warm runs reuse already-faulted heap arenas instead of faulting fresh `mmap` pages.
@@ -54,19 +66,49 @@ impl AffineOp {
             .map(|nulls| nulls.slice(range.start, range.len()));
         Arc::new(Float64Array::new(ScalarBuffer::from(out), nulls))
     }
+
+    fn eval_selected(self, source: &Float64Array, sel: &[usize]) -> ArrayRef {
+        let values = source.values();
+        let out: Vec<f64> = match self {
+            Self::MulAdd(factor, offset) => {
+                sel.iter().map(|&i| values[i] * factor + offset).collect()
+            }
+            Self::MulSub(factor, offset) => {
+                sel.iter().map(|&i| values[i] * factor - offset).collect()
+            }
+            Self::Mul(factor) => sel.iter().map(|&i| values[i] * factor).collect(),
+            Self::Add(offset) => sel.iter().map(|&i| values[i] + offset).collect(),
+            Self::Sub(offset) => sel.iter().map(|&i| values[i] - offset).collect(),
+        };
+        let nulls = source.nulls().and_then(|mask| {
+            let mut b = BooleanBufferBuilder::new(sel.len());
+            let mut any_null = false;
+            for &i in sel {
+                let valid = mask.is_valid(i);
+                any_null |= !valid;
+                b.append(valid);
+            }
+            any_null.then(|| NullBuffer::new(b.finish()))
+        });
+        Arc::new(Float64Array::new(ScalarBuffer::from(out), nulls))
+    }
 }
 
 #[derive(Clone, Debug)]
 enum ProjColumn {
     Input(usize),
     Affine { index: usize, op: AffineOp },
-    Expr(FloatExpr),
+    Float(FloatExpr),
+    Float32(Float32Expr),
+    Bool(BoolExpr),
+    Utf8(Utf8Expr),
 }
 
 #[derive(Debug)]
 struct ProjWork {
     batches: Arc<[RecordBatch]>,
     columns: Arc<[ProjColumn]>,
+    filter: Option<Arc<BoolExpr>>,
 }
 
 #[derive(Debug)]
@@ -84,20 +126,32 @@ impl NativeProjection {
         output_schema: &Schema,
         partitions: usize,
     ) -> Option<Self> {
-        let (proj, scan) = match_table_projection(logical, tables.len())?;
-        let alias = scan.table_name.table();
+        let matched = match_table_query(logical, tables.len())?;
+        let alias = matched.scan.table_name.table();
         let table = tables.get(alias)?;
         let payload = table.table_payload().ok()?;
-        let columns = resolve_columns(
-            &proj.expr,
-            scan.projection.as_deref(),
+        let filter = parse_filters(
+            &matched.filters,
+            matched.scan.projection.as_deref(),
+            payload.schema(),
+        )
+        .ok()?
+        .map(Arc::new);
+        let columns = resolve_query_columns(
+            matched.proj_exprs,
+            matched.scan.projection.as_deref(),
             payload.schema(),
             output_schema,
+            filter.is_some(),
         )?;
         let batches: Arc<[RecordBatch]> = Arc::from(payload.batches());
         Some(Self {
             alias: alias.to_owned(),
-            work: Arc::new(ProjWork { batches, columns }),
+            work: Arc::new(ProjWork {
+                batches,
+                columns,
+                filter,
+            }),
             lanes: partitions.clamp(1, MAX_LANES),
             total_rows: table.num_rows(),
         })
@@ -109,6 +163,7 @@ impl NativeProjection {
             work: Arc::new(ProjWork {
                 batches: Arc::from([]),
                 columns: Arc::clone(&self.work.columns),
+                filter: self.work.filter.clone(),
             }),
             lanes: self.lanes,
             total_rows: 0,
@@ -123,6 +178,7 @@ impl NativeProjection {
             work: Arc::new(ProjWork {
                 batches: Arc::from(payload.batches()),
                 columns: Arc::clone(&self.work.columns),
+                filter: self.work.filter.clone(),
             }),
             lanes: self.lanes,
             total_rows: table.num_rows(),
@@ -144,6 +200,82 @@ impl NativeProjection {
         }
         execute_parallel(Arc::clone(&self.work), schema, &chunks, self.lanes, metrics)
     }
+}
+
+struct MatchedQuery<'a> {
+    proj_exprs: Option<&'a [Expr]>,
+    filters: Vec<&'a Expr>,
+    scan: &'a TableScan,
+}
+
+fn match_table_query(logical: &LogicalPlan, table_count: usize) -> Option<MatchedQuery<'_>> {
+    if table_count != 1 {
+        return None;
+    }
+    let (proj_exprs, below) = match logical {
+        LogicalPlan::Projection(proj) => (Some(proj.expr.as_slice()), proj.input.as_ref()),
+        other => (None, other),
+    };
+    let mut filters = Vec::new();
+    let mut cur = below;
+    while let LogicalPlan::Filter(filter) = cur {
+        filters.push(&filter.predicate);
+        cur = filter.input.as_ref();
+    }
+    let LogicalPlan::TableScan(scan) = cur else {
+        return None;
+    };
+    if scan.fetch.is_some() {
+        return None;
+    }
+    filters.extend(scan.filters.iter());
+    if proj_exprs.is_none() && filters.is_empty() {
+        return None;
+    }
+    Some(MatchedQuery {
+        proj_exprs,
+        filters,
+        scan,
+    })
+}
+
+fn resolve_identity_columns(
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+    output_schema: &Schema,
+) -> Option<Arc<[ProjColumn]>> {
+    let mut cols = Vec::with_capacity(output_schema.fields().len());
+    for field in output_schema.fields() {
+        let idx = column_index(field.name(), scan_projection, input_schema)?;
+        if input_schema.field(idx).data_type() != field.data_type() {
+            return None;
+        }
+        cols.push(ProjColumn::Input(idx));
+    }
+    Some(Arc::from(cols))
+}
+
+fn resolve_query_columns(
+    proj_exprs: Option<&[Expr]>,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+    output_schema: &Schema,
+    has_filter: bool,
+) -> Option<Arc<[ProjColumn]>> {
+    let Some(exprs) = proj_exprs else {
+        return resolve_identity_columns(scan_projection, input_schema, output_schema);
+    };
+    if exprs.len() != output_schema.fields().len() {
+        return None;
+    }
+    let mut cols = Vec::with_capacity(exprs.len());
+    let mut saw_computed = false;
+    for (expr, out_field) in exprs.iter().zip(output_schema.fields()) {
+        let col = resolve_column(expr, scan_projection, input_schema, out_field.data_type())?;
+        saw_computed |= !matches!(col, ProjColumn::Input(_));
+        cols.push(col);
+    }
+    (saw_computed || has_filter).then(|| Arc::from(cols))
 }
 
 #[derive(Clone)]
@@ -173,10 +305,20 @@ fn execute_serial(
     metrics: BaselineMetrics,
 ) -> SendableRecordBatchStream {
     let out_schema = Arc::clone(&schema);
-    let stream = stream::iter(chunks).map(move |chunk| {
-        let record = eval_chunk(&work, &out_schema, &chunk)?;
-        metrics.record_output(record.num_rows());
-        Ok(record)
+    let stream = stream::iter(chunks).filter_map(move |chunk| {
+        let work = Arc::clone(&work);
+        let out_schema = Arc::clone(&out_schema);
+        let metrics = metrics.clone();
+        async move {
+            match eval_chunk(&work, &out_schema, &chunk) {
+                Ok(Some(record)) => {
+                    metrics.record_output(record.num_rows());
+                    Some(Ok(record))
+                }
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
@@ -223,25 +365,50 @@ fn eval_group(
     schema: &SchemaRef,
     group: &[ProjChunk],
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    group
-        .iter()
-        .map(|chunk| eval_chunk(work, schema, chunk))
-        .collect()
+    let mut records = Vec::with_capacity(group.len());
+    for chunk in group {
+        if let Some(rec) = eval_chunk(work, schema, chunk)? {
+            records.push(rec);
+        }
+    }
+    Ok(records)
+}
+
+fn eval_filtered_chunk(
+    work: &ProjWork,
+    pred: &BoolExpr,
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> DataFusionResult<Option<RecordBatch>> {
+    let mut selection = eval_filter_selection(pred, batch, range)
+        .map_err(|_| DataFusionError::Internal("infallible native filter failed".into()))?;
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    let mut arrays = Vec::with_capacity(work.columns.len());
+    for col in work.columns.iter() {
+        arrays.push(eval_column_selected(batch, col, &mut selection)?);
+    }
+    Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
 }
 
 fn eval_chunk(
     work: &ProjWork,
     schema: &SchemaRef,
     chunk: &ProjChunk,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<Option<RecordBatch>> {
     let batch = &work.batches[chunk.batch_index];
+    if let Some(pred) = &work.filter {
+        return eval_filtered_chunk(work, pred, schema, batch, &chunk.range);
+    }
     let full = chunk.range.start == 0 && chunk.range.end == batch.num_rows();
     let arrays: Vec<ArrayRef> = work
         .columns
         .iter()
         .map(|col| eval_column(batch, col, &chunk.range, full))
         .collect();
-    Ok(RecordBatch::try_new(Arc::clone(schema), arrays)?)
+    Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
 }
 
 fn eval_column(
@@ -262,290 +429,42 @@ fn eval_column(
         ProjColumn::Affine { index, op } => {
             op.eval_slice(batch.column(*index).as_primitive::<Float64Type>(), range)
         }
-        ProjColumn::Expr(expr) => eval_float_expr_slice(expr, batch, range)
+        ProjColumn::Float(expr) => eval_float_expr_slice(expr, batch, range)
             .expect("NativeProjection only admits infallible FloatExpr"),
+        ProjColumn::Float32(expr) => eval_f32_expr_slice(expr, batch, range)
+            .expect("NativeProjection only admits infallible Float32Expr"),
+        ProjColumn::Bool(expr) => eval_bool_expr_slice(expr, batch, range)
+            .expect("NativeProjection only admits infallible BoolExpr"),
+        ProjColumn::Utf8(expr) => eval_utf8_expr_slice(expr, batch, range)
+            .expect("NativeProjection only admits infallible Utf8Expr"),
     }
 }
 
-fn match_table_projection(
-    logical: &LogicalPlan,
-    table_count: usize,
-) -> Option<(&Projection, &TableScan)> {
-    let LogicalPlan::Projection(proj) = logical else {
-        return None;
-    };
-    let LogicalPlan::TableScan(scan) = proj.input.as_ref() else {
-        return None;
-    };
-    (table_count == 1 && scan.filters.is_empty() && scan.fetch.is_none()).then_some((proj, scan))
-}
-
-fn resolve_columns(
-    exprs: &[Expr],
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-    output_schema: &Schema,
-) -> Option<Arc<[ProjColumn]>> {
-    if exprs.len() != output_schema.fields().len() {
-        return None;
-    }
-    let mut cols = Vec::with_capacity(exprs.len());
-    let mut saw_computed = false;
-    for (expr, out_field) in exprs.iter().zip(output_schema.fields()) {
-        let col = resolve_column(expr, scan_projection, input_schema, out_field.data_type())?;
-        if !matches!(col, ProjColumn::Input(_)) {
-            saw_computed = true;
+fn eval_column_selected(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    selection: &mut FilterSelection,
+) -> DataFusionResult<ArrayRef> {
+    let err = |_| DataFusionError::Internal("infallible native projection failed".into());
+    match col {
+        ProjColumn::Input(index) => {
+            filter_pass_through(batch.column(*index), selection).map_err(err)
         }
-        cols.push(col);
-    }
-    saw_computed.then(|| Arc::from(cols))
-}
-
-fn resolve_column(
-    expr: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-    out_type: &DataType,
-) -> Option<ProjColumn> {
-    let inner = unwrap_alias(expr);
-    if let Expr::Column(column) = inner {
-        let index = column_index(column.name(), scan_projection, input_schema)?;
-        return (input_schema.field(index).data_type() == out_type)
-            .then_some(ProjColumn::Input(index));
-    }
-    if out_type != &DataType::Float64 {
-        return None;
-    }
-    if let Some((index, op)) = parse_affine(inner, scan_projection, input_schema)
-        && input_schema.field(index).data_type() == &DataType::Float64
-    {
-        return Some(ProjColumn::Affine { index, op });
-    }
-    parse_float_expr(inner, scan_projection, input_schema).map(ProjColumn::Expr)
-}
-
-fn parse_float_binary(
-    left: &Expr,
-    op: Operator,
-    right: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<FloatExpr> {
-    let arith = map_bin_arith(op)?;
-    let lhs = parse_float_expr(left, scan_projection, input_schema)?;
-    let rhs = parse_float_expr(right, scan_projection, input_schema)?;
-    Some(FloatExpr::Binary {
-        op: arith,
-        left: Box::new(lhs),
-        right: Box::new(rhs),
-    })
-}
-
-fn parse_float_col(
-    name: &str,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<FloatExpr> {
-    let idx = column_index(name, scan_projection, input_schema)?;
-    (input_schema.field(idx).data_type() == &DataType::Float64).then_some(FloatExpr::Col(idx))
-}
-
-fn parse_float_expr(
-    expr: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<FloatExpr> {
-    match unwrap_alias(expr) {
-        Expr::Column(col) => parse_float_col(col.name(), scan_projection, input_schema),
-        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float64 => {
-            parse_float_cast(expr, scan_projection, input_schema)
+        ProjColumn::Affine { index, op } => Ok(op.eval_selected(
+            batch.column(*index).as_primitive::<Float64Type>(),
+            &selection.indices,
+        )),
+        ProjColumn::Float(expr) => {
+            eval_float_expr_selected(expr, batch, &selection.indices).map_err(err)
         }
-        Expr::Negative(inner) => parse_float_expr(inner, scan_projection, input_schema)
-            .map(|e| FloatExpr::Neg(Box::new(e))),
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            parse_float_binary(left, *op, right, scan_projection, input_schema)
+        ProjColumn::Float32(expr) => {
+            eval_f32_expr_selected(expr, batch, &selection.indices).map_err(err)
         }
-        Expr::ScalarFunction(func) => parse_float_udf(func, scan_projection, input_schema),
-        other => extract_f64_literal(other).map(FloatExpr::Lit),
-    }
-}
-
-fn parse_float_cast(
-    expr: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<FloatExpr> {
-    if let Expr::Column(col) = unwrap_alias(expr) {
-        let idx = column_index(col.name(), scan_projection, input_schema)?;
-        return match input_schema.field(idx).data_type() {
-            DataType::Float64 => Some(FloatExpr::Col(idx)),
-            DataType::Int64 => Some(FloatExpr::CastInt(idx)),
-            _ => None,
-        };
-    }
-    extract_f64_literal(expr).map(FloatExpr::Lit)
-}
-
-fn parse_float_udf(
-    func: &ScalarFunction,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<FloatExpr> {
-    let [arg] = func.args.as_slice() else {
-        return None;
-    };
-    let name = func.name();
-    if name.eq_ignore_ascii_case("abs") {
-        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
-        return Some(FloatExpr::Abs(Box::new(inner)));
-    }
-    if name.eq_ignore_ascii_case("exp") {
-        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
-        return Some(FloatExpr::Exp(Box::new(inner)));
-    }
-    None
-}
-
-const fn map_bin_arith(op: Operator) -> Option<BinArith> {
-    match op {
-        Operator::Plus => Some(BinArith::Add),
-        Operator::Minus => Some(BinArith::Sub),
-        Operator::Multiply => Some(BinArith::Mul),
-        Operator::Divide => Some(BinArith::Div),
-        _ => None,
-    }
-}
-
-fn unwrap_alias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    expr
-}
-
-fn column_index(
-    name: &str,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<usize> {
-    let index = input_schema.index_of(name).ok()?;
-    if let Some(proj) = scan_projection
-        && !proj.contains(&index)
-    {
-        return None;
-    }
-    Some(index)
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "integer literal is bounded to the exact 53-bit f64 mantissa range"
-)]
-fn extract_f64_literal(expr: &Expr) -> Option<f64> {
-    match unwrap_alias(expr) {
-        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float64 => {
-            extract_f64_literal(expr)
+        ProjColumn::Bool(expr) => {
+            eval_bool_expr_selected(expr, batch, &selection.indices).map_err(err)
         }
-        Expr::Literal(ScalarValue::Float64(Some(value)), _) => Some(*value),
-        Expr::Literal(ScalarValue::Float32(Some(value)), _) => Some(f64::from(*value)),
-        Expr::Literal(ScalarValue::Int64(Some(value)), _)
-            if value.unsigned_abs() <= (1_u64 << 53) =>
-        {
-            Some(*value as f64)
+        ProjColumn::Utf8(expr) => {
+            eval_utf8_expr_selected(expr, batch, &selection.indices).map_err(err)
         }
-        _ => None,
     }
-}
-
-fn parse_col_mul(
-    expr: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<(usize, f64)> {
-    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = unwrap_alias(expr) else {
-        return None;
-    };
-    if *op != Operator::Multiply {
-        return None;
-    }
-    if let (Expr::Column(col), Some(factor)) = (unwrap_alias(left), extract_f64_literal(right)) {
-        return Some((
-            column_index(col.name(), scan_projection, input_schema)?,
-            factor,
-        ));
-    }
-    if let (Some(factor), Expr::Column(col)) = (extract_f64_literal(left), unwrap_alias(right)) {
-        return Some((
-            column_index(col.name(), scan_projection, input_schema)?,
-            factor,
-        ));
-    }
-    None
-}
-
-fn parse_affine(
-    expr: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<(usize, AffineOp)> {
-    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = unwrap_alias(expr) else {
-        return None;
-    };
-    match *op {
-        Operator::Multiply => parse_col_mul(expr, scan_projection, input_schema)
-            .map(|(index, factor)| (index, AffineOp::Mul(factor))),
-        Operator::Plus => parse_add(left, right, scan_projection, input_schema),
-        Operator::Minus => parse_sub(left, right, scan_projection, input_schema),
-        _ => None,
-    }
-}
-
-fn parse_add_ordered(
-    expr: &Expr,
-    offset: f64,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<(usize, AffineOp)> {
-    if let Some((index, factor)) = parse_col_mul(expr, scan_projection, input_schema) {
-        return Some((index, AffineOp::MulAdd(factor, offset)));
-    }
-    let Expr::Column(col) = unwrap_alias(expr) else {
-        return None;
-    };
-    Some((
-        column_index(col.name(), scan_projection, input_schema)?,
-        AffineOp::Add(offset),
-    ))
-}
-
-fn parse_add(
-    left: &Expr,
-    right: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<(usize, AffineOp)> {
-    if let Some(offset) = extract_f64_literal(right) {
-        return parse_add_ordered(left, offset, scan_projection, input_schema);
-    }
-    let offset = extract_f64_literal(left)?;
-    parse_add_ordered(right, offset, scan_projection, input_schema)
-}
-
-fn parse_sub(
-    left: &Expr,
-    right: &Expr,
-    scan_projection: Option<&[usize]>,
-    input_schema: &Schema,
-) -> Option<(usize, AffineOp)> {
-    let offset = extract_f64_literal(right)?;
-    if let Some((index, factor)) = parse_col_mul(left, scan_projection, input_schema) {
-        return Some((index, AffineOp::MulSub(factor, offset)));
-    }
-    if let Expr::Column(col) = unwrap_alias(left) {
-        return Some((
-            column_index(col.name(), scan_projection, input_schema)?,
-            AffineOp::Sub(offset),
-        ));
-    }
-    None
 }

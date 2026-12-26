@@ -1278,9 +1278,27 @@ impl DataFusionRuntime {
         execution_ns: u64,
         lanes: usize,
     ) {
-        let input_rows = input.num_rows();
+        self.record_native_expression_metric_stage(
+            node_id,
+            input,
+            input.num_rows(),
+            output_rows,
+            execution_ns,
+            lanes,
+        );
+    }
+
+    pub(crate) fn record_native_expression_metric_stage(
+        &self,
+        node_id: Option<&str>,
+        input: &Batch,
+        input_rows: usize,
+        output_rows: usize,
+        execution_ns: u64,
+        lanes: usize,
+    ) {
         let (active_entities, active_entities_source) =
-            single_batch_active_entities(input, input_rows);
+            single_batch_active_entities(input, input.num_rows());
         let (decision, reused) = self.native_expression_decision(input);
         let physical_plan = if self.config.collect_diagnostics {
             format!("CalcFlowNativeExpressionExec: route=native_arrow, parallelism={lanes}")
