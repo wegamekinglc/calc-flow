@@ -1017,3 +1017,104 @@ async fn extended_bool_is_null_coalesce_and_filtered_sel_match_datafusion() {
     let expected = run_datafusion_reference(&sql, batch).await;
     assert_records_bit_equal_nan_canonical(&actual, &expected);
 }
+
+#[tokio::test]
+async fn native_cast_rhs_fused_chains_and_i64_dynamic_match_datafusion() {
+    let batch = extended_batch(128, false);
+    let exprs = vec![
+        "price + CAST(qty AS DOUBLE) AS p_add_i64".into(),
+        "price - CAST(qty AS DOUBLE) AS p_sub_i64".into(),
+        "price * CAST(qty AS DOUBLE) AS p_mul_i64".into(),
+        "price / CAST(qty AS DOUBLE) AS p_div_i64".into(),
+        "price + CAST(f32_col AS DOUBLE) AS p_add_f32".into(),
+        "price - CAST(f32_col AS DOUBLE) AS p_sub_f32".into(),
+        "price * CAST(f32_col AS DOUBLE) AS p_mul_f32".into(),
+        "price / (CAST(f32_col AS DOUBLE) + 10.0) AS p_div_f32".into(),
+        "price + CAST(i32_col AS DOUBLE) AS p_add_i32".into(),
+        "price - CAST(i32_col AS DOUBLE) AS p_sub_i32".into(),
+        "price * CAST(i32_col AS DOUBLE) AS p_mul_i32".into(),
+        "price / (CAST(i32_col AS DOUBLE) + 10.0) AS p_div_i32".into(),
+        "CAST(u32_col AS DOUBLE) + CAST(qty + 1 AS DOUBLE) AS dyn_cast1".into(),
+        "CAST(i32_col + CAST(1 AS INT) AS DOUBLE) + CAST(f32_col + CAST(1.0 AS FLOAT) AS DOUBLE) AS dyn_cast2".into(),
+        "EXP(price * 0.01) + LN(price) + ABS(price - 105.0) + (-price) + SQRT(price) AS unaries".into(),
+        "(price + 1.0) + close AS c_lit_c1".into(),
+        "(price * 2.0) - close AS c_lit_c2".into(),
+        "price + (close * 2.0) AS c_rhs_chain".into(),
+        "price + ABS(close - 102.0) AS c_abs_rhs".into(),
+        "price + SQRT(close) AS c_sqrt_rhs".into(),
+        "qty + CAST(i32_col AS BIGINT) AS i64_add".into(),
+        "(qty + 1) - (qty * 2) + ABS(-qty) AS i64_dyn".into(),
+        "CASE WHEN qty > 2 THEN qty * 2 ELSE qty + 1 END AS i64_case".into(),
+        "COALESCE(qty, 0) AS i64_coal".into(),
+        "COALESCE(i32_col, CAST(0 AS INT)) AS i32_coal".into(),
+        "CASE WHEN price > 102.0 THEN high * 2.0 ELSE low + 1.0 END AS where_mul_add".into(),
+        "CASE WHEN price > 102.0 THEN high - 1.0 ELSE low / 2.0 END AS where_sub_div".into(),
+    ];
+    for filter in [
+        None,
+        Some("symbol IN ('S0', 'S1', 'S2') AND price > 100.0 AND f32_col >= CAST(0.0 AS FLOAT) AND qty >= 1 AND i32_col >= CAST(0 AS INT) AND opt_val IS NOT NULL".to_string()),
+    ] {
+        let sql = match &filter {
+            Some(f) => format!("SELECT {} FROM input WHERE {f}", exprs.join(", ")),
+            None => format!("SELECT {} FROM input", exprs.join(", ")),
+        };
+        let actual = run_expression(exprs.clone(), filter, batch.clone(), 1).await;
+        let expected = run_datafusion_reference(&sql, batch.clone()).await;
+        assert_records_bit_equal_nan_canonical(&actual, &expected);
+    }
+}
+
+#[tokio::test]
+async fn native_typed_f32_i32_is_null_and_parallel_heavy_match_datafusion() {
+    let small = extended_batch(128, true);
+    let exprs = vec![
+        "f32_col + f32_col AS f32_add".into(),
+        "f32_col - CAST(1.0 AS FLOAT) AS f32_sub".into(),
+        "f32_col * CAST(2.0 AS FLOAT) AS f32_mul".into(),
+        "f32_col / CAST(2.0 AS FLOAT) AS f32_div".into(),
+        "-f32_col AS f32_neg".into(),
+        "ABS(f32_col) AS f32_abs".into(),
+        "CAST(price AS FLOAT) AS f32_cast".into(),
+        "i32_col + i32_col AS i32_add".into(),
+        "i32_col - CAST(1 AS INT) AS i32_sub".into(),
+        "i32_col * CAST(2 AS INT) AS i32_mul".into(),
+        "-i32_col AS i32_neg".into(),
+        "ABS(i32_col) AS i32_abs".into(),
+        "COALESCE(symbol, 'fallback') AS u_coal".into(),
+        "'const_str' AS u_lit".into(),
+        "SQRT(opt_val) AS nullable_sqrt".into(),
+        "(qty + 1) IS NULL AS i64_null".into(),
+        "(i32_col + CAST(1 AS INT)) IS NOT NULL AS i32_nn".into(),
+        "(f32_col + CAST(1.0 AS FLOAT)) IS NULL AS f32_null".into(),
+        "(NOT flag) IS NULL AS bool_null".into(),
+        "COALESCE(symbol, NULL) IS NOT NULL AS u_nn".into(),
+        "(CASE WHEN flag THEN TRUE ELSE FALSE END) AS b_case".into(),
+        "COALESCE(flag, FALSE) AS b_coal".into(),
+        "price < close AS cmp_f64".into(),
+        "f32_col < CAST(10.0 AS FLOAT) AS cmp_f32".into(),
+        "qty = 3 AS cmp_i64".into(),
+        "i32_col < CAST(5 AS INT) AS cmp_i32".into(),
+        "symbol = 'S0' AS cmp_u".into(),
+    ];
+    for filter in [None, Some("flag = TRUE".to_string())] {
+        let sql = match &filter {
+            Some(f) => format!("SELECT {} FROM input WHERE {f}", exprs.join(", ")),
+            None => format!("SELECT {} FROM input", exprs.join(", ")),
+        };
+        let actual = run_expression(exprs.clone(), filter, small.clone(), 1).await;
+        let expected = run_datafusion_reference(&sql, small.clone()).await;
+        assert_records_bit_equal_nan_canonical(&actual, &expected);
+    }
+
+    // Exercise parallel heavy-op detection (`ir::float_has_heavy_op`) on 70k rows.
+    let big = extended_batch(70_000, false);
+    let heavy_exprs = vec![
+        "EXP(price * 0.005) + SQRT(close) AS heavy1".into(),
+        "CASE WHEN price > 102.0 THEN SQRT(price) ELSE ABS(low) END AS heavy2".into(),
+        "COALESCE(opt_val, price * 0.5) AS heavy3".into(),
+    ];
+    let heavy_sql = format!("SELECT {} FROM input", heavy_exprs.join(", "));
+    let actual_big = run_expression(heavy_exprs, None, big.clone(), 4).await;
+    let expected_big = run_datafusion_reference(&heavy_sql, big).await;
+    assert_records_bit_equal_nan_canonical(&actual_big, &expected_big);
+}

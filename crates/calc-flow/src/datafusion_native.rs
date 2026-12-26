@@ -768,4 +768,116 @@ mod projection_tests {
             assert_eq!(cat(&out2), cat(&ref2), "mismatch on `{sql}` (256)");
         }
     }
+
+    fn make_parallel_projection_tables(rows: u32) -> BTreeMap<String, Batch> {
+        use datafusion::arrow::array::{
+            ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, StringArray, UInt64Array,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("symbol", DataType::Utf8, true),
+            Field::new("high", DataType::Float64, true),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("qty", DataType::Int64, false),
+            Field::new("f32_col", DataType::Float32, false),
+            Field::new("i32_col", DataType::Int32, false),
+            Field::new("flag", DataType::Boolean, true),
+        ]));
+        let rec = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from_iter_values((0..rows).map(u64::from))) as ArrayRef,
+                Arc::new(
+                    (0..rows)
+                        .map(|i| (!i.is_multiple_of(13)).then(|| format!("S{}", i % 5)))
+                        .collect::<StringArray>(),
+                ),
+                Arc::new(
+                    (0..rows)
+                        .map(|i| (!i.is_multiple_of(11)).then(|| 104.0 + f64::from(i % 15)))
+                        .collect::<Float64Array>(),
+                ),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|i| 94.0 + f64::from(i % 9)),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|i| 100.0 + f64::from(i % 10)),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| i64::from(i % 8) + 1),
+                )),
+                Arc::new(Float32Array::from_iter_values(
+                    (0..rows).map(|i| 2.0_f32 + f32::from(u16::try_from(i % 7).unwrap())),
+                )),
+                Arc::new(Int32Array::from_iter_values(
+                    (0..rows).map(|i| i32::try_from(i % 6).unwrap()),
+                )),
+                Arc::new(
+                    (0..rows)
+                        .map(|i| (!i.is_multiple_of(7)).then(|| i.is_multiple_of(2)))
+                        .collect::<BooleanArray>(),
+                ),
+            ],
+        )
+        .unwrap();
+        BTreeMap::from([(
+            "input".to_string(),
+            Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+        )])
+    }
+
+    #[tokio::test]
+    async fn native_projection_exec_parallel_casts_and_filters_match_datafusion() {
+        let tables = make_parallel_projection_tables(70_000);
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        let queries = [
+            "SELECT close - 1.5 AS shifted, \
+             CAST(f32_col AS DOUBLE) + CAST(i32_col AS DOUBLE) + CAST(qty AS DOUBLE) AS up, \
+             CAST(close AS FLOAT) + CAST(i32_col AS FLOAT) + CAST(qty AS FLOAT) + CAST(1.5 AS FLOAT) AS down, \
+             CASE WHEN close > 104.0 THEN close ELSE low END AS c_f64, \
+             COALESCE(high, low, 0.0) AS f_coal, \
+             'UNK' AS s_lit, \
+             (qty = 3 OR i32_col != 1 OR f32_col <= CAST(4.0 AS FLOAT) OR NOT flag) AS cond_b \
+             FROM input \
+             WHERE qty IN (1, 2, 3, 4, NULL) AND close <= 108.0 AND close != 103.0 \
+             AND f32_col < CAST(7.0 AS FLOAT) AND (high + 1.0) IS NOT NULL AND symbol IS NOT NULL",
+            "SELECT * FROM input WHERE qty IN (1, 2, 3) AND i32_col >= 1 AND high IS NOT NULL",
+            "SELECT sequence, CAST(close AS FLOAT) AS f32_c, 'X' AS u_c, \
+             (close < 105.0 AND qty >= 2) AS b_c, close * 2.0 - 1.0 AS aff \
+             FROM input",
+        ];
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        let ref_rt = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        for sql in queries {
+            let query = parse_select_query(sql).unwrap();
+            let rt = DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true)
+                .unwrap();
+            let actual = rt.sql_validated(&query, &tables, None).await.unwrap();
+            let plan = rt
+                .metrics()
+                .last()
+                .map_or("", |m| m.physical_plan.as_str())
+                .to_owned();
+            assert!(
+                plan.contains("CalcFlowNativeProjectionExec"),
+                "expected native projection for `{sql}`, got:\n{plan}"
+            );
+            let expected = ref_rt.sql_ordered(&query, &tables, None).await.unwrap();
+            let cat = |b: &Batch| {
+                datafusion::arrow::compute::concat_batches(
+                    b.table_payload().unwrap().schema(),
+                    b.table_payload().unwrap().batches(),
+                )
+                .unwrap()
+            };
+            assert_eq!(cat(&actual), cat(&expected), "mismatch on `{sql}`");
+        }
+    }
 }
