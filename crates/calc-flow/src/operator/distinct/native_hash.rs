@@ -205,11 +205,20 @@ where
     T::Native: Eq + Copy + Send + Sync,
 {
     let total_rows: usize = ctx.batches.iter().map(RecordBatch::num_rows).sum();
-    let (mut uniques, has_null) = if ctx.lanes > 1 && total_rows >= PARALLEL_DISTINCT_ROWS {
+    let (uniques, has_null) = if ctx.lanes > 1 && total_rows >= PARALLEL_DISTINCT_ROWS {
         dedup_prim_parallel::<T>(ctx.batches, col_idx, ctx.lanes, to_u64, ctx.check)?
     } else {
         dedup_prim_serial::<T>(ctx.batches, col_idx, to_u64, ctx.check)?
     };
+    materialize_prim_distinct::<T>(ctx, col_idx, uniques, has_null)
+}
+
+fn materialize_prim_distinct<T: ArrowPrimitiveType>(
+    ctx: &DistinctCtx<'_>,
+    col_idx: usize,
+    mut uniques: Vec<T::Native>,
+    has_null: bool,
+) -> Result<owned::OwnedBatch> {
     let out_rows = uniques.len() + usize::from(has_null);
     let (data_lease, meta_lease) = owned::reserve_detached_output(
         ctx.output_schema,

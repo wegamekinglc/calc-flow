@@ -706,6 +706,26 @@ where
     Ok(())
 }
 
+#[inline]
+fn advance_nullable_lower<T: ArrowPrimitiveType>(
+    arr: &PrimitiveArray<T>,
+    vals: &[T::Native],
+    lower: &mut usize,
+    start: usize,
+    sum: &mut i128,
+    count: &mut usize,
+) where
+    T::Native: Into<i128>,
+{
+    while *lower < start {
+        if arr.is_valid(*lower) {
+            *sum -= vals[*lower].into();
+            *count -= 1;
+        }
+        *lower += 1;
+    }
+}
+
 fn eval_sum_one_nullable_partition<T, O, F>(
     arr: &PrimitiveArray<T>,
     vals: &[T::Native],
@@ -727,13 +747,7 @@ where
     for row in s..e {
         owned::check_row(row, spec.check)?;
         let start = spec.frame.start(row, s);
-        while lower < start {
-            if arr.is_valid(lower) {
-                sum -= vals[lower].into();
-                count -= 1;
-            }
-            lower += 1;
-        }
+        advance_nullable_lower(arr, vals, &mut lower, start, &mut sum, &mut count);
         if arr.is_valid(row) {
             sum += vals[row].into();
             count += 1;

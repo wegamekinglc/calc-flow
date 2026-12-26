@@ -259,25 +259,37 @@ where
             .as_any()
             .downcast_ref::<PrimitiveArray<T>>()
             .unwrap();
-        if arr.null_count() != 0 {
+        insert_unique_int_array(arr, &mut seen, check)?;
+    }
+    check()
+}
+
+fn insert_unique_int_array<T: ArrowPrimitiveType>(
+    arr: &PrimitiveArray<T>,
+    seen: &mut hashbrown::HashSet<T::Native, ahash::RandomState>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()>
+where
+    T::Native: Eq + std::hash::Hash + Copy,
+{
+    if arr.null_count() != 0 {
+        return Err(invalid(
+            "sort.spec.ties",
+            "ordering_required",
+            "sequence must be non-NULL and unique over the whole H",
+        ));
+    }
+    for (row, &val) in arr.values().iter().enumerate() {
+        owned::check_row(row, check)?;
+        if !seen.insert(val) {
             return Err(invalid(
                 "sort.spec.ties",
                 "ordering_required",
-                "sequence must be non-NULL and unique over the whole H",
+                "sequence tuple must be unique over the whole H; candidate not committed",
             ));
         }
-        for (row, &val) in arr.values().iter().enumerate() {
-            owned::check_row(row, check)?;
-            if !seen.insert(val) {
-                return Err(invalid(
-                    "sort.spec.ties",
-                    "ordering_required",
-                    "sequence tuple must be unique over the whole H; candidate not committed",
-                ));
-            }
-        }
     }
-    check()
+    Ok(())
 }
 
 fn check_strictly_increasing_all<T: ArrowPrimitiveType>(
