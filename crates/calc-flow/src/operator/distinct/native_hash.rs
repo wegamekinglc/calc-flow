@@ -1489,20 +1489,22 @@ mod tests {
                 RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(Int8Array::from_iter(
+                        Arc::new(
                             vals.iter()
-                                .map(|&v| (v != 0).then(|| i8::try_from(v).unwrap())),
-                        )),
+                                .map(|&v| (v != 0).then(|| i8::try_from(v).unwrap()))
+                                .collect::<Int8Array>(),
+                        ),
                         Arc::new(Int16Array::from_iter_values(
                             vals.iter().map(|&v| i16::try_from(v).unwrap()),
                         )),
                         Arc::new(Int32Array::from_iter_values(
                             vals.iter().map(|&v| i32::try_from(v).unwrap()),
                         )),
-                        Arc::new(Int64Array::from_iter(
+                        Arc::new(
                             vals.iter()
-                                .map(|&v| (v != 0).then(|| i64::try_from(v).unwrap())),
-                        )),
+                                .map(|&v| (v != 0).then(|| i64::try_from(v).unwrap()))
+                                .collect::<Int64Array>(),
+                        ),
                         Arc::new(UInt8Array::from_iter_values(
                             vals.iter().map(|&v| u8::try_from(v).unwrap()),
                         )),
@@ -1512,10 +1514,11 @@ mod tests {
                         Arc::new(UInt32Array::from_iter_values(
                             vals.iter().map(|&v| u32::try_from(v).unwrap()),
                         )),
-                        Arc::new(UInt64Array::from_iter(
+                        Arc::new(
                             vals.iter()
-                                .map(|&v| (v != 0).then(|| u64::try_from(v).unwrap())),
-                        )),
+                                .map(|&v| (v != 0).then(|| u64::try_from(v).unwrap()))
+                                .collect::<UInt64Array>(),
+                        ),
                         Arc::new(Date32Array::from_iter_values(
                             vals.iter().map(|&v| i32::try_from(v).unwrap()),
                         )),
@@ -1569,19 +1572,30 @@ mod tests {
                 RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(StringArray::from_iter(
-                            (0..n).map(|i| (i % 40 != 0).then(|| format!("S{}", i % 20))),
-                        )),
-                        Arc::new(StringArray::from_iter((0..n).map(|i| {
-                            (i % 40 != 0)
-                                .then(|| format!("LONG_STRING_VALUE_EXCEEDING_16_{}", i % 20))
-                        }))),
-                        Arc::new(LargeStringArray::from_iter(
-                            (0..n).map(|i| (i % 40 != 0).then(|| format!("LS{}", i % 10))),
-                        )),
-                        Arc::new(Int64Array::from_iter(
-                            (0..n).map(|i| (i % 30 != 0).then(|| i64::try_from(i % 15).unwrap())),
-                        )),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| (i % 40 != 0).then(|| format!("S{}", i % 20)))
+                                .collect::<StringArray>(),
+                        ),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| {
+                                    (i % 40 != 0).then(|| {
+                                        format!("LONG_STRING_VALUE_EXCEEDING_16_{}", i % 20)
+                                    })
+                                })
+                                .collect::<StringArray>(),
+                        ),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| (i % 40 != 0).then(|| format!("LS{}", i % 10)))
+                                .collect::<LargeStringArray>(),
+                        ),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| (i % 30 != 0).then(|| i64::try_from(i % 15).unwrap()))
+                                .collect::<Int64Array>(),
+                        ),
                         Arc::new(Int32Array::from_iter_values(
                             (0..n).map(|i| i32::try_from(i % 10).unwrap()),
                         )),
@@ -1591,12 +1605,16 @@ mod tests {
                         Arc::new(UInt32Array::from_iter_values(
                             (0..n).map(|i| u32::try_from(i % 10).unwrap()),
                         )),
-                        Arc::new(BooleanArray::from_iter(
-                            (0..n).map(|i| (i % 15 != 0).then_some(i % 2 == 0)),
-                        )),
-                        Arc::new(Date32Array::from_iter(
-                            (0..n).map(|i| (i % 25 != 0).then(|| i32::try_from(i % 12).unwrap())),
-                        )),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| (i % 15 != 0).then_some(i % 2 == 0))
+                                .collect::<BooleanArray>(),
+                        ),
+                        Arc::new(
+                            (0..n)
+                                .map(|i| (i % 25 != 0).then(|| i32::try_from(i % 12).unwrap()))
+                                .collect::<Date32Array>(),
+                        ),
                     ],
                 )
                 .unwrap()

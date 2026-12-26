@@ -835,21 +835,27 @@ mod tests {
             Arc::new(Int8Array::from_iter_values(
                 (0..rows).map(|i| i8::try_from(i % 10).unwrap()),
             )),
-            Arc::new(Int16Array::from_iter(
-                (0..rows).map(|i| (i % 7 != 0).then(|| i16::try_from(i % 50).unwrap())),
-            )),
+            Arc::new(
+                (0..rows)
+                    .map(|i| (i % 7 != 0).then(|| i16::try_from(i % 50).unwrap()))
+                    .collect::<Int16Array>(),
+            ),
             Arc::new(Int32Array::from_iter_values(
                 (0..rows).map(|i| i32::try_from(i % 100).unwrap()),
             )),
-            Arc::new(Int64Array::from_iter(
-                (0..rows).map(|i| (i % 5 != 0).then(|| i64::try_from(i % 100).unwrap())),
-            )),
+            Arc::new(
+                (0..rows)
+                    .map(|i| (i % 5 != 0).then(|| i64::try_from(i % 100).unwrap()))
+                    .collect::<Int64Array>(),
+            ),
             Arc::new(UInt8Array::from_iter_values(
                 (0..rows).map(|i| u8::try_from(i % 10).unwrap()),
             )),
-            Arc::new(UInt16Array::from_iter(
-                (0..rows).map(|i| (i % 9 != 0).then(|| u16::try_from(i % 50).unwrap())),
-            )),
+            Arc::new(
+                (0..rows)
+                    .map(|i| (i % 9 != 0).then(|| u16::try_from(i % 50).unwrap()))
+                    .collect::<UInt16Array>(),
+            ),
             Arc::new(UInt32Array::from_iter_values(
                 (0..rows).map(|i| u32::try_from(i % 100).unwrap()),
             )),

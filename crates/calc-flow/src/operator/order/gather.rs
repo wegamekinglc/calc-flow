@@ -508,19 +508,22 @@ mod tests {
             .map(|i| offset + i64::try_from(i).unwrap())
             .collect();
         let cols: Vec<ArrayRef> = vec![
-            Arc::new(Int8Array::from_iter(
+            Arc::new(
                 idx.iter()
-                    .map(|&v| (v % 11 != 0).then(|| i8::try_from(v % 120).unwrap())),
-            )),
+                    .map(|&v| (v % 11 != 0).then(|| i8::try_from(v % 120).unwrap()))
+                    .collect::<Int8Array>(),
+            ),
             Arc::new(Int16Array::from_iter_values(
                 idx.iter().map(|&v| i16::try_from(v % 1000).unwrap()),
             )),
             Arc::new(Int32Array::from_iter_values(
                 idx.iter().map(|&v| i32::try_from(v).unwrap()),
             )),
-            Arc::new(Int64Array::from_iter(
-                idx.iter().map(|&v| (v % 17 != 0).then_some(v)),
-            )),
+            Arc::new(
+                idx.iter()
+                    .map(|&v| (v % 17 != 0).then_some(v))
+                    .collect::<Int64Array>(),
+            ),
             Arc::new(UInt8Array::from_iter_values(
                 idx.iter()
                     .map(|&v| u8::try_from(v.rem_euclid(200)).unwrap()),
@@ -539,9 +542,11 @@ mod tests {
                 idx.iter()
                     .map(|&v| f32::from(i16::try_from(v % 1000).unwrap())),
             )),
-            Arc::new(Float64Array::from_iter(idx.iter().map(|&v| {
-                (v % 13 != 0).then(|| f64::from(i32::try_from(v).unwrap()))
-            }))),
+            Arc::new(
+                idx.iter()
+                    .map(|&v| (v % 13 != 0).then(|| f64::from(i32::try_from(v).unwrap())))
+                    .collect::<Float64Array>(),
+            ),
             Arc::new(Date32Array::from_iter_values(
                 idx.iter().map(|&v| i32::try_from(v % 10_000).unwrap()),
             )),
@@ -552,21 +557,27 @@ mod tests {
             Arc::new(TimestampMicrosecondArray::from_iter_values(
                 idx.iter().copied(),
             )),
-            Arc::new(BooleanArray::from_iter(
-                idx.iter().map(|&v| (v % 9 != 0).then_some(v % 2 == 0)),
-            )),
+            Arc::new(
+                idx.iter()
+                    .map(|&v| (v % 9 != 0).then_some(v % 2 == 0))
+                    .collect::<BooleanArray>(),
+            ),
             Arc::new(StringArray::from_iter_values(
                 idx.iter().map(|v| format!("s{v}")),
             )),
-            Arc::new(StringArray::from_iter(
-                idx.iter().map(|&v| (v % 7 != 0).then(|| format!("n{v}"))),
-            )),
+            Arc::new(
+                idx.iter()
+                    .map(|&v| (v % 7 != 0).then(|| format!("n{v}")))
+                    .collect::<StringArray>(),
+            ),
             Arc::new(LargeStringArray::from_iter_values(
                 idx.iter().map(|v| format!("ls{v}")),
             )),
-            Arc::new(LargeStringArray::from_iter(
-                idx.iter().map(|&v| (v % 5 != 0).then(|| format!("ln{v}"))),
-            )),
+            Arc::new(
+                idx.iter()
+                    .map(|&v| (v % 5 != 0).then(|| format!("ln{v}")))
+                    .collect::<LargeStringArray>(),
+            ),
         ];
         RecordBatch::try_new(schema, cols).unwrap()
     }
