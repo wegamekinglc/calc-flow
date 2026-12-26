@@ -46,21 +46,7 @@ impl MultiOutput {
             let OutputCol::Float(expr) = col else {
                 continue;
             };
-            let start = plan.values.len();
-            let Some((slot, count)) = plan.output(expr) else {
-                plan.values.truncate(start);
-                continue;
-            };
-            steps += count;
-            let index = plan
-                .results
-                .iter()
-                .position(|&id| id == slot)
-                .unwrap_or_else(|| {
-                    plan.results.push(slot);
-                    plan.results.len() - 1
-                });
-            plan.outputs.push((position, index));
+            steps += plan.add_output(position, expr);
             if plan.outputs.len() == MAX_OUTPUTS {
                 break;
             }
@@ -69,6 +55,24 @@ impl MultiOutput {
         // reuse a computed value. Repeated input columns alone do not count.
         let admitted = plan.outputs.len() >= 2 && (lanes > 1 || plan.distinct_steps() < steps);
         admitted.then_some(plan)
+    }
+
+    fn add_output(&mut self, position: usize, expr: &FloatExpr) -> usize {
+        let start = self.values.len();
+        let Some((slot, steps)) = self.output(expr) else {
+            self.values.truncate(start);
+            return 0;
+        };
+        let index = self
+            .results
+            .iter()
+            .position(|&id| id == slot)
+            .unwrap_or_else(|| {
+                self.results.push(slot);
+                self.results.len() - 1
+            });
+        self.outputs.push((position, index));
+        steps
     }
 
     fn distinct_steps(&self) -> usize {
@@ -93,20 +97,7 @@ impl MultiOutput {
         let FloatExpr::Binary { op, left, right } = expr else {
             return None;
         };
-        if let (
-            BinArith::Div,
-            FloatExpr::Binary {
-                op: BinArith::Mul,
-                left: a,
-                right: b,
-            },
-            FloatExpr::Lit(divisor),
-        ) = (op, left.as_ref(), right.as_ref())
-            && let (FloatExpr::Col(x), FloatExpr::Col(y)) = (a.as_ref(), b.as_ref())
-        {
-            let x = self.intern(Value::Input(*x))?;
-            let y = self.intern(Value::Input(*y))?;
-            let slot = self.intern(Value::ScaledProduct(x, y, divisor.to_bits()))?;
+        if let Some(slot) = self.scaled_product(*op, left, right) {
             return Some((slot, 1));
         }
         // Leave simple column operations and affine chains to the existing
@@ -118,6 +109,32 @@ impl MultiOutput {
         }
         let (slot, ops) = self.lower(expr)?;
         (ops >= 3).then_some((slot, ops))
+    }
+
+    fn scaled_product(
+        &mut self,
+        op: BinArith,
+        left: &FloatExpr,
+        right: &FloatExpr,
+    ) -> Option<usize> {
+        let (
+            BinArith::Div,
+            FloatExpr::Binary {
+                op: BinArith::Mul,
+                left: a,
+                right: b,
+            },
+            FloatExpr::Lit(divisor),
+        ) = (op, left, right)
+        else {
+            return None;
+        };
+        let (FloatExpr::Col(x), FloatExpr::Col(y)) = (a.as_ref(), b.as_ref()) else {
+            return None;
+        };
+        let a = self.intern(Value::Input(*x))?;
+        let b = self.intern(Value::Input(*y))?;
+        self.intern(Value::ScaledProduct(a, b, divisor.to_bits()))
     }
 
     fn lower(&mut self, expr: &FloatExpr) -> Option<(usize, usize)> {
@@ -135,15 +152,12 @@ impl MultiOutput {
         Some((self.intern(value)?, ops))
     }
 
-    pub(super) fn evaluate(
+    fn prepare_inputs<'a>(
         &self,
-        batch: &RecordBatch,
+        batch: &'a RecordBatch,
         range: &Range<usize>,
-    ) -> Option<Vec<(usize, ArrayRef)>> {
-        if range.len() < WIDTH {
-            return None;
-        }
-        let mut tiles = vec![[0.0; WIDTH]; self.values.len()];
+        tiles: &mut [Tile],
+    ) -> Option<Vec<(usize, &'a [f64])>> {
         let mut inputs = Vec::new();
         for (slot, &value) in self.values.iter().enumerate() {
             match value {
@@ -158,7 +172,19 @@ impl MultiOutput {
                 _ => {}
             }
         }
+        Some(inputs)
+    }
 
+    pub(super) fn evaluate(
+        &self,
+        batch: &RecordBatch,
+        range: &Range<usize>,
+    ) -> Option<Vec<(usize, ArrayRef)>> {
+        if range.len() < WIDTH {
+            return None;
+        }
+        let mut tiles = vec![[0.0; WIDTH]; self.values.len()];
+        let inputs = self.prepare_inputs(batch, range, &mut tiles)?;
         let mut buffers: Vec<_> = self
             .results
             .iter()
@@ -171,20 +197,7 @@ impl MultiOutput {
             }
             for (slot, &value) in self.values.iter().enumerate() {
                 let (read, write) = tiles.split_at_mut(slot);
-                let dst = &mut write[0];
-                match value {
-                    Value::Binary(op, a, b) => match op {
-                        BinArith::Add => apply(dst, &read[a], &read[b], len, |x, y| x + y),
-                        BinArith::Sub => apply(dst, &read[a], &read[b], len, |x, y| x - y),
-                        BinArith::Mul => apply(dst, &read[a], &read[b], len, |x, y| x * y),
-                        BinArith::Div => apply(dst, &read[a], &read[b], len, |x, y| x / y),
-                    },
-                    Value::ScaledProduct(a, b, bits) => {
-                        let scale = f64::from_bits(bits);
-                        apply(dst, &read[a], &read[b], len, |x, y| x * y / scale);
-                    }
-                    Value::Input(_) | Value::Literal(_) => {}
-                }
+                value.evaluate_into(read, &mut write[0], len);
             }
             for (&slot, buffer) in self.results.iter().zip(&mut buffers) {
                 buffer.extend_from_slice(&tiles[slot][..len]);
@@ -200,6 +213,30 @@ impl MultiOutput {
                 .map(|&(pos, id)| (pos, Arc::clone(&arrays[id])))
                 .collect(),
         )
+    }
+}
+
+impl Value {
+    #[inline]
+    fn evaluate_into(self, read: &[Tile], dst: &mut Tile, len: usize) {
+        match self {
+            Self::Binary(op, a, b) => apply_binary(op, dst, &read[a], &read[b], len),
+            Self::ScaledProduct(a, b, bits) => {
+                let scale = f64::from_bits(bits);
+                apply(dst, &read[a], &read[b], len, |x, y| x * y / scale);
+            }
+            Self::Input(_) | Self::Literal(_) => {}
+        }
+    }
+}
+
+#[inline]
+fn apply_binary(op: BinArith, dst: &mut Tile, x: &Tile, y: &Tile, len: usize) {
+    match op {
+        BinArith::Add => apply(dst, x, y, len, |a, b| a + b),
+        BinArith::Sub => apply(dst, x, y, len, |a, b| a - b),
+        BinArith::Mul => apply(dst, x, y, len, |a, b| a * b),
+        BinArith::Div => apply(dst, x, y, len, |a, b| a / b),
     }
 }
 
