@@ -474,8 +474,8 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{Field, Schema};
 
-    fn all_types_batch(rows: usize, offset: i64) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
+    fn all_types_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
             Field::new("i8", DataType::Int8, true),
             Field::new("i16", DataType::Int16, false),
             Field::new("i32", DataType::Int32, false),
@@ -503,7 +503,11 @@ mod tests {
             Field::new("s_null", DataType::Utf8, true),
             Field::new("ls_dense", DataType::LargeUtf8, false),
             Field::new("ls_null", DataType::LargeUtf8, true),
-        ]));
+        ]))
+    }
+
+    fn all_types_batch(rows: usize, offset: i64) -> RecordBatch {
+        let schema = all_types_schema();
         let idx: Vec<i64> = (0..rows)
             .map(|i| offset + i64::try_from(i).unwrap())
             .collect();
