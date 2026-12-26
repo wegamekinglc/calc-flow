@@ -1,0 +1,85 @@
+name: DAL-683 single-thread streaming average diagnosis
+on:
+  push:
+    branches:
+      - diagnostic/dal683-average-once
+
+permissions:
+  contents: read
+
+jobs:
+  average:
+    if: github.repository == 'wegamekinglc/calc-flow' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      UV_CACHE_DIR: ${{ github.workspace }}/target/uv-cache
+      BASE: 3d336c3b99c7753c84d68d35c3907aeaaec11bf4
+      HEAD_SHA: 1d1e6d549a9b35a470e9bdc9c52f8e35a389e894
+      OUT: target/dal683-once
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify frozen revisions and apply the attached patch only to the control
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse 'refs/tags/calc-flow-python-v2026.12.23^{commit}')" = "$BASE"
+          mkdir -p "$OUT"
+          # Restore the diff marker on the empty context line and verify the exact attachment.
+          sed 's/^$/ /' scripts/dal683/diagnostic-only.diff > "$OUT/diagnostic-only.diff"
+          echo "28d50abef74044c8c12f8186a6e384a36425a5267bb98b99bee262f8445a02af  $OUT/diagnostic-only.diff" | sha256sum -c -
+          git worktree add --detach target/release-src "$BASE"
+          git worktree add --detach target/main-src "$HEAD_SHA"
+          git worktree add --detach target/control-src "$HEAD_SHA"
+          git -C target/control-src apply --check "$GITHUB_WORKSPACE/$OUT/diagnostic-only.diff"
+          git -C target/control-src apply "$GITHUB_WORKSPACE/$OUT/diagnostic-only.diff"
+          git -C target/control-src diff --check
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13.18"
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Install the scheduled lock and check the three source identities
+        run: |
+          uv venv --python "$(command -v python)" target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python --require-hashes benchmarks/requirements.lock
+          target/benchmark-venv/bin/python -m scripts.dal683_average check
+      - name: Build the clean release
+        timeout-minutes: 60
+        run: |
+          target/benchmark-venv/bin/python -m scripts.benchmark_suite build \
+            --source target/release-src --output "$OUT/builds/release"
+      - name: Build the unmodified main parent for both comparisons
+        timeout-minutes: 60
+        run: |
+          target/benchmark-venv/bin/python -m scripts.benchmark_suite build \
+            --source target/main-src --output "$OUT/builds/main"
+      - name: Build the per-row EWMA ID control with its modified source identity
+        timeout-minutes: 60
+        run: |
+          target/benchmark-venv/bin/python -m scripts.profile_warm_stream build \
+            --source target/control-src --output "$OUT/builds/control" --target "$OUT/builds/control/cargo"
+      - name: Measure only case 77 twice with two rounds of ten AB/BA pairs per comparison
+        run: |
+          timeout --kill-after=10s 590s target/benchmark-venv/bin/python -m scripts.dal683_average measure
+      - name: Preserve identities, raw requests, checkpoints and paired verdicts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dal683-average-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/dal683-once/*.diff
+            target/dal683-once/*.json
+            target/dal683-once/builds/*/*.json
+            target/dal683-once/builds/*/*.log
+            target/dal683-once/results/**
+          if-no-files-found: error
+          retention-days: 30

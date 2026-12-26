@@ -1,0 +1,43 @@
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/slab.rs b/crates/calc-flow/src/operator/rolling/kernel/slab.rs
+index 2a8665fb..518780d5 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab.rs
+@@ -732,7 +732,8 @@ impl RollingKernelPlan {
+         let routing = if input.num_rows() > 1
+             && let Some(keys) = direct_entity_column(self, input)
+         {
+-            direct_entity_routing(keys, residents, node_id, true)?
++            let keep_cycle = !matches!(self.groups.as_slice(), [TypedGroupPlan::Ewma { .. }]);
++            direct_entity_routing(keys, residents, node_id, keep_cycle)?
+         } else {
+             self.encoded_entity_routing(input, residents, node_id)?
+         };
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/slab/indicator.rs b/crates/calc-flow/src/operator/rolling/kernel/slab/indicator.rs
+index 4060e8fb..5ff9a5e9 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab/indicator.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab/indicator.rs
+@@ -728,11 +728,6 @@ fn save_ewma_states(
+     Ok(())
+ }
+
+-#[inline]
+-fn ewma_local_slot(periodic: bool, row: usize, width: usize, locals: &[usize]) -> usize {
+-    if periodic { row % width } else { locals[row] }
+-}
+-
+ pub(super) fn fill_ewma(
+     table: &mut StateTable,
+     entities: &[EntityId],
+@@ -747,10 +742,8 @@ pub(super) fn fill_ewma(
+         .iter()
+         .map(|&entity| seed.load(table, entity, 1))
+         .collect::<Result<Vec<_>>>()?;
+-    let width = entities.len();
+-    let periodic = locals.len() == width && input.len() > width;
+-    for row in 0..input.len() {
+-        let state = &mut states[ewma_local_slot(periodic, row, width, locals)];
++    for (row, &local) in locals.iter().enumerate() {
++        let state = &mut states[local];
+         state.update(valid_float64(input, row, false), node_id)?;
+         emit(state)?;
+     }
