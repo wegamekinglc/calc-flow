@@ -7,32 +7,44 @@ use super::{
     verify_publication_file,
 };
 
+const MAX_PUBLISH_WORKERS: usize = 8;
+
 pub(super) fn publish_files(
     entries: Vec<(StateHandle, ManagedSegmentPaths, bool)>,
     directories: &SyncMutex<SegmentDirectories>,
     #[cfg(test)] hook: Option<&PublicationHook>,
 ) -> Result<()> {
+    super::staging::run_scoped_each(
+        &entries,
+        MAX_PUBLISH_WORKERS,
+        |(handle, paths, validated)| {
+            publish_segment(
+                handle,
+                paths,
+                *validated,
+                directories,
+                #[cfg(test)]
+                hook,
+            )
+        },
+    )?;
     let mut seen = BTreeSet::new();
     let mut publication_directories: Vec<PathBuf> = Vec::new();
-    for (handle, paths, validated) in entries {
-        publish_segment(
-            &handle,
-            &paths,
-            validated,
-            directories,
-            #[cfg(test)]
-            hook,
-        )?;
+    for (_, paths, _) in entries {
         if seen.insert(paths.committed_parent.clone()) {
             publication_directories.push(paths.committed_parent);
         }
     }
-    for directory in publication_directories {
+    let sync_workers = if publication_directories.len() >= 3 {
+        MAX_PUBLISH_WORKERS
+    } else {
+        1
+    };
+    super::staging::run_scoped_each(&publication_directories, sync_workers, |directory| {
         #[cfg(test)]
-        observe(hook, Operation::PublishSync, &directory)?;
-        sync_directory(&directory)?;
-    }
-    Ok(())
+        observe(hook, Operation::PublishSync, directory)?;
+        sync_directory(directory)
+    })
 }
 
 fn publish_segment(

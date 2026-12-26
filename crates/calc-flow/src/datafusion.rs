@@ -37,6 +37,7 @@ use crate::{
     datafusion_template::{
         CompiledExpression, QueryTemplate, QueryTemplates, TemplateCandidate, direct_scan,
     },
+    datafusion_window_sort::SharedWindowSortRule,
     expression::{ValidatedQuery, parse_select_query, sql_projection},
     validate_selected_udfs,
 };
@@ -1413,15 +1414,17 @@ impl DataFusionRuntime {
             let decision =
                 self.resolve_decision(input_rows, active_entities, active_entities_source);
             let target_partitions = decision.effective_partitions;
-            let session = SessionConfig::new()
+            let mut session = SessionConfig::new()
                 .with_batch_size(self.config.batch_size)
                 .with_target_partitions(target_partitions);
+            session.options_mut().optimizer.prefer_existing_sort = true;
             let state = SessionStateBuilder::new()
                 .with_runtime_env(Arc::clone(self.runtime_env()))
                 .with_config(session)
                 .with_default_features()
                 .with_optimizer_rule(Arc::new(UInt64ModuloPredicate))
-                .with_optimizer_rule(Arc::new(TimestampIntervalArithmetic));
+                .with_optimizer_rule(Arc::new(TimestampIntervalArithmetic))
+                .with_optimizer_rule(Arc::new(SharedWindowSortRule));
             let state = if self.config.enable_rolling_rewrite {
                 state
                     .with_query_planner(Arc::new(CalcFlowQueryPlanner::new(Arc::clone(

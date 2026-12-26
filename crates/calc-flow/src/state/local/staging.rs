@@ -1,12 +1,48 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::{
     BTreeSet, CalcFlowError, LocalStateLineageBackend, ManagedSegmentPaths, Result, StateHandle,
-    stage_file, sync_staging_directory, worker,
+    format_error, stage_file, sync_staging_directory, worker,
 };
+
+const MAX_STAGE_WORKERS: usize = 8;
 
 struct StagingEntry<'a> {
     handle: &'a StateHandle,
     bytes: &'a [u8],
     paths: ManagedSegmentPaths,
+}
+
+struct OwnedStagingJob {
+    handle: StateHandle,
+    bytes: Vec<u8>,
+    paths: ManagedSegmentPaths,
+}
+
+fn collect_staging_jobs(
+    entries: Vec<StagingEntry<'_>>,
+) -> (Vec<OwnedStagingJob>, Vec<super::PathBuf>, Vec<StateHandle>) {
+    let mut seen = BTreeSet::new();
+    let mut staging_directories = Vec::new();
+    let mut jobs = Vec::with_capacity(entries.len());
+    let mut handles = Vec::with_capacity(entries.len());
+    for StagingEntry {
+        handle,
+        bytes,
+        paths,
+    } in entries
+    {
+        if seen.insert(paths.staging_parent.clone()) {
+            staging_directories.push(paths.staging_parent.clone());
+        }
+        handles.push(handle.clone());
+        jobs.push(OwnedStagingJob {
+            handle: handle.clone(),
+            bytes: bytes.to_vec(),
+            paths,
+        });
+    }
+    (jobs, staging_directories, handles)
 }
 
 pub(super) async fn stage_segments(
@@ -20,76 +56,115 @@ pub(super) async fn stage_segments(
     let _guard = lineage.publication.lock().await;
     #[cfg(test)]
     let hook = lineage.publication_hook.lock().clone();
-    let mut seen = BTreeSet::new();
-    let mut staging_directories = Vec::new();
-    for StagingEntry {
-        handle,
-        bytes,
-        paths,
-    } in entries
-    {
-        if seen.insert(paths.staging_parent.clone()) {
-            staging_directories.push(paths.staging_parent.clone());
-        }
-        stage_entry(
-            lineage,
-            handle,
-            bytes,
-            paths,
+    let (jobs, staging_directories, handles) = collect_staging_jobs(entries);
+    let directories = lineage.segment_directories.clone();
+    worker(move || {
+        stage_jobs_parallel(
+            &jobs,
+            &directories,
+            #[cfg(test)]
+            hook.as_ref(),
+        )?;
+        sync_directories_parallel(
+            &staging_directories,
             #[cfg(test)]
             hook.as_ref(),
         )
-        .await?;
-        lineage.validated.lock().remove(handle);
-    }
-    finish_staging(
-        staging_directories,
-        #[cfg(test)]
-        hook,
-    )
-    .await
-}
-
-async fn finish_staging(
-    staging_directories: Vec<super::PathBuf>,
-    #[cfg(test)] hook: Option<super::publication_tests::PublicationHook>,
-) -> Result<()> {
-    worker(move || {
-        for directory in staging_directories {
-            sync_staging_directory(
-                &directory,
-                #[cfg(test)]
-                hook.as_ref(),
-            )?;
-        }
-        Ok(())
     })
-    .await
+    .await?;
+    let mut validated = lineage.validated.lock();
+    for handle in &handles {
+        validated.remove(handle);
+    }
+    Ok(())
 }
 
-async fn stage_entry(
-    lineage: &LocalStateLineageBackend,
-    handle: &StateHandle,
-    bytes: &[u8],
-    paths: ManagedSegmentPaths,
+fn stage_jobs_parallel(
+    jobs: &[OwnedStagingJob],
+    directories: &super::SyncMutex<super::publication::SegmentDirectories>,
     #[cfg(test)] hook: Option<&super::publication_tests::PublicationHook>,
 ) -> Result<()> {
-    let owned_handle = handle.clone();
-    let bytes = bytes.to_vec();
-    let directories = lineage.segment_directories.clone();
-    #[cfg(test)]
-    let file_hook = hook.cloned();
-    worker(move || {
+    if jobs.len() <= 1 {
+        for job in jobs {
+            stage_file(
+                &job.paths,
+                &job.handle,
+                &job.bytes,
+                directories,
+                #[cfg(test)]
+                hook,
+            )?;
+        }
+        return Ok(());
+    }
+    run_scoped_each(jobs, MAX_STAGE_WORKERS, |job| {
         stage_file(
-            &paths,
-            &owned_handle,
-            &bytes,
-            &directories,
+            &job.paths,
+            &job.handle,
+            &job.bytes,
+            directories,
             #[cfg(test)]
-            file_hook.as_ref(),
+            hook,
         )
     })
-    .await
+}
+
+fn sync_directories_parallel(
+    staging_directories: &[super::PathBuf],
+    #[cfg(test)] hook: Option<&super::publication_tests::PublicationHook>,
+) -> Result<()> {
+    let workers = if staging_directories.len() >= 3 {
+        MAX_STAGE_WORKERS
+    } else {
+        1
+    };
+    run_scoped_each(staging_directories, workers, |directory| {
+        sync_staging_directory(
+            directory,
+            #[cfg(test)]
+            hook,
+        )
+    })
+}
+
+fn run_scoped_worker<T: Sync>(
+    items: &[T],
+    cursor: &AtomicUsize,
+    f: &(impl Fn(&T) -> Result<()> + Sync),
+) -> Result<()> {
+    loop {
+        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+        if idx >= items.len() {
+            return Ok(());
+        }
+        f(&items[idx])?;
+    }
+}
+
+pub(super) fn run_scoped_each<T: Sync>(
+    items: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    if items.len() <= 1 || max_workers <= 1 {
+        return items.iter().try_for_each(f);
+    }
+    let workers = items.len().min(max_workers);
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| run_scoped_worker(items, &cursor, &f)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(format_error("local state worker panicked".into())))
+            })
+            .collect()
+    });
+    results.into_iter().try_for_each(|res| res)
 }
 
 async fn staging_entries<'a>(

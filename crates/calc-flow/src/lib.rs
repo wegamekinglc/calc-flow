@@ -45,6 +45,7 @@ mod datafusion_interval;
 mod datafusion_predicate;
 mod datafusion_rolling;
 mod datafusion_template;
+mod datafusion_window_sort;
 mod error;
 mod expression;
 mod json;

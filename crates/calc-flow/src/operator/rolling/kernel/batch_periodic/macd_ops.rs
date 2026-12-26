@@ -99,14 +99,13 @@ impl MacdLane {
         let lane_w = self.range.len();
         let partial = rem.saturating_sub(self.range.start).min(lane_w);
         let cap = full_ticks * lane_w + partial;
-        let mut outs: Vec<Vec<f64>> = (0..self.spec.count)
-            .map(|_| Vec::with_capacity(cap))
-            .collect();
+        let mut outs: Vec<Vec<f64>> = (0..self.spec.count).map(|_| vec![0.0_f64; cap]).collect();
         self.eval_full_ticks(values, width, full_ticks, &mut outs);
         if partial > 0 {
             let tick = self.ticks_seen + u64::try_from(full_ticks).unwrap_or(0);
             let off = full_ticks * width + self.range.start;
-            self.step_general(&values[off..off + partial], tick, &mut outs);
+            let dst_off = full_ticks * lane_w;
+            self.step_general(&values[off..off + partial], tick, dst_off, &mut outs);
         }
         self.ticks_seen += u64::try_from(full_ticks).unwrap_or(0);
         outs
@@ -129,7 +128,7 @@ impl MacdLane {
             while local < steady_start {
                 let tick = self.ticks_seen + u64::try_from(local).unwrap_or(0);
                 let off = local * width + self.range.start;
-                self.step_general(&values[off..off + lane_w], tick, outs);
+                self.step_general(&values[off..off + lane_w], tick, local * lane_w, outs);
                 local += 1;
             }
             if local < full_ticks {
@@ -140,7 +139,7 @@ impl MacdLane {
         for idx in local..full_ticks {
             let tick = self.ticks_seen + u64::try_from(idx).unwrap_or(0);
             let off = idx * width + self.range.start;
-            self.step_general(&values[off..off + lane_w], tick, outs);
+            self.step_general(&values[off..off + lane_w], tick, idx * lane_w, outs);
         }
     }
 
@@ -158,18 +157,21 @@ impl MacdLane {
         let [af, as_, asig] = self.spec.alphas;
         let lane_w = self.range.len();
         let start = self.range.start;
+        let fast = &mut self.fast[..lane_w];
+        let slow = &mut self.slow[..lane_w];
+        let signal = &mut self.signal[..lane_w];
+        let spec = self.spec;
         for local in tick_range {
             let enter = &values[local * width + start..local * width + start + lane_w];
-            for (j, &p) in enter.iter().enumerate() {
-                let f = self.fast[j] + af * (p - self.fast[j]);
-                let s = self.slow[j] + as_ * (p - self.slow[j]);
-                self.fast[j] = f;
-                self.slow[j] = s;
-                let line = f - s;
-                let sg = self.signal[j] + asig * (line - self.signal[j]);
-                self.signal[j] = sg;
-                push_components(self.spec, [line, sg, line - sg], outs);
-            }
+            let dst_off = local * lane_w;
+            step_steady_signal_tick(
+                enter,
+                (fast, slow, signal),
+                [af, as_, asig],
+                spec,
+                dst_off,
+                outs,
+            );
         }
     }
 
@@ -178,24 +180,28 @@ impl MacdLane {
         values: &[f64],
         width: usize,
         tick_range: Range<usize>,
-        out: &mut Vec<f64>,
+        out: &mut [f64],
     ) {
         let [af, as_, _] = self.spec.alphas;
         let lane_w = self.range.len();
         let start = self.range.start;
+        let fast = &mut self.fast[..lane_w];
+        let slow = &mut self.slow[..lane_w];
         for local in tick_range {
             let enter = &values[local * width + start..local * width + start + lane_w];
-            for (j, &p) in enter.iter().enumerate() {
-                let f = self.fast[j] + af * (p - self.fast[j]);
-                let s = self.slow[j] + as_ * (p - self.slow[j]);
-                self.fast[j] = f;
-                self.slow[j] = s;
-                out.push(f - s);
+            let dst = &mut out[local * lane_w..local * lane_w + lane_w];
+            for j in 0..lane_w {
+                let p = enter[j];
+                let f = fast[j] + af * (p - fast[j]);
+                let s = slow[j] + as_ * (p - slow[j]);
+                fast[j] = f;
+                slow[j] = s;
+                dst[j] = f - s;
             }
         }
     }
 
-    fn step_general(&mut self, enter: &[f64], tick: u64, outs: &mut [Vec<f64>]) {
+    fn step_general(&mut self, enter: &[f64], tick: u64, dst_off: usize, outs: &mut [Vec<f64>]) {
         let [af, as_, asig] = self.spec.alphas;
         let line_ready = tick + 1 >= self.spec.min_periods;
         let sig_prev = (tick + 1).saturating_sub(self.spec.min_periods);
@@ -213,15 +219,65 @@ impl MacdLane {
             } else {
                 0.0
             };
-            push_components(self.spec, [line, sg, line - sg], outs);
+            write_components(self.spec, [line, sg, line - sg], dst_off + j, outs);
         }
     }
 }
 
 #[inline]
-fn push_components(spec: MacdSpec, vals: [f64; 3], outs: &mut [Vec<f64>]) {
+fn step_steady_signal_tick(
+    enter: &[f64],
+    state: (&mut [f64], &mut [f64], &mut [f64]),
+    alphas: [f64; 3],
+    spec: MacdSpec,
+    dst_off: usize,
+    outs: &mut [Vec<f64>],
+) {
+    let (fast, slow, signal) = state;
+    let [af, as_, asig] = alphas;
+    let lane_w = enter.len();
+    if let [o0, o1, o2] = outs {
+        let (c0, c1, c2) = (
+            usize::from(spec.components[0]),
+            usize::from(spec.components[1]),
+            usize::from(spec.components[2]),
+        );
+        let d0 = &mut o0[dst_off..dst_off + lane_w];
+        let d1 = &mut o1[dst_off..dst_off + lane_w];
+        let d2 = &mut o2[dst_off..dst_off + lane_w];
+        for j in 0..lane_w {
+            let p = enter[j];
+            let f = fast[j] + af * (p - fast[j]);
+            let s = slow[j] + as_ * (p - slow[j]);
+            fast[j] = f;
+            slow[j] = s;
+            let line = f - s;
+            let sg = signal[j] + asig * (line - signal[j]);
+            signal[j] = sg;
+            let vals = [line, sg, line - sg];
+            d0[j] = vals[c0];
+            d1[j] = vals[c1];
+            d2[j] = vals[c2];
+        }
+        return;
+    }
+    for j in 0..lane_w {
+        let p = enter[j];
+        let f = fast[j] + af * (p - fast[j]);
+        let s = slow[j] + as_ * (p - slow[j]);
+        fast[j] = f;
+        slow[j] = s;
+        let line = f - s;
+        let sg = signal[j] + asig * (line - signal[j]);
+        signal[j] = sg;
+        write_components(spec, [line, sg, line - sg], dst_off + j, outs);
+    }
+}
+
+#[inline]
+fn write_components(spec: MacdSpec, vals: [f64; 3], idx: usize, outs: &mut [Vec<f64>]) {
     for (slot, &comp) in outs.iter_mut().zip(&spec.components[..spec.count]) {
-        slot.push(vals[usize::from(comp)]);
+        slot[idx] = vals[usize::from(comp)];
     }
 }
 

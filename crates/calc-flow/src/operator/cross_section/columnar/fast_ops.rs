@@ -4,11 +4,8 @@
 use std::{cmp::Ordering, ops::Range, sync::Arc};
 
 use datafusion::arrow::{
-    array::{
-        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Float64Array, NullBufferBuilder,
-        UInt64Array,
-    },
-    buffer::{NullBuffer, ScalarBuffer},
+    array::{Array, ArrayRef, BooleanArray, Float64Array, NullBufferBuilder, UInt64Array},
+    buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer},
     record_batch::RecordBatch,
 };
 
@@ -47,8 +44,20 @@ impl<'a> FloatSlice<'a> {
     }
 }
 
+#[inline]
+fn pack_flags_eq2(chunk: [u8; 8]) -> u8 {
+    u8::from(chunk[0] == 2)
+        | (u8::from(chunk[1] == 2) << 1)
+        | (u8::from(chunk[2] == 2) << 2)
+        | (u8::from(chunk[3] == 2) << 3)
+        | (u8::from(chunk[4] == 2) << 4)
+        | (u8::from(chunk[5] == 2) << 5)
+        | (u8::from(chunk[6] == 2) << 6)
+        | (u8::from(chunk[7] == 2) << 7)
+}
+
 struct BoolSink {
-    vals: BooleanBufferBuilder,
+    vals: Vec<u8>,
     nulls: Option<NullBufferBuilder>,
     len: usize,
     cap: usize,
@@ -57,11 +66,22 @@ struct BoolSink {
 impl BoolSink {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            vals: BooleanBufferBuilder::new(cap),
+            vals: Vec::with_capacity(cap.div_ceil(8)),
             nulls: None,
             len: 0,
             cap,
         }
+    }
+
+    #[inline]
+    fn push_bit(&mut self, value: bool) {
+        let bit = self.len & 7;
+        if bit == 0 {
+            self.vals.push(u8::from(value));
+        } else if value {
+            *self.vals.last_mut().expect("active byte") |= 1_u8 << bit;
+        }
+        self.len += 1;
     }
 
     fn push_all_null(&mut self, count: usize) {
@@ -72,18 +92,29 @@ impl BoolSink {
             b
         });
         builder.append_n_nulls(count);
-        self.vals.append_n(count, false);
-        self.len += count;
+        let new_len = self.len + count;
+        self.vals.resize(new_len.div_ceil(8), 0);
+        self.len = new_len;
     }
 
     fn push_dense_flags(&mut self, flags: &[u8]) {
         if let Some(builder) = &mut self.nulls {
             builder.append_n_non_nulls(flags.len());
         }
-        for &flag in flags {
-            self.vals.append(flag == 2);
+        let mut rest = flags;
+        if (self.len & 7) != 0 {
+            let align = (8 - (self.len & 7)).min(rest.len());
+            for &flag in &rest[..align] {
+                self.push_bit(flag == 2);
+            }
+            rest = &rest[align..];
         }
-        self.len += flags.len();
+        let (chunks, tail) = rest.as_chunks::<8>();
+        self.vals.extend(chunks.iter().copied().map(pack_flags_eq2));
+        self.len += chunks.len() * 8;
+        for &flag in tail {
+            self.push_bit(flag == 2);
+        }
     }
 
     fn push_nullable_flags(&mut self, flags: &[u8]) {
@@ -95,14 +126,20 @@ impl BoolSink {
         });
         for &flag in flags {
             builder.append(flag != 0);
-            self.vals.append(flag == 2);
+            let bit = self.len & 7;
+            if bit == 0 {
+                self.vals.push(u8::from(flag == 2));
+            } else if flag == 2 {
+                *self.vals.last_mut().expect("active byte") |= 1_u8 << bit;
+            }
+            self.len += 1;
         }
-        self.len += flags.len();
     }
 
     fn finish(mut self) -> ArrayRef {
         let nulls = self.nulls.as_mut().and_then(NullBufferBuilder::finish);
-        Arc::new(BooleanArray::new(self.vals.finish(), nulls))
+        let values = BooleanBuffer::new(Buffer::from_vec(self.vals), 0, self.len);
+        Arc::new(BooleanArray::new(values, nulls))
     }
 }
 
@@ -128,6 +165,7 @@ fn west_mean_m2_batch<const N: usize>(
     slices: [&[f64]; N],
     len: usize,
 ) -> Option<([f64; N], [f64; N])> {
+    let slices = slices.map(|slice| &slice[..len]);
     let mut means = [0.0_f64; N];
     let mut m2s = [0.0_f64; N];
     for k in 0..len {
@@ -1315,4 +1353,38 @@ pub(super) fn eval_slice_columns(
         )?);
     }
     Ok(columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Array, BooleanArray};
+
+    use super::BoolSink;
+
+    #[test]
+    fn bool_sink_packs_aligned_unaligned_and_nullable_flags_identically() {
+        let mut sink = BoolSink::with_capacity(40);
+        let first = [2_u8, 1, 2];
+        let dense: Vec<u8> = (0..25).map(|i| if i % 3 == 0 { 2 } else { 1 }).collect();
+        let nullable = [0_u8, 1, 2, 0, 2];
+        sink.push_dense_flags(&first);
+        sink.push_dense_flags(&dense);
+        sink.push_all_null(3);
+        sink.push_nullable_flags(&nullable);
+
+        let arr = sink.finish();
+        let bools = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+        let expected: Vec<Option<bool>> = first
+            .iter()
+            .chain(&dense)
+            .map(|&f| Some(f == 2))
+            .chain(std::iter::repeat_n(None, 3))
+            .chain(nullable.iter().map(|&f| (f != 0).then_some(f == 2)))
+            .collect();
+        assert_eq!(bools.len(), expected.len());
+        for (idx, exp) in expected.iter().enumerate() {
+            let actual = (!bools.is_null(idx)).then(|| bools.value(idx));
+            assert_eq!(actual, *exp, "idx={idx}");
+        }
+    }
 }

@@ -439,3 +439,77 @@ async fn second_directory_failure_reconfirms_both_directories() {
     set_hook(&lineage, None);
     lineage.publish_segments(&handles).await.unwrap();
 }
+
+#[tokio::test]
+async fn parallel_batch_stage_and_publish_preserves_sync_ordering_for_many_segments() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = LocalStateBackend::new(directory.path()).await.unwrap();
+    let key = StateLineageKey::new("publication-many", &digest("pipeline")).unwrap();
+    let lineage = backend.open_local_lineage(&key).await.unwrap();
+    let payload = vec![0x5a_u8; 70_000];
+    let payload_digest = digest(&payload);
+    let handles: Vec<StateHandle> = (0..16_usize)
+        .map(|idx| {
+            let owner = format!("op_{}", idx % 4);
+            let seg = format!("seg_{idx:02}");
+            StateHandle::new(
+                &owner,
+                Epoch::INITIAL,
+                &seg,
+                &format!(
+                    "committed/{}/{}/1-{}.segment",
+                    lineage_hash(&key),
+                    digest(&owner),
+                    digest(&seg)
+                ),
+                payload.len() as u64,
+                &payload_digest,
+            )
+            .unwrap()
+        })
+        .collect();
+    let operations = Arc::new(SyncMutex::new(Vec::new()));
+    let observed = operations.clone();
+    set_hook(
+        &lineage,
+        Some(Arc::new(move |operation, _| {
+            observed.lock().push(operation);
+            Ok(())
+        })),
+    );
+    let entries: Vec<(&StateHandle, &[u8])> = handles
+        .iter()
+        .map(|handle| (handle, payload.as_slice()))
+        .collect();
+    lineage.stage_segments(&entries).await.unwrap();
+    let staged: Vec<Operation> = operations
+        .lock()
+        .iter()
+        .copied()
+        .filter(|op| matches!(op, Operation::FileSync | Operation::StagingSync))
+        .collect();
+    assert_eq!(staged.len(), 20);
+    assert!(staged[..16].iter().all(|op| *op == Operation::FileSync));
+    assert!(staged[16..].iter().all(|op| *op == Operation::StagingSync));
+    for handle in &handles {
+        lineage.validate_segment(handle).await.unwrap();
+    }
+    operations.lock().clear();
+    lineage.publish_segments(&handles).await.unwrap();
+    let published: Vec<Operation> = operations
+        .lock()
+        .iter()
+        .copied()
+        .filter(|op| matches!(op, Operation::Rename | Operation::PublishSync))
+        .collect();
+    assert_eq!(published.len(), 20);
+    assert!(published[..16].iter().all(|op| *op == Operation::Rename));
+    assert!(
+        published[16..]
+            .iter()
+            .all(|op| *op == Operation::PublishSync)
+    );
+    for handle in &handles {
+        assert_eq!(lineage.load_segment(handle).await.unwrap(), payload);
+    }
+}
