@@ -68,7 +68,11 @@ impl BoundStage {
     }
 }
 
-fn bind_chain(stages: &[ChainStageSpec], input_schema: &SchemaRef) -> Option<Vec<BoundStage>> {
+fn bind_chain(
+    stages: &[ChainStageSpec],
+    input_schema: &SchemaRef,
+    lanes: usize,
+) -> Option<Vec<BoundStage>> {
     let mut cur_schema = Arc::clone(input_schema);
     let mut bound = Vec::with_capacity(stages.len());
     for spec in stages {
@@ -84,11 +88,9 @@ fn bind_chain(stages: &[ChainStageSpec], input_schema: &SchemaRef) -> Option<Vec
                 let (indices, schema) = prepared.into_parts();
                 BoundStage::Projection { indices, schema }
             }
-            ChainStageTemplate::Native(tpl) => BoundStage::Native(bind_template(
-                tpl,
-                &cur_schema,
-                spec.output_schema.as_ref(),
-            )?),
+            ChainStageTemplate::Native(tpl) => BoundStage::Native(
+                bind_template(tpl, &cur_schema, spec.output_schema.as_ref())?.for_lanes(lanes),
+            ),
         };
         cur_schema = Arc::clone(stage.schema());
         bound.push(stage);
@@ -263,14 +265,14 @@ pub(crate) async fn try_execute_fused_chain(
     workers: usize,
 ) -> Result<Option<FusedChainOutput>> {
     let table = input.table_payload()?;
-    let Some(bound) = bind_chain(specs, table.schema()) else {
+    let lanes = choose_chain_lanes(input.num_rows(), workers);
+    let Some(bound) = bind_chain(specs, table.schema(), lanes) else {
         return Ok(None);
     };
     let final_schema = Arc::clone(bound.last().expect("non-empty chain").schema());
     let stage_is_native: Vec<bool> = bound.iter().map(BoundStage::is_native).collect();
     let records = table.batches();
     let chunks = build_chunks(records);
-    let lanes = choose_chain_lanes(input.num_rows(), workers);
     let produced = if lanes >= 2 && chunks.len() >= 2 {
         execute_chain_parallel(Arc::from(bound), Arc::from(records), chunks, lanes).await
     } else {

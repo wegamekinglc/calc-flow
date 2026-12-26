@@ -114,17 +114,28 @@ pub(super) fn bind_template(
         return None;
     }
     let schema = resolve_output_schema(fields, input, expected_output)?;
-    let multi_output = if filter.is_none() {
-        MultiOutput::bind(&cols).map(Box::new)
-    } else {
-        None
-    };
     Some(BoundNativeExpr {
-        multi_output,
+        multi_output: None,
         cols,
         filter,
         schema,
     })
+}
+
+impl BoundNativeExpr {
+    // A single stage and a fused chain can select different lane counts.
+    // Plan shared work once, after the executor has made that choice.
+    pub(super) fn for_lanes(self, lanes: usize) -> Self {
+        let multi_output = if self.filter.is_none() {
+            MultiOutput::bind(&self.cols, lanes).map(Box::new)
+        } else {
+            None
+        };
+        Self {
+            multi_output,
+            ..self
+        }
+    }
 }
 
 fn bind_output_items(

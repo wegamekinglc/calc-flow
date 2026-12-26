@@ -36,20 +36,22 @@ pub(super) struct MultiOutput {
 }
 
 impl MultiOutput {
-    pub(super) fn bind(cols: &[OutputCol]) -> Option<Self> {
+    pub(super) fn bind(cols: &[OutputCol], lanes: usize) -> Option<Self> {
         if cols.len() < 2 {
             return None;
         }
         let mut plan = Self::default();
+        let mut steps = 0;
         for (position, col) in cols.iter().enumerate() {
             let OutputCol::Float(expr) = col else {
                 continue;
             };
             let start = plan.values.len();
-            let Some(slot) = plan.output(expr) else {
+            let Some((slot, count)) = plan.output(expr) else {
                 plan.values.truncate(start);
                 continue;
             };
+            steps += count;
             let index = plan
                 .results
                 .iter()
@@ -63,7 +65,17 @@ impl MultiOutput {
                 break;
             }
         }
-        (plan.outputs.len() >= 2).then_some(plan)
+        // In one lane, copying inputs into tiles only pays off when we can
+        // reuse a computed value. Repeated input columns alone do not count.
+        let admitted = plan.outputs.len() >= 2 && (lanes > 1 || plan.distinct_steps() < steps);
+        admitted.then_some(plan)
+    }
+
+    fn distinct_steps(&self) -> usize {
+        self.values
+            .iter()
+            .filter(|v| matches!(v, Value::Binary(..) | Value::ScaledProduct(..)))
+            .count()
     }
 
     fn intern(&mut self, value: Value) -> Option<usize> {
@@ -77,7 +89,7 @@ impl MultiOutput {
         Some(self.values.len() - 1)
     }
 
-    fn output(&mut self, expr: &FloatExpr) -> Option<usize> {
+    fn output(&mut self, expr: &FloatExpr) -> Option<(usize, usize)> {
         let FloatExpr::Binary { op, left, right } = expr else {
             return None;
         };
@@ -94,7 +106,8 @@ impl MultiOutput {
         {
             let x = self.intern(Value::Input(*x))?;
             let y = self.intern(Value::Input(*y))?;
-            return self.intern(Value::ScaledProduct(x, y, divisor.to_bits()));
+            let slot = self.intern(Value::ScaledProduct(x, y, divisor.to_bits()))?;
+            return Some((slot, 1));
         }
         // Leave simple column operations and affine chains to the existing
         // single-output loops. A larger tree has at least three binary nodes.
@@ -104,7 +117,7 @@ impl MultiOutput {
             return None;
         }
         let (slot, ops) = self.lower(expr)?;
-        (ops >= 3).then_some(slot)
+        (ops >= 3).then_some((slot, ops))
     }
 
     fn lower(&mut self, expr: &FloatExpr) -> Option<(usize, usize)> {

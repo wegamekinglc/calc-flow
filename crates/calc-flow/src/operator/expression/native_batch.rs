@@ -87,6 +87,7 @@ impl NativeExprTemplate {
         let records = table.batches();
         let total_rows = batch.num_rows();
         let lanes = choose_lanes(&bound, total_rows, workers);
+        let bound = bound.for_lanes(lanes);
         let produced = if lanes >= 2 {
             execute_parallel_async(Arc::new(bound), Arc::from(records), lanes).await
         } else {

@@ -1150,10 +1150,32 @@ async fn multi_output_reuses_repeated_arithmetic_across_mixed_columns() {
     assert_records_bit_equal(&output, &reference);
 }
 
-fn bind_projection(sql: &str, schema: &Arc<Schema>) -> super::BoundNativeExpr {
+fn bind_projection(sql: &str, schema: &Arc<Schema>, lanes: usize) -> super::BoundNativeExpr {
     let template =
         super::NativeExprTemplate::from_query(&parse_select_query(sql).unwrap()).unwrap();
-    super::bind_template(&template, schema, None).unwrap()
+    super::bind_template(&template, schema, None)
+        .unwrap()
+        .for_lanes(lanes)
+}
+
+#[test]
+fn serial_projection_skips_independent_arithmetic_but_keeps_reuse() {
+    let independent = "SELECT ((high-low)-(close-high))/(close-low)*vol AS flow,
+        (close+low+high)/3.0*vol AS typical, (high*2.0+close+low)/4.0 AS weighted FROM input";
+    let schema = sample_schema();
+    assert!(
+        bind_projection(independent, &schema, 1)
+            .multi_output
+            .is_none(),
+        "independent formulas should stay on the single-column loops in one lane"
+    );
+    assert!(
+        bind_projection(independent, &schema, 4)
+            .multi_output
+            .is_some()
+    );
+    let shared = "SELECT (high-low)/(close-low)*vol AS a, (high-low)*vol+price AS b FROM input";
+    assert!(bind_projection(shared, &schema, 1).multi_output.is_some());
 }
 
 #[test]
@@ -1164,7 +1186,7 @@ fn multi_output_keeps_short_and_filtered_projections_on_their_existing_paths() {
         "SELECT close * vol / 100.0 AS a, vol * vol / 10.0 AS b FROM input WHERE price > 0.0",
     ] {
         assert!(
-            bind_projection(sql, &sample_schema())
+            bind_projection(sql, &sample_schema(), 4)
                 .multi_output
                 .is_none(),
             "{sql}"
@@ -1177,6 +1199,7 @@ fn multi_output_falls_back_on_nulls_and_small_ranges_without_disabling_later_bat
     let bound = bind_projection(
         "SELECT close * vol / 100.0 AS a, vol * vol / 10.0 AS b FROM input",
         &sample_schema(),
+        4,
     );
     let plan = bound.multi_output.as_ref().unwrap();
     let nullable = concat_table(&make_nullable_batch(150, true));
@@ -1213,6 +1236,7 @@ fn multi_output_matches_single_columns_on_sliced_ieee_values() {
     let bound = bind_projection(
         "SELECT x * y / 7.0 AS p, x, (x - y) / (x + y) AS ratio, (x - y) * y + x AS v FROM input",
         &batch.schema(),
+        1,
     );
     let range = 3..142;
     let grouped = bound
@@ -1241,7 +1265,7 @@ fn multi_output_limits_do_not_drop_other_columns() {
     let mut select = vec![format!("{wide} AS wide")];
     select.extend((0..9).map(|i| format!("vol * price / 9.0 AS repeated_{i}")));
     let sql = format!("SELECT {} FROM input", select.join(", "));
-    let bound = bind_projection(&sql, &sample_schema());
+    let bound = bind_projection(&sql, &sample_schema(), 1);
     let batch = concat_table(&make_nullable_batch(100, false));
     let output = super::eval_unfiltered_chunk(&bound, &batch, &(0..100)).unwrap();
     assert_eq!(output.num_columns(), 10);
