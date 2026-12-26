@@ -19,6 +19,7 @@ mod bind;
 pub(crate) mod chain;
 pub(crate) mod eval;
 pub(crate) mod ir;
+mod multi_output;
 
 #[cfg(test)]
 mod tests;
@@ -187,10 +188,24 @@ fn eval_unfiltered_chunk(
     range: &Range<usize>,
 ) -> std::result::Result<RecordBatch, EvalFallback> {
     let full = range.start == 0 && range.end == batch.num_rows();
+    let mut grouped = bound
+        .multi_output
+        .as_ref()
+        .and_then(|plan| plan.evaluate(batch, range))
+        .unwrap_or_default()
+        .into_iter()
+        .peekable();
     let arrays = bound
         .cols
         .iter()
-        .map(|col| eval_unfiltered_col(col, batch, range, full))
+        .enumerate()
+        .map(|(position, col)| {
+            if let Some((_, array)) = grouped.next_if(|(index, _)| *index == position) {
+                Ok(array)
+            } else {
+                eval_unfiltered_col(col, batch, range, full)
+            }
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     RecordBatch::try_new(Arc::clone(&bound.schema), arrays).map_err(|_| EvalFallback)
 }

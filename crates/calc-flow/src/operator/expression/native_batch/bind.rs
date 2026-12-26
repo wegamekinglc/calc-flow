@@ -17,6 +17,7 @@ use super::{
         BinArith, BoolExpr, BoundNativeExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr,
         IntArith, IntExpr, NullCheckTarget, OutputCol, Utf8Expr,
     },
+    multi_output::MultiOutput,
 };
 
 pub(super) fn parse_select_item(item: &SelectItem) -> Option<AstSelectItem> {
@@ -113,7 +114,13 @@ pub(super) fn bind_template(
         return None;
     }
     let schema = resolve_output_schema(fields, input, expected_output)?;
+    let multi_output = if filter.is_none() {
+        MultiOutput::bind(&cols).map(Box::new)
+    } else {
+        None
+    };
     Some(BoundNativeExpr {
+        multi_output,
         cols,
         filter,
         schema,

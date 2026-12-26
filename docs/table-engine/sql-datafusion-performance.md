@@ -47,6 +47,21 @@ visible Arrow data. A result that exceeds either limit on the direct path uses
 DataFusion collection, which may coalesce record batches. Node timings include
 either route. DataFusion query metrics record actual DataFusion executions.
 
+When a batch plan fuses consecutive expression nodes, each stage checks the
+same row and visible-byte limits across all chunks and workers. A pass-through
+slice can keep a larger input buffer alive. The stage charges the visible
+slice for each output column using Arrow's `get_slice_memory_size`. For
+nested and view arrays this can include complete child arrays or backing
+buffers. State and checkpoint budgets are independent.
+
+Within an unfiltered native batch projection, multiple `Float64` outputs can
+share a pass over their inputs. Eligible expressions include products divided
+by a constant and larger trees of additions, subtractions, multiplications
+and divisions. The evaluator preserves operand order and shares identical
+results across aliases. Other columns keep their existing evaluators. Small
+ranges and batches with nulls in any participating input use the original
+per-column path.
+
 ## Configuration
 
 `DataFusionConfig` is part of project-v3 and is also available through Rust's

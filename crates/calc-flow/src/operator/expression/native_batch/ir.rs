@@ -237,6 +237,7 @@ pub(crate) enum OutputCol {
 }
 
 pub(crate) struct BoundNativeExpr {
+    pub(super) multi_output: Option<Box<super::multi_output::MultiOutput>>,
     pub(crate) cols: Vec<OutputCol>,
     pub(crate) filter: Option<BoolExpr>,
     pub(crate) schema: SchemaRef,
