@@ -57,10 +57,12 @@ buffers. State and checkpoint budgets are independent.
 Within an unfiltered native batch projection, multiple `Float64` outputs can
 share a pass over their inputs. Eligible expressions include products divided
 by a constant and larger trees of additions, subtractions, multiplications
-and divisions. The evaluator preserves operand order and shares identical
-results across aliases. Other columns keep their existing evaluators. Small
-ranges and batches with nulls in any participating input use the original
-per-column path.
+and divisions. With one execution lane, the group must reuse at least one
+arithmetic result. Expressions that only read the same input columns stay on
+the per-column path in that case. The evaluator preserves operand order and
+shares identical results across aliases. Other columns keep their existing
+evaluators. Small ranges and batches with nulls in any participating input
+use the original per-column path.
 
 ## Configuration
 

@@ -1,5 +1,11 @@
 # Native batch expression budgets and shared arithmetic
 
+The [follow-up plan](recheck-plan.md) covers the single-lane change in
+`0e2345e4` and evaluator refactoring in `acd5dc0d`. The five-case study
+below records the earlier implementation.
+
+## Original five-case comparison
+
 The compiled three-output projection was the only case that met the
 repository's improvement criterion. The candidate reduced its median CPU
 time from 435 to 211 ms. Public `compute` took 11.43% longer at the median
@@ -9,7 +15,7 @@ support separate decisions for the two changes.
 
 The baseline is main `1d1e6d549a9b35a470e9bdc9c52f8e35a389e894`.
 The measured implementation is `af023faf381550942a75c4e1c3dbae2ddeefc276`,
-including P0 at `3e42cd54`. The report commit only adds artifacts. Both
+including P0 at `3e42cd54`. Commit `69e298bc` added the first report. Both
 binaries include the same portable build settings. All times below cover
 batch execution through Arrow output. There is no dynamic code generation
 or streaming change in these commits.
@@ -48,10 +54,11 @@ P95 uses linear interpolation and is descriptive at this sample size.
   Both rounds favored the candidate. The shared machine had pronounced
   latency spikes, including a 2.62 s warm baseline observation. Treat the
   observed magnitude as host-specific.
-- **Compute** uses the same rows and arithmetic but rebuilds the declaration
-  and plan on each call, keeping one Python Runtime per worker. This path
-  uses the default configuration. The explicit compiled plans for Chain,
-  Batch and SCE05 request four partitions and disable diagnostics. Comparing
+- **Compute** uses the same rows and arithmetic. It rebuilds the declaration
+  on every call and keeps one Python Runtime per worker. Warm calls can fork
+  a cached stateless plan template. The default uses one partition.
+  The compiled plans for Chain, Batch and SCE05 request four partitions
+  and disable diagnostics. Comparing
   these cases cannot isolate planning cost. The two Compute rounds disagree
   on direction. A public API regression remains possible.
 - **SCE05** returns sequence and all 20 expressions over one million rows.
