@@ -1414,10 +1414,9 @@ impl DataFusionRuntime {
             let decision =
                 self.resolve_decision(input_rows, active_entities, active_entities_source);
             let target_partitions = decision.effective_partitions;
-            let mut session = SessionConfig::new()
+            let session = SessionConfig::new()
                 .with_batch_size(self.config.batch_size)
                 .with_target_partitions(target_partitions);
-            session.options_mut().optimizer.prefer_existing_sort = true;
             let state = SessionStateBuilder::new()
                 .with_runtime_env(Arc::clone(self.runtime_env()))
                 .with_config(session)

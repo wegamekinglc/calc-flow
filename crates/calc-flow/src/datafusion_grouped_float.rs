@@ -42,7 +42,8 @@ impl DataFusionRuntime {
                     .iter()
                     .map(|rule| rule.name())
                     .chain(std::iter::once("calc_flow_uint64_modulo_predicate"))
-                    .chain(std::iter::once("calc_flow_timestamp_interval_arithmetic")))
+                    .chain(std::iter::once("calc_flow_timestamp_interval_arithmetic"))
+                    .chain(std::iter::once("calc_flow_shared_window_sort")))
             && state
                 .physical_optimizers()
                 .iter()
