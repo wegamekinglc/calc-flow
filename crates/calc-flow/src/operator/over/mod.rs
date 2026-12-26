@@ -13,4 +13,4 @@ pub(crate) struct Declaration {
 }
 pub(crate) use budget::declaration_bound;
 pub(in crate::operator) use budget::workspace_bound;
-pub(crate) use evaluate::evaluate;
+pub(crate) use evaluate::evaluate_record;

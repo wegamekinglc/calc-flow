@@ -31,7 +31,8 @@ use crate::batch_file::{
 
 const TAPE_BYTES_PER_FIELD: usize = 32;
 const NDJSON_READ_BUF_BYTES: usize = 64 * 1024;
-const NDJSON_CHANNEL_CAPACITY: usize = 8;
+const NDJSON_CHANNEL_CAPACITY: usize = 4;
+const MAX_NDJSON_WORKERS: usize = 8;
 
 type BatchSender = Sender<datafusion::common::Result<RecordBatch>>;
 
@@ -178,29 +179,87 @@ impl PartitionStream for NdjsonPartition {
         &self.schema
     }
 
-    fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
+    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let workers = context
+            .session_config()
+            .target_partitions()
+            .clamp(1, MAX_NDJSON_WORKERS);
         let mut builder = RecordBatchReceiverStreamBuilder::new(
             Arc::clone(&self.schema),
             NDJSON_CHANNEL_CAPACITY,
         );
         let sender = builder.tx();
         let scan = self.clone();
-        builder.spawn_blocking(move || {
-            for (path, stamp) in &*scan.files {
-                if sender.is_closed() {
-                    break;
-                }
-                scan.read_file(path, stamp, &sender).map_err(|error| {
-                    DataFusionError::External(Box::new(error)).context(path.display().to_string())
-                })?;
-            }
-            Ok(())
-        });
+        builder.spawn_blocking(move || scan.read_all(&sender, workers));
         builder.build()
     }
 }
 
 impl NdjsonPartition {
+    fn read_all(&self, sender: &BatchSender, workers: usize) -> datafusion::common::Result<()> {
+        if workers <= 1 || self.files.len() < 2 {
+            for (path, stamp) in &*self.files {
+                if sender.is_closed() {
+                    break;
+                }
+                self.read_file(path, stamp, sender).map_err(|error| {
+                    DataFusionError::External(Box::new(error)).context(path.display().to_string())
+                })?;
+            }
+            return Ok(());
+        }
+        self.read_files_parallel_ordered(sender, workers)
+    }
+
+    fn read_files_parallel_ordered(
+        &self,
+        sender: &BatchSender,
+        workers: usize,
+    ) -> datafusion::common::Result<()> {
+        for wave in self.files.chunks(workers) {
+            if sender.is_closed() {
+                break;
+            }
+            self.read_file_wave(wave, sender)?;
+        }
+        Ok(())
+    }
+
+    fn read_file_wave(
+        &self,
+        wave: &[(PathBuf, FileStamp)],
+        sender: &BatchSender,
+    ) -> datafusion::common::Result<()> {
+        std::thread::scope(|scope| {
+            let mut receivers = Vec::with_capacity(wave.len());
+            let mut handles = Vec::with_capacity(wave.len());
+            for (path, stamp) in wave {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(NDJSON_CHANNEL_CAPACITY);
+                receivers.push((path, rx));
+                handles.push(scope.spawn(move || self.read_file_into(path, stamp, &tx)));
+            }
+            let forward = forward_ndjson_receivers(receivers, sender);
+            join_ndjson_workers(wave, handles, forward)
+        })
+    }
+
+    fn read_file_into(
+        &self,
+        path: &Path,
+        stamp: &FileStamp,
+        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+    ) -> Result<()> {
+        let file = open_unchanged(path, stamp).map_err(|error| failure("read", error))?;
+        let mut input = BufReader::with_capacity(NDJSON_READ_BUF_BYTES, file);
+        let mut scan = NdjsonReader::new(&self.options, &self.schema)?;
+        scan.read_with_sink(&mut input, &mut |batch| Ok(tx.send(Ok(batch)).is_ok()))?;
+        if &FileStamp::at(path).map_err(|error| failure("read", error))? != stamp {
+            return Err(failure("read", "NDJSON input changed during the run"));
+        }
+        Ok(())
+    }
+
     fn read_file(&self, path: &Path, stamp: &FileStamp, sender: &BatchSender) -> Result<()> {
         let file = open_unchanged(path, stamp).map_err(|error| failure("read", error))?;
         let mut input = BufReader::with_capacity(NDJSON_READ_BUF_BYTES, file);
@@ -255,55 +314,189 @@ impl<'a> NdjsonReader<'a> {
     }
 
     fn read(&mut self, input: &mut impl BufRead, sender: &BatchSender) -> Result<()> {
-        let mut line_number = 0;
-        while !sender.is_closed() && read_line(input, &mut self.line, self.batch_bytes)? {
-            line_number += 1;
-            if !self.process_line(line_number, sender)? {
-                break;
-            }
-        }
-        self.flush(sender).map(drop)
+        self.read_with_sink(input, &mut |batch| {
+            Ok(sender.blocking_send(Ok(batch)).is_ok())
+        })
     }
 
-    fn process_line(&mut self, line_number: usize, sender: &BatchSender) -> Result<bool> {
+    fn read_with_sink(
+        &mut self,
+        input: &mut impl BufRead,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<()> {
+        let mut line_number = 0usize;
+        let mut keep_going = true;
+        while keep_going && self.step_read_loop(input, &mut line_number, emit, &mut keep_going)? {}
+        if keep_going {
+            self.flush_sink(emit).map(drop)?;
+        }
+        Ok(())
+    }
+
+    fn step_read_loop(
+        &mut self,
+        input: &mut impl BufRead,
+        line_number: &mut usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+        keep_going: &mut bool,
+    ) -> Result<bool> {
+        match self.try_fast_step(input, line_number, emit)? {
+            BufferStep::Consumed => Ok(true),
+            BufferStep::Stopped => {
+                *keep_going = false;
+                Ok(false)
+            }
+            BufferStep::Eof => Ok(false),
+            BufferStep::NeedSlowLine => {
+                self.read_next_slow_line(input, line_number, emit, keep_going)
+            }
+        }
+    }
+
+    fn read_next_slow_line(
+        &mut self,
+        input: &mut impl BufRead,
+        line_number: &mut usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+        keep_going: &mut bool,
+    ) -> Result<bool> {
+        if !read_line(input, &mut self.line, self.batch_bytes)? {
+            return Ok(false);
+        }
+        *line_number += 1;
+        *keep_going = self.process_line_sink(*line_number, emit)?;
+        Ok(true)
+    }
+
+    fn try_fast_step(
+        &mut self,
+        input: &mut impl BufRead,
+        line_number: &mut usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<BufferStep> {
+        if self.fast.is_none() {
+            return Ok(BufferStep::NeedSlowLine);
+        }
+        self.drain_buffered_fast(input, line_number, emit)
+    }
+
+    /// Zero-copy fast path: parses complete lines directly out of `BufReader::fill_buf()`
+    /// without copying into `self.line`.
+    fn drain_buffered_fast(
+        &mut self,
+        input: &mut impl BufRead,
+        line_number: &mut usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<BufferStep> {
+        let available = input.fill_buf().map_err(|error| failure("read", error))?;
+        if available.is_empty() {
+            return Ok(BufferStep::Eof);
+        }
+        let mut consumed = 0usize;
+        let mut outcome = BufferStep::Consumed;
+        while let Some(rel) = find_newline(&available[consumed..]) {
+            let line = &available[consumed..=(consumed + rel)];
+            match self.consume_fast_line(line, line_number, emit) {
+                Ok(BufferStep::Consumed) => consumed += rel + 1,
+                Ok(step) => {
+                    outcome = step;
+                    break;
+                }
+                Err(error) => {
+                    input.consume(consumed);
+                    return Err(error);
+                }
+            }
+        }
+        input.consume(consumed);
+        Ok(finish_fast_drain(outcome, consumed))
+    }
+
+    fn consume_fast_line(
+        &mut self,
+        line: &[u8],
+        line_number: &mut usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<BufferStep> {
+        if line.len() > self.batch_bytes {
+            return Err(failure("read", "NDJSON line exceeds max_batch_bytes"));
+        }
+        if is_blank_fast_line(line) {
+            *line_number += 1;
+            return Ok(BufferStep::Consumed);
+        }
+        if self.line_exceeds_batch(line.len()) && !self.flush_sink(emit)? {
+            return Ok(BufferStep::Stopped);
+        }
+        if let Some(fast) = &mut self.fast
+            && fast.push_single_object(line)
+        {
+            self.rows += 1;
+            self.bytes += line.len();
+            *line_number += 1;
+            return Ok(BufferStep::Consumed);
+        }
+        Ok(BufferStep::NeedSlowLine)
+    }
+
+    fn line_exceeds_batch(&self, line_len: usize) -> bool {
+        self.rows == self.batch_rows || line_len > self.batch_bytes - self.bytes
+    }
+
+    fn process_line_sink(
+        &mut self,
+        line_number: usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
         if blank_line(&self.line) {
             return Ok(true);
         }
-        if self.batch_full() && !self.flush(sender)? {
+        if self.batch_full() && !self.flush_sink(emit)? {
             return Ok(false);
         }
-        self.push_line(line_number, sender)
+        self.push_line_sink(line_number, emit)
     }
 
     fn batch_full(&self) -> bool {
         self.rows == self.batch_rows || self.line.len() > self.batch_bytes - self.bytes
     }
 
-    fn push_line(&mut self, line_number: usize, sender: &BatchSender) -> Result<bool> {
+    fn push_line_sink(
+        &mut self,
+        line_number: usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
         if let Some(fast) = &mut self.fast {
             if fast.push_single_object(&self.line) {
                 self.rows += 1;
                 self.bytes += self.line.len();
                 return Ok(true);
             }
-            return self.push_line_fallback(line_number, sender);
+            return self.push_line_fallback_sink(line_number, emit);
         }
         self.push_line_arrow(line_number)?;
         Ok(true)
     }
 
-    fn push_line_fallback(&mut self, line_number: usize, sender: &BatchSender) -> Result<bool> {
-        if !self.flush_or_reset_fast(sender)? {
+    fn push_line_fallback_sink(
+        &mut self,
+        line_number: usize,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if !self.flush_or_reset_fast_sink(emit)? {
             return Ok(false);
         }
         self.ensure_arrow_decoder()?;
         self.push_line_arrow(line_number)?;
-        self.flush_arrow(sender)
+        self.flush_arrow_sink(emit)
     }
 
-    fn flush_or_reset_fast(&mut self, sender: &BatchSender) -> Result<bool> {
+    fn flush_or_reset_fast_sink(
+        &mut self,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
         if self.rows > 0 {
-            return self.flush(sender);
+            return self.flush_sink(emit);
         }
         if let Some(fast) = &mut self.fast {
             fast.discard_partial();
@@ -341,23 +534,20 @@ impl<'a> NdjsonReader<'a> {
         Ok(())
     }
 
-    fn flush(&mut self, sender: &BatchSender) -> Result<bool> {
-        if sender.is_closed() {
-            return Ok(false);
-        }
+    fn flush_sink(&mut self, emit: &mut dyn FnMut(RecordBatch) -> Result<bool>) -> Result<bool> {
         if let Some(fast) = &mut self.fast {
             let batch = fast.flush();
             self.rows = 0;
             self.bytes = 0;
-            return self.emit_batch(batch, sender);
+            return self.emit_batch_sink(batch, emit);
         }
-        self.flush_arrow(sender)
+        self.flush_arrow_sink(emit)
     }
 
-    fn flush_arrow(&mut self, sender: &BatchSender) -> Result<bool> {
-        if sender.is_closed() {
-            return Ok(false);
-        }
+    fn flush_arrow_sink(
+        &mut self,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
         let batch = if let Some(decoder) = &mut self.decoder {
             decoder.flush().map_err(|error| failure("read", error))?
         } else if self.rows == 0 {
@@ -372,18 +562,102 @@ impl<'a> NdjsonReader<'a> {
         };
         self.rows = 0;
         self.bytes = 0;
-        self.emit_batch(batch, sender)
+        self.emit_batch_sink(batch, emit)
     }
 
-    fn emit_batch(&self, batch: Option<RecordBatch>, sender: &BatchSender) -> Result<bool> {
+    fn emit_batch_sink(
+        &self,
+        batch: Option<RecordBatch>,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<bool> {
         match batch {
             Some(batch) if batch.get_array_memory_size() > self.batch_bytes => Err(failure(
                 "read",
                 "decoded NDJSON batch exceeds max_batch_bytes",
             )),
-            Some(batch) => Ok(sender.blocking_send(Ok(batch)).is_ok()),
+            Some(batch) => emit(batch),
             None => Ok(true),
         }
+    }
+}
+
+enum BufferStep {
+    Consumed,
+    NeedSlowLine,
+    Stopped,
+    Eof,
+}
+
+fn is_blank_fast_line(line: &[u8]) -> bool {
+    line[0] != b'{' && blank_line(line)
+}
+
+fn finish_fast_drain(outcome: BufferStep, consumed: usize) -> BufferStep {
+    match outcome {
+        BufferStep::Consumed if consumed > 0 => BufferStep::Consumed,
+        BufferStep::Consumed => BufferStep::NeedSlowLine,
+        other => other,
+    }
+}
+
+fn find_newline(buf: &[u8]) -> Option<usize> {
+    let mut chunks = buf.chunks_exact(8);
+    let mut offset = 0usize;
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        let xor = word ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let has_zero = xor.wrapping_sub(0x0101_0101_0101_0101) & !xor & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            let lane = usize::try_from(has_zero.trailing_zeros() / 8).unwrap();
+            return Some(offset + lane);
+        }
+        offset += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|pos| offset + pos)
+}
+
+fn forward_ndjson_receivers(
+    receivers: Vec<(&PathBuf, std::sync::mpsc::Receiver<Result<RecordBatch>>)>,
+    sender: &BatchSender,
+) -> datafusion::common::Result<()> {
+    for (path, rx) in receivers {
+        for item in rx {
+            let batch = item.map_err(|error| {
+                DataFusionError::External(Box::new(error)).context(path.display().to_string())
+            })?;
+            if sender.blocking_send(Ok(batch)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_ndjson_workers(
+    wave: &[(PathBuf, FileStamp)],
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>,
+    forward: datafusion::common::Result<()>,
+) -> datafusion::common::Result<()> {
+    let mut first_err = forward.err();
+    for ((path, _), handle) in wave.iter().zip(handles) {
+        let worker_res = handle
+            .join()
+            .map_err(|_| DataFusionError::Execution("NDJSON prefetch worker panicked".into()))?;
+        if first_err.is_none()
+            && let Err(error) = worker_res
+        {
+            first_err = Some(
+                DataFusionError::External(Box::new(error)).context(path.display().to_string()),
+            );
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -521,5 +795,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(two.contains("invalid NDJSON"), "{two}");
+    }
+
+    #[test]
+    fn swar_find_newline_handles_all_alignments_and_tails() {
+        for len in 0..24 {
+            let mut buf = vec![b'x'; len];
+            assert_eq!(super::find_newline(&buf), None);
+            buf.push(b'\n');
+            buf.extend_from_slice(b"tail");
+            assert_eq!(super::find_newline(&buf), Some(len));
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_ndjson_multi_file_preserves_exact_order() {
+        use arrow::array::Int64Array;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("01.ndjson"), "{\"id\":1}\n\n{\"id\":2}\n").unwrap();
+        std::fs::write(dir.path().join("02.ndjson"), "{\"id\":3}\n{\"id\":4}\n").unwrap();
+        std::fs::write(dir.path().join("03.ndjson"), "{\"id\":5}\n{\"id\":6}").unwrap();
+        let binding: calc_flow::ProjectSourceBinding = serde_json::from_value(serde_json::json!({
+            "binding": "input",
+            "connector": {"provider": "calc-flow-connectors", "name": "file", "version": "2.0.0"},
+            "format": {"name": "ndjson", "version": "1"},
+            "options": {"path": dir.path(), "max_batch_rows": 16, "max_batch_bytes": 65_536},
+            "schema": [{"name": "id", "data_type": "int64", "nullable": false}]
+        }))
+        .unwrap();
+        let opened = super::open(&binding).await.unwrap();
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+        ctx.register_table("t", opened.provider).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
     }
 }
