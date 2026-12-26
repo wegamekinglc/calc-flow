@@ -1118,3 +1118,160 @@ async fn native_typed_f32_i32_is_null_and_parallel_heavy_match_datafusion() {
     let expected_big = run_datafusion_reference(&heavy_sql, big).await;
     assert_records_bit_equal_nan_canonical(&actual_big, &expected_big);
 }
+
+#[tokio::test]
+async fn multi_output_reuses_repeated_arithmetic_across_mixed_columns() {
+    let input = make_nullable_batch(8_345, false);
+    let select = [
+        "sequence",
+        "close * vol / 100.0 AS scaled",
+        "abs(price - 105.0) AS distance",
+        "vol * vol / 1000.0 AS squared",
+        "close * vol / 100.0 AS again",
+        "(close - low) / (high - low) * vol AS ratio",
+    ];
+    let output = run_expression(
+        select.iter().map(|s| (*s).to_owned()).collect(),
+        None,
+        input.clone(),
+        1,
+    )
+    .await;
+    let records = output.table_payload().unwrap().batches();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert!(
+            Arc::ptr_eq(record.column(1), record.column(4)),
+            "identical bound outputs should share one immutable array"
+        );
+    }
+    let reference =
+        run_datafusion_reference(&format!("SELECT {} FROM input", select.join(", ")), input).await;
+    assert_records_bit_equal(&output, &reference);
+}
+
+fn bind_projection(sql: &str, schema: &Arc<Schema>, lanes: usize) -> super::BoundNativeExpr {
+    let template =
+        super::NativeExprTemplate::from_query(&parse_select_query(sql).unwrap()).unwrap();
+    super::bind_template(&template, schema, None)
+        .unwrap()
+        .for_lanes(lanes)
+}
+
+#[test]
+fn serial_projection_skips_independent_arithmetic_but_keeps_reuse() {
+    let independent = "SELECT ((high-low)-(close-high))/(close-low)*vol AS flow,
+        (close+low+high)/3.0*vol AS typical, (high*2.0+close+low)/4.0 AS weighted FROM input";
+    let schema = sample_schema();
+    assert!(
+        bind_projection(independent, &schema, 1)
+            .multi_output
+            .is_none(),
+        "independent formulas should stay on the single-column loops in one lane"
+    );
+    assert!(
+        bind_projection(independent, &schema, 4)
+            .multi_output
+            .is_some()
+    );
+    let shared = "SELECT (high-low)/(close-low)*vol AS a, (high-low)*vol+price AS b FROM input";
+    assert!(bind_projection(shared, &schema, 1).multi_output.is_some());
+}
+
+#[test]
+fn multi_output_keeps_short_and_filtered_projections_on_their_existing_paths() {
+    for sql in [
+        "SELECT price * 2.0 + 1.0 AS a, high * 3.0 + 2.0 AS b FROM input",
+        "SELECT close * vol / 100.0 AS a, high + low AS b FROM input",
+        "SELECT close * vol / 100.0 AS a, vol * vol / 10.0 AS b FROM input WHERE price > 0.0",
+    ] {
+        assert!(
+            bind_projection(sql, &sample_schema(), 4)
+                .multi_output
+                .is_none(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn multi_output_falls_back_on_nulls_and_small_ranges_without_disabling_later_batches() {
+    let bound = bind_projection(
+        "SELECT close * vol / 100.0 AS a, vol * vol / 10.0 AS b FROM input",
+        &sample_schema(),
+        4,
+    );
+    let plan = bound.multi_output.as_ref().unwrap();
+    let nullable = concat_table(&make_nullable_batch(150, true));
+    let clean = concat_table(&make_nullable_batch(150, false));
+    assert!(plan.evaluate(&nullable, &(0..150)).is_none());
+    assert!(plan.evaluate(&clean, &(2..9)).is_none());
+    assert!(plan.evaluate(&clean, &(2..149)).is_some());
+    let result = super::eval_unfiltered_chunk(&bound, &nullable, &(0..150)).unwrap();
+    for column in result.columns() {
+        assert_eq!(column.nulls(), nullable.column(7).nulls());
+    }
+}
+
+#[test]
+fn multi_output_matches_single_columns_on_sliced_ieee_values() {
+    let values = [
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1.5,
+        -3.5,
+        f64::MIN_POSITIVE,
+    ];
+    let column = |shift: usize| -> ArrayRef {
+        Arc::new(Float64Array::from_iter_values(
+            values.into_iter().cycle().skip(shift).take(153),
+        ))
+    };
+    let batch = RecordBatch::try_from_iter([("x", column(0)), ("y", column(3))])
+        .unwrap()
+        .slice(4, 148);
+    let bound = bind_projection(
+        "SELECT x * y / 7.0 AS p, x, (x - y) / (x + y) AS ratio, (x - y) * y + x AS v FROM input",
+        &batch.schema(),
+        1,
+    );
+    let range = 3..142;
+    let grouped = bound
+        .multi_output
+        .as_ref()
+        .unwrap()
+        .evaluate(&batch, &range)
+        .unwrap();
+    assert_eq!(
+        grouped.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    for (i, actual) in grouped {
+        let reference = super::eval_unfiltered_col(&bound.cols[i], &batch, &range, false).unwrap();
+        let result = actual.as_any().downcast_ref::<Float64Array>().unwrap();
+        let expected = reference.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(result.len(), expected.len());
+        assert_f64_col_equal(result, expected, i);
+    }
+}
+
+#[test]
+fn multi_output_limits_do_not_drop_other_columns() {
+    // A single expression can exceed the scratch limit. Later outputs still qualify.
+    let wide = (1..18).fold("price".to_owned(), |acc, i| format!("{acc} + {i}.0"));
+    let mut select = vec![format!("{wide} AS wide")];
+    select.extend((0..9).map(|i| format!("vol * price / 9.0 AS repeated_{i}")));
+    let sql = format!("SELECT {} FROM input", select.join(", "));
+    let bound = bind_projection(&sql, &sample_schema(), 1);
+    let batch = concat_table(&make_nullable_batch(100, false));
+    let output = super::eval_unfiltered_chunk(&bound, &batch, &(0..100)).unwrap();
+    assert_eq!(output.num_columns(), 10);
+    assert!(Arc::ptr_eq(output.column(1), output.column(8)));
+    for (i, col) in bound.cols.iter().enumerate() {
+        let reference = super::eval_unfiltered_col(col, &batch, &(0..100), true).unwrap();
+        assert_eq!(output.column(i).as_ref(), reference.as_ref());
+    }
+}

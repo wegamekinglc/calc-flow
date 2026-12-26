@@ -17,6 +17,7 @@ use super::{
         BinArith, BoolExpr, BoundNativeExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr,
         IntArith, IntExpr, NullCheckTarget, OutputCol, Utf8Expr,
     },
+    multi_output::MultiOutput,
 };
 
 pub(super) fn parse_select_item(item: &SelectItem) -> Option<AstSelectItem> {
@@ -114,10 +115,27 @@ pub(super) fn bind_template(
     }
     let schema = resolve_output_schema(fields, input, expected_output)?;
     Some(BoundNativeExpr {
+        multi_output: None,
         cols,
         filter,
         schema,
     })
+}
+
+impl BoundNativeExpr {
+    // A single stage and a fused chain can select different lane counts.
+    // Plan shared work once, after the executor has made that choice.
+    pub(super) fn for_lanes(self, lanes: usize) -> Self {
+        let multi_output = if self.filter.is_none() {
+            MultiOutput::bind(&self.cols, lanes).map(Box::new)
+        } else {
+            None
+        };
+        Self {
+            multi_output,
+            ..self
+        }
+    }
 }
 
 fn bind_output_items(

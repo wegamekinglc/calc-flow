@@ -9,6 +9,10 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-27 — Fix unnecessary fallback when a chain of batch expressions
+  projects slices of large fixed-width Arrow arrays. Eligible native `Float64`
+  projections can now share arithmetic and output buffers across columns.
+
 - 2026-12-22 — Prepare `calc-flow` and the portable `calc-flow-python`
   distribution for version `2026.12.23`. Eligible batch queries can now
   compute multiple rolling outputs and more cross-section operations in

@@ -1,0 +1,146 @@
+{
+  "graphs": {
+    "main": {
+      "1": [
+        {
+          "source": "order",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        },
+        {
+          "source": "over",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        },
+        {
+          "source": "distinct",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        }
+      ],
+      "4": [
+        {
+          "source": "order",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2"
+          ]
+        },
+        {
+          "source": "over",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2"
+          ]
+        },
+        {
+          "source": "distinct",
+          "checked": 500000,
+          "first_stage_zero_time_marker": false,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=2"
+          ]
+        }
+      ]
+    },
+    "candidate": {
+      "1": [
+        {
+          "source": "order",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        },
+        {
+          "source": "over",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        },
+        {
+          "source": "distinct",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=1"
+          ]
+        }
+      ],
+      "4": [
+        {
+          "source": "order",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4"
+          ]
+        },
+        {
+          "source": "over",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4"
+          ]
+        },
+        {
+          "source": "distinct",
+          "checked": 500000,
+          "first_stage_zero_time_marker": true,
+          "plans": [
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4",
+            "CalcFlowNativeExpressionExec: route=native_arrow, parallelism=4"
+          ]
+        }
+      ]
+    }
+  },
+  "bound_projections": [
+    "rows=8192 projected=21 grouped=[3, 5, 14, 20] validated",
+    "rows=5760 projected=21 grouped=[3, 5, 14, 20] validated",
+    "rows=139 projected=21 grouped=[3, 5, 14, 20] validated",
+    "rows=7 projected=21 grouped=[] validated",
+    "rows=8192 projected=4 grouped=[1, 2, 3] validated",
+    "rows=5760 projected=4 grouped=[1, 2, 3] validated",
+    "rows=139 projected=4 grouped=[1, 2, 3] validated",
+    "rows=7 projected=4 grouped=[] validated"
+  ],
+  "identical_output_buffer_probe": {
+    "main_first_chunk": "8192 False",
+    "candidate": [
+      "8192 True",
+      "153 True"
+    ]
+  },
+  "small_correctness_cases": [
+    "candidate compute 8345 4 reference ok",
+    "candidate sce05 8320 21 reference ok",
+    "candidate projection 8320 2 reference ok"
+  ]
+}
