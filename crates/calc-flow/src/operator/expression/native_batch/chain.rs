@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Batch, Result,
-    datafusion::{MAX_SQL_RESULT_BYTES, MAX_SQL_RESULT_ROWS},
+    datafusion::{MAX_SQL_RESULT_BYTES, MAX_SQL_RESULT_ROWS, bounded_sql_batch_size},
 };
 
 const CHAIN_MIN_PARALLEL_ROWS: usize = 65_536;
@@ -172,11 +172,15 @@ fn record_stage_budget(
     stage_rows: &mut [usize],
     stage_bytes: &mut [usize],
 ) -> std::result::Result<(), EvalFallback> {
-    stage_rows[idx] = stage_rows[idx].saturating_add(record.num_rows());
-    stage_bytes[idx] = stage_bytes[idx].saturating_add(record.get_array_memory_size());
-    if stage_rows[idx] > MAX_SQL_RESULT_ROWS || stage_bytes[idx] > MAX_SQL_RESULT_BYTES {
-        return Err(EvalFallback);
-    }
+    // A pass-through slice can retain the full input buffer in every chunk.
+    (stage_rows[idx], stage_bytes[idx]) = bounded_sql_batch_size(
+        stage_rows[idx],
+        stage_bytes[idx],
+        record,
+        MAX_SQL_RESULT_ROWS,
+        MAX_SQL_RESULT_BYTES,
+    )
+    .map_err(|_| EvalFallback)?;
     Ok(())
 }
 
@@ -286,3 +290,6 @@ pub(crate) async fn try_execute_fused_chain(
         lanes,
     }))
 }
+
+#[cfg(test)]
+mod tests;
