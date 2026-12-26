@@ -6,6 +6,7 @@ use std::{
     collections::BTreeSet,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use super::{
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::CalcFlowError;
 
-const MAX_WORKERS: usize = 4;
+const MAX_WORKERS: usize = 8;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +96,12 @@ impl V4Store {
         &self.root
     }
 
+    pub(crate) fn object_exists(&self, handle: &V4Handle) -> bool {
+        let path = self.absolute(handle);
+        std::fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == handle.byte_len)
+    }
+
     pub(crate) async fn write_objects(
         &mut self,
         epoch: u64,
@@ -146,26 +153,22 @@ impl V4Store {
         objects: &[NewObject],
         fault: Option<V4Fault>,
     ) -> Result<Vec<EncodedObject>> {
-        let mut encoded = Vec::new();
-        for chunk in objects.chunks(MAX_WORKERS) {
-            let root = self.root.clone();
-            let mut handles = chunk
-                .iter()
-                .map(|object| {
-                    let root = root.clone();
-                    let object = object.clone();
-                    tokio::task::spawn_blocking(move || {
-                        assert!(
-                            fault != Some(V4Fault::WorkerPanic),
-                            "injected checkpoint-v4 worker panic"
-                        );
-                        encode_object(&object, &root, epoch)
-                    })
-                })
-                .collect::<Vec<_>>();
-            encoded.extend(settle_workers(&mut handles, "encode").await?);
+        if objects.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(encoded)
+        let root = self.root.clone();
+        let owned = objects.to_vec();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                fault != Some(V4Fault::WorkerPanic),
+                "injected checkpoint-v4 worker panic"
+            );
+            run_parallel_map(&owned, MAX_WORKERS, |object| {
+                encode_object(object, &root, epoch)
+            })
+        })
+        .await
+        .map_err(|error| worker_failure("encode", &error))?
     }
 
     fn apply_fault(&self, fault: Option<V4Fault>) -> Result<()> {
@@ -206,20 +209,18 @@ impl V4Store {
         epoch: u64,
         objects: &[OpaqueObject],
     ) -> Result<Vec<EncodedObject>> {
-        let mut encoded = Vec::new();
-        for chunk in objects.chunks(MAX_WORKERS) {
-            let root = self.root.clone();
-            let mut handles = chunk
-                .iter()
-                .map(|object| {
-                    let root = root.clone();
-                    let object = object.clone();
-                    tokio::task::spawn_blocking(move || encode_opaque(&object, &root, epoch))
-                })
-                .collect::<Vec<_>>();
-            encoded.extend(settle_workers(&mut handles, "opaque").await?);
+        if objects.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(encoded)
+        let root = self.root.clone();
+        let owned = objects.to_vec();
+        tokio::task::spawn_blocking(move || {
+            run_parallel_map(&owned, MAX_WORKERS, |object| {
+                encode_opaque(object, &root, epoch)
+            })
+        })
+        .await
+        .map_err(|error| worker_failure("opaque", &error))?
     }
 
     async fn persist_encoded(&mut self, encoded: Vec<EncodedObject>) -> Result<Vec<EncodedObject>> {
@@ -277,8 +278,7 @@ impl V4Store {
         std::fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
         let temporary = directory.join(format!("epoch-{}.tmp", manifest.epoch));
         let committed = directory.join(format!("epoch-{}.json", manifest.epoch));
-        write_new_file(&temporary, &bytes)?;
-        sync_file(&temporary)?;
+        write_and_sync(&temporary, &bytes)?;
         self.stats.manifest_file_syncs += 1;
         link_file(&temporary, &committed, &bytes)?;
         remove_staging_file(&temporary)
@@ -413,17 +413,22 @@ impl V4Store {
                         format_error("checkpoint-v4 object byte count overflow".into())
                     })
                 })?;
-        for chunk in objects.chunks(MAX_WORKERS) {
-            let mut handles = chunk
-                .iter()
-                .map(|object| {
-                    let path = staging_path(&self.absolute(&object.handle));
-                    let bytes = object.bytes.clone();
-                    tokio::task::spawn_blocking(move || write_and_sync(&path, &bytes))
-                })
-                .collect::<Vec<_>>();
-            settle_workers(&mut handles, "write").await?;
-        }
+        let jobs: Vec<(PathBuf, std::sync::Arc<Vec<u8>>)> = objects
+            .iter()
+            .map(|object| {
+                (
+                    staging_path(&self.absolute(&object.handle)),
+                    std::sync::Arc::clone(&object.bytes),
+                )
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            run_parallel_each(&jobs, MAX_WORKERS, |(path, bytes)| {
+                write_and_sync(path, bytes)
+            })
+        })
+        .await
+        .map_err(|error| worker_failure("write", &error))??;
         self.stats.file_syncs += objects.len() as u64;
         self.stats.object_bytes_written = object_bytes_written;
         Ok(())
@@ -432,38 +437,48 @@ impl V4Store {
     fn sync_staging_directories(&mut self, objects: &[EncodedObject]) -> Result<()> {
         #[cfg(test)]
         self.record_directory_io(DirectoryIoPhase::SyncStaging);
-        let mut directories = BTreeSet::new();
-        for object in objects {
-            if let Some(parent) = staging_path(&self.absolute(&object.handle)).parent() {
-                directories.insert(parent.to_path_buf());
-            }
-        }
-        for directory in directories {
-            sync_directory(&directory)?;
-            self.stats.staging_directory_syncs += 1;
-        }
+        let directories: Vec<PathBuf> = objects
+            .iter()
+            .filter_map(|object| {
+                staging_path(&self.absolute(&object.handle))
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        run_parallel_each(&directories, MAX_WORKERS, |dir| sync_directory(dir))?;
+        self.stats.staging_directory_syncs += directories.len() as u64;
         Ok(())
     }
 
     fn install_encoded_files(&mut self, objects: &[EncodedObject]) -> Result<()> {
         #[cfg(test)]
         self.record_directory_io(DirectoryIoPhase::Install);
-        let mut directories = BTreeSet::new();
-        for object in objects {
-            let committed = self.absolute(&object.handle);
-            let staging = staging_path(&committed);
-            install_file(&staging, &committed, &object.bytes)?;
-            directories.insert(
+        let items: Vec<(PathBuf, PathBuf, &Vec<u8>)> = objects
+            .iter()
+            .map(|object| {
+                let committed = self.absolute(&object.handle);
+                let staging = staging_path(&committed);
+                (staging, committed, object.bytes.as_ref())
+            })
+            .collect();
+        run_parallel_each(&items, MAX_WORKERS, |(staging, committed, bytes)| {
+            install_file(staging, committed, bytes)
+        })?;
+        let directories: Vec<PathBuf> = items
+            .iter()
+            .map(|(_, committed, _)| {
                 committed
                     .parent()
                     .expect("committed object has a parent")
-                    .to_path_buf(),
-            );
-        }
-        for directory in directories {
-            sync_directory(&directory)?;
-            self.stats.committed_directory_syncs += 1;
-        }
+                    .to_path_buf()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        run_parallel_each(&directories, MAX_WORKERS, |dir| sync_directory(dir))?;
+        self.stats.committed_directory_syncs += directories.len() as u64;
         Ok(())
     }
 
@@ -478,18 +493,82 @@ impl V4Store {
     }
 }
 
-async fn settle_workers<T>(
-    handles: &mut [tokio::task::JoinHandle<Result<T>>],
-    worker: &str,
-) -> Result<Vec<T>> {
-    let mut settled = Vec::new();
-    for handle in handles {
-        settled.push(handle.await);
+fn run_worker_each<T: Sync>(
+    items: &[T],
+    cursor: &AtomicUsize,
+    f: &(impl Fn(&T) -> Result<()> + Sync),
+) -> Result<()> {
+    loop {
+        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+        if idx >= items.len() {
+            return Ok(());
+        }
+        f(&items[idx])?;
     }
-    settled
-        .into_iter()
-        .map(|result| result.map_err(|error| worker_failure(worker, &error))?)
-        .collect()
+}
+
+fn run_parallel_each<T: Sync>(
+    items: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    if items.len() <= 1 || max_workers <= 1 {
+        return items.iter().try_for_each(f);
+    }
+    let workers = items.len().min(max_workers);
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| run_worker_each(items, &cursor, &f)))
+            .collect();
+        handles.into_iter().map(join_v4_worker).collect()
+    });
+    results.into_iter().try_for_each(|res| res)
+}
+
+fn run_worker_map<T: Sync, R>(
+    items: &[T],
+    cursor: &AtomicUsize,
+    f: &(impl Fn(&T) -> Result<R> + Sync),
+) -> Result<Vec<(usize, R)>> {
+    let mut local = Vec::new();
+    loop {
+        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+        if idx >= items.len() {
+            return Ok(local);
+        }
+        local.push((idx, f(&items[idx])?));
+    }
+}
+
+fn join_v4_worker<R>(handle: std::thread::ScopedJoinHandle<'_, Result<R>>) -> Result<R> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(format_error("checkpoint-v4 worker panicked".into())))
+}
+
+fn run_parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if items.len() <= 1 || max_workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = items.len().min(max_workers);
+    let cursor = AtomicUsize::new(0);
+    let per_worker: Vec<Result<Vec<(usize, R)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| run_worker_map(items, &cursor, &f)))
+            .collect();
+        handles.into_iter().map(join_v4_worker).collect()
+    });
+    let mut pairs = Vec::with_capacity(items.len());
+    for chunk in per_worker {
+        pairs.extend(chunk?);
+    }
+    pairs.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(pairs.into_iter().map(|(_, value)| value).collect())
 }
 
 fn worker_failure(worker: &str, error: &tokio::task::JoinError) -> CalcFlowError {
@@ -508,11 +587,6 @@ fn staging_path(committed: &Path) -> PathBuf {
 }
 
 fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_new_file(path, bytes)?;
-    sync_file(path)
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -520,7 +594,8 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .open(path)
         .map_err(|source| io_error(path, source))?;
     file.write_all(bytes)
-        .map_err(|source| io_error(path, source))
+        .map_err(|source| io_error(path, source))?;
+    file.sync_all().map_err(|source| io_error(path, source))
 }
 
 fn open_typed_object(path: &Path, expected_len: u64) -> Result<std::fs::File> {
@@ -536,15 +611,6 @@ fn open_typed_object(path: &Path, expected_len: u64) -> Result<std::fs::File> {
         ));
     }
     std::fs::File::open(path).map_err(|source| io_error(path, source))
-}
-
-fn sync_file(path: &Path) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|source| io_error(path, source))?;
-    file.sync_all().map_err(|source| io_error(path, source))
 }
 
 #[cfg(unix)]
@@ -795,5 +861,38 @@ mod tests {
                 .is_err()
         );
         assert!(!Path::new(&root).join("manifests").exists());
+    }
+
+    #[tokio::test]
+    async fn multi_owner_opaque_write_and_object_exists_verify_committed_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        let objects: Vec<OpaqueObject> = (0..12)
+            .map(|idx| {
+                let bytes = format!("opaque-payload-{idx}").into_bytes();
+                OpaqueObject {
+                    owner: format!("op_{}", idx % 4),
+                    object_id: format!("seg_{idx:02}"),
+                    generation: 3,
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    bytes: bytes.into(),
+                }
+            })
+            .collect();
+        let encoded = store.write_opaque(3, objects).await.unwrap();
+        assert_eq!(encoded.len(), 12);
+        assert_eq!(store.stats().file_syncs, 12);
+        assert_eq!(store.stats().opaque_blocks, 12);
+        for item in &encoded {
+            assert!(store.object_exists(&item.handle));
+            assert_eq!(store.read_opaque(&item.handle).unwrap(), *item.bytes);
+        }
+        let target = root
+            .parent()
+            .unwrap()
+            .join(&encoded[0].handle.relative_path);
+        std::fs::remove_file(&target).unwrap();
+        assert!(!store.object_exists(&encoded[0].handle));
     }
 }

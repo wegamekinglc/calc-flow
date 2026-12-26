@@ -48,8 +48,8 @@ fn combine_i32<const MAX: bool>(a: i32, b: i32) -> i32 {
 fn reduce_slice_f64<const MAX: bool>(values: &[f64]) -> i64 {
     let identity = if MAX { i64::MIN } else { i64::MAX };
     let mut acc = [identity; 4];
-    let mut chunks = values.chunks_exact(4);
-    for quad in &mut chunks {
+    let (chunks, tail) = values.as_chunks::<4>();
+    for quad in chunks {
         acc[0] = combine_i64::<MAX>(acc[0], f64_to_key(quad[0]));
         acc[1] = combine_i64::<MAX>(acc[1], f64_to_key(quad[1]));
         acc[2] = combine_i64::<MAX>(acc[2], f64_to_key(quad[2]));
@@ -59,7 +59,7 @@ fn reduce_slice_f64<const MAX: bool>(values: &[f64]) -> i64 {
         combine_i64::<MAX>(acc[0], acc[1]),
         combine_i64::<MAX>(acc[2], acc[3]),
     );
-    for &v in chunks.remainder() {
+    for &v in tail {
         best = combine_i64::<MAX>(best, f64_to_key(v));
     }
     best
@@ -67,19 +67,24 @@ fn reduce_slice_f64<const MAX: bool>(values: &[f64]) -> i64 {
 
 fn reduce_slice_f32<const MAX: bool>(values: &[f32]) -> i32 {
     let identity = if MAX { i32::MIN } else { i32::MAX };
-    let mut acc = [identity; 4];
-    let mut chunks = values.chunks_exact(4);
-    for quad in &mut chunks {
-        acc[0] = combine_i32::<MAX>(acc[0], f32_to_key(quad[0]));
-        acc[1] = combine_i32::<MAX>(acc[1], f32_to_key(quad[1]));
-        acc[2] = combine_i32::<MAX>(acc[2], f32_to_key(quad[2]));
-        acc[3] = combine_i32::<MAX>(acc[3], f32_to_key(quad[3]));
+    let mut acc = [identity; 8];
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        for i in 0..8 {
+            acc[i] = combine_i32::<MAX>(acc[i], f32_to_key(chunk[i]));
+        }
     }
     let mut best = combine_i32::<MAX>(
-        combine_i32::<MAX>(acc[0], acc[1]),
-        combine_i32::<MAX>(acc[2], acc[3]),
+        combine_i32::<MAX>(
+            combine_i32::<MAX>(acc[0], acc[1]),
+            combine_i32::<MAX>(acc[2], acc[3]),
+        ),
+        combine_i32::<MAX>(
+            combine_i32::<MAX>(acc[4], acc[5]),
+            combine_i32::<MAX>(acc[6], acc[7]),
+        ),
     );
-    for &v in chunks.remainder() {
+    for &v in tail {
         best = combine_i32::<MAX>(best, f32_to_key(v));
     }
     best

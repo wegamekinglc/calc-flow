@@ -1,6 +1,6 @@
 //! Fail-closed `DataFusion` physical planning for Calc Flow rolling kernels.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -66,6 +66,7 @@ pub(crate) struct RollingRewriteAuditSnapshot {
     pub candidate_windows: usize,
     pub rewritten_windows: usize,
     pub fallback_reasons: Vec<String>,
+    eligible_window_names: BTreeSet<String>,
     contains_count: bool,
 }
 
@@ -120,41 +121,76 @@ impl QueryPlanner for CalcFlowQueryPlanner {
         let plan = planner
             .create_physical_plan(&logical_plan, session_state)
             .await?;
-        if eligibility.candidate_windows == 0 || !eligibility.fallback_reasons.is_empty() {
+        if should_skip_rolling_rewrite(&eligibility) {
             self.audit.replace(eligibility);
             return Ok(plan);
         }
 
         let original = Arc::clone(&plan);
-        let mut rewritten_windows = argmax_windows;
-        let transformed = plan.transform_up(|node| {
-            let Some(window) = node.downcast_ref::<BoundedWindowAggExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(exec) =
-                CalcFlowRollingExec::try_from_window(window, eligibility.contains_count)?
-            else {
-                return Ok(Transformed::no(node));
-            };
-            rewritten_windows += exec.window_count;
-            Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
-        })?;
-        let mut audit = eligibility;
-        audit.rewritten_windows = rewritten_windows;
-        if rewritten_windows != audit.candidate_windows {
-            audit.fallback_reasons.push(format!(
-                "physical_window_shape_not_supported:{}_of_{}",
-                rewritten_windows, audit.candidate_windows
-            ));
-            if audit.contains_count {
-                audit.rewritten_windows = argmax_windows;
-                self.audit.replace(audit);
-                return Ok(original);
-            }
-        }
+        let (transformed, rewritten_windows) = rewrite_physical_windows(
+            plan,
+            argmax_windows,
+            eligibility.contains_count,
+            &eligibility.eligible_window_names,
+        )?;
+        let (audit, output_plan) = finalize_rolling_audit(
+            eligibility,
+            rewritten_windows,
+            argmax_windows,
+            original,
+            transformed,
+        );
         self.audit.replace(audit);
-        Ok(transformed.data)
+        Ok(output_plan)
     }
+}
+
+fn should_skip_rolling_rewrite(eligibility: &RollingRewriteAuditSnapshot) -> bool {
+    eligibility.eligible_window_names.is_empty()
+        || (eligibility.contains_count && !eligibility.fallback_reasons.is_empty())
+}
+
+fn rewrite_physical_windows(
+    plan: Arc<dyn ExecutionPlan>,
+    argmax_windows: usize,
+    contains_count: bool,
+    eligible_names: &BTreeSet<String>,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, usize)> {
+    let mut rewritten_windows = argmax_windows;
+    let transformed = plan.transform_up(|node| {
+        let Some(window) = node.downcast_ref::<BoundedWindowAggExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(exec) =
+            CalcFlowRollingExec::try_from_window(window, contains_count, eligible_names)?
+        else {
+            return Ok(Transformed::no(node));
+        };
+        rewritten_windows += exec.window_count;
+        Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
+    })?;
+    Ok((transformed.data, rewritten_windows))
+}
+
+fn finalize_rolling_audit(
+    mut audit: RollingRewriteAuditSnapshot,
+    rewritten_windows: usize,
+    argmax_windows: usize,
+    original: Arc<dyn ExecutionPlan>,
+    transformed: Arc<dyn ExecutionPlan>,
+) -> (RollingRewriteAuditSnapshot, Arc<dyn ExecutionPlan>) {
+    audit.rewritten_windows = rewritten_windows;
+    if rewritten_windows != audit.candidate_windows && audit.fallback_reasons.is_empty() {
+        audit.fallback_reasons.push(format!(
+            "physical_window_shape_not_supported:{}_of_{}",
+            rewritten_windows, audit.candidate_windows
+        ));
+        if audit.contains_count {
+            audit.rewritten_windows = argmax_windows;
+            return (audit, original);
+        }
+    }
+    (audit, transformed)
 }
 
 fn inspect_logical_windows(plan: &LogicalPlan) -> RollingRewriteAuditSnapshot {
@@ -165,21 +201,38 @@ fn inspect_logical_windows(plan: &LogicalPlan) -> RollingRewriteAuditSnapshot {
 
 fn inspect_logical_node(plan: &LogicalPlan, audit: &mut RollingRewriteAuditSnapshot) {
     if let LogicalPlan::Window(window) = plan {
-        for expression in &window.window_expr {
-            if argmax::is_rewritten(expression) {
-                continue;
-            }
-            audit.candidate_windows += 1;
-            audit.contains_count |= logical_window_function(expression)
-                .and_then(inspect_logical_aggregate)
-                .is_ok_and(|aggregate| aggregate == AggregateKind::Count);
-            if let Err(reason) = inspect_logical_window(expression) {
-                audit.fallback_reasons.push(reason.to_owned());
-            }
-        }
+        inspect_logical_window_node(window, audit);
     }
     for input in plan.inputs() {
         inspect_logical_node(input, audit);
+    }
+}
+
+fn inspect_logical_window_node(
+    window: &datafusion::logical_expr::Window,
+    audit: &mut RollingRewriteAuditSnapshot,
+) {
+    let input_len = window.input.schema().fields().len();
+    let mut certified = Vec::new();
+    let mut node_all_eligible = true;
+    for (offset, expression) in window.window_expr.iter().enumerate() {
+        if argmax::is_rewritten(expression) {
+            continue;
+        }
+        audit.candidate_windows += 1;
+        audit.contains_count |= logical_window_function(expression)
+            .and_then(inspect_logical_aggregate)
+            .is_ok_and(|aggregate| aggregate == AggregateKind::Count);
+        match inspect_logical_window(expression) {
+            Ok(()) => certified.push(window.schema.field(input_len + offset).name().clone()),
+            Err(reason) => {
+                audit.fallback_reasons.push(reason.to_owned());
+                node_all_eligible = false;
+            }
+        }
+    }
+    if node_all_eligible {
+        audit.eligible_window_names.extend(certified);
     }
 }
 
@@ -487,11 +540,14 @@ impl CalcFlowRollingExec {
     fn try_from_window(
         window: &BoundedWindowAggExec,
         sql_compatibility: bool,
+        eligible_names: &BTreeSet<String>,
     ) -> DataFusionResult<Option<Self>> {
         if !matches!(window.input_order_mode, InputOrderMode::Sorted) {
             return Ok(None);
         }
-        let Some((partition_indices, order_indices, windows)) = physical_windows(window)? else {
+        let Some((partition_indices, order_indices, windows)) =
+            physical_windows(window, eligible_names)?
+        else {
             return Ok(None);
         };
         let input = Arc::clone(window.input());
@@ -545,6 +601,7 @@ type PhysicalRollingWindowPlan = (Vec<usize>, Vec<usize>, Vec<DataFusionRollingW
 
 fn physical_windows(
     window: &BoundedWindowAggExec,
+    eligible_names: &BTreeSet<String>,
 ) -> DataFusionResult<Option<PhysicalRollingWindowPlan>> {
     let Some(first) = window.window_expr().first() else {
         return Ok(None);
@@ -557,6 +614,9 @@ fn physical_windows(
     };
     let mut windows = Vec::with_capacity(window.window_expr().len());
     for expression in window.window_expr() {
+        if !eligible_names.contains(expression.field()?.name()) {
+            return Ok(None);
+        }
         let Some(window) = physical_window(
             expression.as_ref(),
             window,
@@ -798,8 +858,15 @@ impl ExecutionPlan for CalcFlowRollingExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
         };
+        let equivalence = match next.input.output_ordering() {
+            Some(ordering) => EquivalenceProperties::new_with_orderings(
+                Arc::clone(&next.schema),
+                [ordering.clone()],
+            ),
+            None => EquivalenceProperties::new(Arc::clone(&next.schema)),
+        };
         next.properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&next.schema)),
+            equivalence,
             next.input.output_partitioning().clone(),
             next.input.pipeline_behavior(),
             next.input.boundedness(),

@@ -37,6 +37,7 @@ use crate::{
     datafusion_template::{
         CompiledExpression, QueryTemplate, QueryTemplates, TemplateCandidate, direct_scan,
     },
+    datafusion_window_sort::SharedWindowSortRule,
     expression::{ValidatedQuery, parse_select_query, sql_projection},
     validate_selected_udfs,
 };
@@ -1421,7 +1422,8 @@ impl DataFusionRuntime {
                 .with_config(session)
                 .with_default_features()
                 .with_optimizer_rule(Arc::new(UInt64ModuloPredicate))
-                .with_optimizer_rule(Arc::new(TimestampIntervalArithmetic));
+                .with_optimizer_rule(Arc::new(TimestampIntervalArithmetic))
+                .with_optimizer_rule(Arc::new(SharedWindowSortRule));
             let state = if self.config.enable_rolling_rewrite {
                 state
                     .with_query_planner(Arc::new(CalcFlowQueryPlanner::new(Arc::clone(

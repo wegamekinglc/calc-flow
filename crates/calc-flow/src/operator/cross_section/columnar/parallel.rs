@@ -69,6 +69,7 @@ fn map_worker_error(node_id: &str, error: CalcFlowError) -> CalcFlowError {
     reason = "matches StatisticAccumulator::add exact Float64 count conversion"
 )]
 pub(super) fn west_mean_batch<const N: usize>(slices: [&[f64]; N], len: usize) -> Option<[f64; N]> {
+    let slices = slices.map(|slice| &slice[..len]);
     let mut means = [0.0_f64; N];
     for k in 0..len {
         let count = (k + 1) as f64;

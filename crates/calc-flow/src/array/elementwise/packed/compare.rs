@@ -68,12 +68,36 @@ const fn normalized_key_f32(value: f32) -> i32 {
 }
 
 #[inline]
+fn pack_unary_8<T: Copy>(values: &[T; 8], predicate: &impl Fn(T) -> bool) -> u8 {
+    u8::from(predicate(values[0]))
+        | (u8::from(predicate(values[1])) << 1)
+        | (u8::from(predicate(values[2])) << 2)
+        | (u8::from(predicate(values[3])) << 3)
+        | (u8::from(predicate(values[4])) << 4)
+        | (u8::from(predicate(values[5])) << 5)
+        | (u8::from(predicate(values[6])) << 6)
+        | (u8::from(predicate(values[7])) << 7)
+}
+
+#[inline]
 fn pack_unary<T: Copy>(values: &[T], predicate: &impl Fn(T) -> bool) -> u8 {
     let mut byte = 0_u8;
     for (bit, &value) in values.iter().enumerate() {
         byte |= u8::from(predicate(value)) << bit;
     }
     byte
+}
+
+#[inline]
+fn pack_pair_8<T: Copy>(lhs: &[T; 8], rhs: &[T; 8], predicate: &impl Fn(T, T) -> bool) -> u8 {
+    u8::from(predicate(lhs[0], rhs[0]))
+        | (u8::from(predicate(lhs[1], rhs[1])) << 1)
+        | (u8::from(predicate(lhs[2], rhs[2])) << 2)
+        | (u8::from(predicate(lhs[3], rhs[3])) << 3)
+        | (u8::from(predicate(lhs[4], rhs[4])) << 4)
+        | (u8::from(predicate(lhs[5], rhs[5])) << 5)
+        | (u8::from(predicate(lhs[6], rhs[6])) << 6)
+        | (u8::from(predicate(lhs[7], rhs[7])) << 7)
 }
 
 #[inline]
@@ -88,7 +112,7 @@ fn pack_pair<T: Copy>(lhs: &[T], rhs: &[T], predicate: &impl Fn(T, T) -> bool) -
 fn fill_unary<T: Copy>(values: &[T], dst: &mut [u8], predicate: &impl Fn(T) -> bool) {
     let (groups, tail) = values.as_chunks::<8>();
     for (out, group) in dst.iter_mut().zip(groups) {
-        *out = pack_unary(group, predicate);
+        *out = pack_unary_8(group, predicate);
     }
     if !tail.is_empty() {
         dst[groups.len()] = pack_unary(tail, predicate);
@@ -99,7 +123,7 @@ fn fill_pair<T: Copy>(lhs: &[T], rhs: &[T], dst: &mut [u8], predicate: &impl Fn(
     let (lg, lt) = lhs.as_chunks::<8>();
     let (rg, rt) = rhs.as_chunks::<8>();
     for (out, (a, b)) in dst.iter_mut().zip(lg.iter().zip(rg)) {
-        *out = pack_pair(a, b, predicate);
+        *out = pack_pair_8(a, b, predicate);
     }
     if !lt.is_empty() {
         dst[lg.len()] = pack_pair(lt, rt, predicate);

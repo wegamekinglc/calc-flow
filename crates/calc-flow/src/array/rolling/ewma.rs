@@ -145,6 +145,28 @@ pub(in crate::array) fn ewma_checked(
 }
 
 const EWMA_TILE: usize = 1024;
+const F64_ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+#[inline]
+fn has_nan_f64(values: &[f64]) -> bool {
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        let any_nan = ((chunk[0].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[1].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[2].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[3].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[4].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[5].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[6].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+            | ((chunk[7].to_bits() & F64_ABS_MASK) > F64_EXP_MASK);
+        if any_nan {
+            return true;
+        }
+    }
+    tail.iter()
+        .any(|value| (value.to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+}
 
 fn try_ewma_dense_f64(
     input: FloatView<'_>,
@@ -309,7 +331,7 @@ fn eval_ewma_steady_tile(
     state: &mut f64,
     tile: &mut [f64; EWMA_TILE],
 ) -> bool {
-    if src.iter().any(|v| v.is_nan()) {
+    if has_nan_f64(src) {
         return false;
     }
     let mut s = *state;
@@ -329,7 +351,7 @@ fn eval_ewma_prefix_tile(
     state: &mut f64,
     tile: &mut [f64; EWMA_TILE],
 ) -> bool {
-    if src.iter().any(|v| v.is_nan()) {
+    if has_nan_f64(src) {
         return false;
     }
     let mut s = *state;

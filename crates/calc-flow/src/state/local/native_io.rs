@@ -148,17 +148,21 @@ pub(super) fn matches_file(path: &Path, handle: &StateHandle, check: Check<'_>) 
         Err(source) => Err(io_error(path, source)),
     }
 }
+const IO_CHUNK_BYTES: usize = 65_536;
+const DIGEST_STACK_BYTES: usize = 16_384;
+
 fn file_digest(
     file: &mut File,
     path: &Path,
     mut remaining: u64,
     check: Check<'_>,
 ) -> Result<[u8; 32]> {
-    let mut buffer = [0_u8; 4096];
+    let mut buffer = [0_u8; DIGEST_STACK_BYTES];
     let mut hash = Sha256::new();
     while remaining != 0 {
         check()?;
-        let count = usize::try_from(remaining.min(4096)).map_err(|_| segment_length_error())?;
+        let count = usize::try_from(remaining.min(DIGEST_STACK_BYTES as u64))
+            .map_err(|_| segment_length_error())?;
         file.read_exact(&mut buffer[..count])
             .map_err(|source| io_error(path, source))?;
         hash.update(&buffer[..count]);
@@ -184,7 +188,7 @@ fn verify_bytes(handle: &StateHandle, bytes: &[u8], check: Check<'_>) -> Result<
         return Err(segment_mismatch(handle, "byte length"));
     }
     let mut hash = Sha256::new();
-    for chunk in bytes.chunks(4096) {
+    for chunk in bytes.chunks(IO_CHUNK_BYTES) {
         check()?;
         hash.update(chunk);
     }
@@ -213,7 +217,7 @@ fn write_staging(
     check()?;
     let mut temporary = tempfile::NamedTempFile::new_in(&paths.staging_parent)
         .map_err(|source| io_error(&paths.staging_parent, source))?;
-    for chunk in bytes.chunks(4096) {
+    for chunk in bytes.chunks(IO_CHUNK_BYTES) {
         check()?;
         temporary
             .write_all(chunk)

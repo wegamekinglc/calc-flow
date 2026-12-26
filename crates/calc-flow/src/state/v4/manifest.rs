@@ -238,11 +238,11 @@ impl V4Manifest {
     }
 
     pub(crate) fn canonical_bytes(&self) -> Result<Vec<u8>> {
-        self.validate_fingerprint()?;
-        let bytes = canonical_json(&serde_json::to_value(self).map_err(|error| {
+        let mut value = serde_json::to_value(self).map_err(|error| {
             format_error(format!("checkpoint manifest serialization failed: {error}"))
-        })?)?
-        .into_bytes();
+        })?;
+        verify_value_fingerprint(&mut value, &self.manifest_fingerprint)?;
+        let bytes = canonical_json(&value)?.into_bytes();
         if bytes.len() > MAX_MANIFEST_DOCUMENT_BYTES {
             return Err(format_error(
                 "checkpoint manifest exceeds the 10 MiB limit".into(),
@@ -319,6 +319,26 @@ impl V4Manifest {
         validate_operators(self)?;
         validate_sinks(self)
     }
+}
+
+fn verify_value_fingerprint(value: &mut Value, expected_fp: &str) -> Result<()> {
+    let fingerprint = value
+        .as_object_mut()
+        .ok_or_else(|| format_error("checkpoint manifest is not an object".into()))?
+        .remove("manifest_fingerprint");
+    let computed = hex::encode(Sha256::digest(canonical_json(value)?.as_bytes()));
+    if expected_fp != computed {
+        return Err(mismatch(
+            "manifest fingerprint does not match its contents".into(),
+        ));
+    }
+    if let Some(fp) = fingerprint {
+        value
+            .as_object_mut()
+            .expect("manifest object verified")
+            .insert("manifest_fingerprint".into(), fp);
+    }
+    Ok(())
 }
 
 pub(crate) fn manifest_fingerprint(manifest: &V4Manifest) -> Result<String> {
@@ -565,6 +585,7 @@ mod tests {
         assert!(participants.validate(&expectation(&manifest)).is_err());
         let mut stale = manifest;
         stale.epoch += 1;
+        assert!(stale.canonical_bytes().is_err());
         assert!(V4Manifest::from_bytes(&serde_json::to_vec(&stale).unwrap()).is_err());
     }
 }

@@ -77,14 +77,28 @@ impl RsiLane {
         clippy::cast_precision_loss,
         reason = "Wilder RSI denominator matches u64-to-f64 contract"
     )]
-    fn step_slice(&mut self, enter: &[f64], tick: u64, out: &mut Vec<f64>) {
+    fn step_slice(&mut self, enter: &[f64], tick: u64, dst: &mut [f64]) {
+        let len = enter.len();
         if tick == 0 {
-            self.prev_price[..enter.len()].copy_from_slice(enter);
-            out.resize(out.len() + enter.len(), 0.0);
+            self.prev_price[..len].copy_from_slice(enter);
             return;
         }
         let count = tick.min(self.period);
         let denom = count as f64;
+        if count == self.period && count > 1 {
+            step_rsi_steady(
+                enter,
+                (
+                    &mut self.prev_price[..len],
+                    &mut self.mean_gain[..len],
+                    &mut self.mean_loss[..len],
+                ),
+                denom,
+                &mut dst[..len],
+            );
+            return;
+        }
+        let ready = count == self.period;
         for (j, &price) in enter.iter().enumerate() {
             let delta = price - self.prev_price[j];
             self.prev_price[j] = price;
@@ -94,11 +108,9 @@ impl RsiLane {
             let ml = wilder_step(self.mean_loss[j], loss, count, denom);
             self.mean_gain[j] = mg;
             self.mean_loss[j] = ml;
-            out.push(if count == self.period {
-                rsi_strength(mg, ml)
-            } else {
-                0.0
-            });
+            if ready {
+                dst[j] = rsi_strength(mg, ml);
+            }
         }
     }
 
@@ -107,19 +119,52 @@ impl RsiLane {
         let rem = values.len() % width;
         let lane_w = self.range.len();
         let partial = rem.saturating_sub(self.range.start).min(lane_w);
-        let mut out = Vec::with_capacity(full_ticks * lane_w + partial);
+        let mut out = vec![0.0_f64; full_ticks * lane_w + partial];
         for local in 0..full_ticks {
             let tick = self.ticks_seen + u64::try_from(local).unwrap_or(0);
             let off = local * width + self.range.start;
-            self.step_slice(&values[off..off + lane_w], tick, &mut out);
+            let dst_off = local * lane_w;
+            self.step_slice(
+                &values[off..off + lane_w],
+                tick,
+                &mut out[dst_off..dst_off + lane_w],
+            );
         }
         if partial > 0 {
             let tick = self.ticks_seen + u64::try_from(full_ticks).unwrap_or(0);
             let off = full_ticks * width + self.range.start;
-            self.step_slice(&values[off..off + partial], tick, &mut out);
+            let dst_off = full_ticks * lane_w;
+            self.step_slice(
+                &values[off..off + partial],
+                tick,
+                &mut out[dst_off..dst_off + partial],
+            );
         }
         self.ticks_seen += u64::try_from(full_ticks).unwrap_or(0);
         out
+    }
+}
+
+#[inline]
+fn step_rsi_steady(
+    enter: &[f64],
+    state: (&mut [f64], &mut [f64], &mut [f64]),
+    denom: f64,
+    dst: &mut [f64],
+) {
+    let (prev_price, mean_gain, mean_loss) = state;
+    let len = enter.len();
+    for j in 0..len {
+        let price = enter[j];
+        let delta = price - prev_price[j];
+        prev_price[j] = price;
+        let gain = if delta > 0.0 { delta } else { 0.0 };
+        let loss = if delta < 0.0 { -delta } else { 0.0 };
+        let mg = nonnegative(mean_gain[j] + (gain - mean_gain[j]) / denom);
+        let ml = nonnegative(mean_loss[j] + (loss - mean_loss[j]) / denom);
+        mean_gain[j] = mg;
+        mean_loss[j] = ml;
+        dst[j] = rsi_strength(mg, ml);
     }
 }
 
@@ -147,16 +192,26 @@ impl AtrLane {
         clippy::cast_precision_loss,
         reason = "Wilder ATR denominator matches u64-to-f64 contract"
     )]
-    fn step_slice(&mut self, cols: (&[f64], &[f64], &[f64]), tick: u64, out: &mut Vec<f64>) {
+    fn step_slice(&mut self, cols: (&[f64], &[f64], &[f64]), tick: u64, dst: &mut [f64]) {
         let (high, low, close) = cols;
+        let len = close.len();
         if tick == 0 {
-            self.prev_close[..close.len()].copy_from_slice(close);
-            out.resize(out.len() + close.len(), 0.0);
+            self.prev_close[..len].copy_from_slice(close);
             return;
         }
         let count = tick.min(self.period);
         let denom = count as f64;
-        for j in 0..close.len() {
+        if count == self.period && count > 1 {
+            step_atr_steady(
+                (&high[..len], &low[..len], &close[..len]),
+                (&mut self.prev_close[..len], &mut self.mean_tr[..len]),
+                denom,
+                &mut dst[..len],
+            );
+            return;
+        }
+        let ready = count == self.period;
+        for j in 0..len {
             let h = high[j];
             let l = low[j];
             let pc = self.prev_close[j];
@@ -164,7 +219,9 @@ impl AtrLane {
             let tr = nonnegative((h - l).max((h - pc).abs()).max((l - pc).abs()));
             let mt = wilder_step(self.mean_tr[j], tr, count, denom);
             self.mean_tr[j] = mt;
-            out.push(if count == self.period { mt } else { 0.0 });
+            if ready {
+                dst[j] = mt;
+            }
         }
     }
 
@@ -174,10 +231,11 @@ impl AtrLane {
         let rem = close.len() % width;
         let lane_w = self.range.len();
         let partial = rem.saturating_sub(self.range.start).min(lane_w);
-        let mut out = Vec::with_capacity(full_ticks * lane_w + partial);
+        let mut out = vec![0.0_f64; full_ticks * lane_w + partial];
         for local in 0..full_ticks {
             let tick = self.ticks_seen + u64::try_from(local).unwrap_or(0);
             let off = local * width + self.range.start;
+            let dst_off = local * lane_w;
             self.step_slice(
                 (
                     &high[off..off + lane_w],
@@ -185,12 +243,13 @@ impl AtrLane {
                     &close[off..off + lane_w],
                 ),
                 tick,
-                &mut out,
+                &mut out[dst_off..dst_off + lane_w],
             );
         }
         if partial > 0 {
             let tick = self.ticks_seen + u64::try_from(full_ticks).unwrap_or(0);
             let off = full_ticks * width + self.range.start;
+            let dst_off = full_ticks * lane_w;
             self.step_slice(
                 (
                     &high[off..off + partial],
@@ -198,11 +257,33 @@ impl AtrLane {
                     &close[off..off + partial],
                 ),
                 tick,
-                &mut out,
+                &mut out[dst_off..dst_off + partial],
             );
         }
         self.ticks_seen += u64::try_from(full_ticks).unwrap_or(0);
         out
+    }
+}
+
+#[inline]
+fn step_atr_steady(
+    cols: (&[f64], &[f64], &[f64]),
+    state: (&mut [f64], &mut [f64]),
+    denom: f64,
+    dst: &mut [f64],
+) {
+    let (high, low, close) = cols;
+    let (prev_close, mean_tr) = state;
+    let len = close.len();
+    for j in 0..len {
+        let h = high[j];
+        let l = low[j];
+        let pc = prev_close[j];
+        prev_close[j] = close[j];
+        let tr = nonnegative((h - l).max((h - pc).abs()).max((l - pc).abs()));
+        let mt = nonnegative(mean_tr[j] + (tr - mean_tr[j]) / denom);
+        mean_tr[j] = mt;
+        dst[j] = mt;
     }
 }
 

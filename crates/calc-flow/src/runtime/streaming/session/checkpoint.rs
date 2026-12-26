@@ -29,6 +29,7 @@ pub(super) struct SessionCheckpoints {
     coordinator: V4Coordinator,
     runtime: Option<tokio::runtime::Runtime>,
     retained_epochs: usize,
+    retained_manifests: usize,
 }
 
 impl Drop for SessionCheckpoints {
@@ -43,6 +44,7 @@ impl SessionCheckpoints {
     fn new(
         opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
         last_completed: u64,
+        previous_manifest: Option<&V4Manifest>,
         retained_epochs: usize,
     ) -> Result<Self> {
         let runtime = session_runtime()?;
@@ -57,13 +59,39 @@ impl SessionCheckpoints {
             release_session_runtime(runtime);
             return Err(error);
         }
+        let retained_manifests = Self::count_manifests(&opened);
         let store = V4Store::new(opened.manifest_root().join("lineage"));
         Ok(Self {
             opened,
-            coordinator: V4Coordinator::with_completed(store, last_completed),
+            coordinator: V4Coordinator::with_completed_manifest(
+                store,
+                last_completed,
+                previous_manifest,
+            ),
             runtime: Some(runtime),
             retained_epochs,
+            retained_manifests,
         })
+    }
+
+    fn count_manifests(
+        opened: &crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
+    ) -> usize {
+        let Ok(entries) = std::fs::read_dir(Self::manifest_dir(opened)) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("epoch-")
+                        && name
+                            .strip_prefix("epoch-")
+                            .and_then(|rest| rest.strip_suffix(".json"))
+                            .is_some_and(|digits| digits.parse::<u64>().is_ok())
+                })
+            })
+            .count()
     }
 
     fn manifest_dir(
@@ -151,6 +179,7 @@ impl SessionCheckpoints {
             let SessionCheckpoints {
                 coordinator,
                 runtime,
+                retained_manifests,
                 ..
             } = self;
             let runtime = runtime
@@ -158,7 +187,14 @@ impl SessionCheckpoints {
                 .expect("session checkpoint runtime is present until drop");
             session_block_on(
                 runtime,
-                Self::capture_async(coordinator, session, epoch, &manifest_root, retained_epochs),
+                Self::capture_async(
+                    coordinator,
+                    session,
+                    epoch,
+                    &manifest_root,
+                    retained_epochs,
+                    retained_manifests,
+                ),
             )
         };
         if result.is_err() && self.coordinator.active_epoch().is_some() {
@@ -174,6 +210,7 @@ impl SessionCheckpoints {
         epoch: u64,
         manifest_root: &Path,
         retained_epochs: usize,
+        retained_manifests: &mut usize,
     ) -> Result<Epoch> {
         let mut table = StateTable::with_checkpointing(true);
         let manifest = session.manifest_for_checkpoint(epoch)?;
@@ -198,13 +235,26 @@ impl SessionCheckpoints {
         coordinator.precommit_sink(epoch)?;
         coordinator.publish_manifest(epoch)?;
         coordinator.commit_sink(epoch)?;
-        crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
-            manifest_root,
-            retained_epochs,
-        )
-        .await?;
+        Self::retain_after_publish(manifest_root, retained_epochs, retained_manifests).await?;
         coordinator.acknowledge_source(&mut table, epoch)?;
         Epoch::new(epoch).ok_or_else(|| session_error("checkpoint epoch is zero"))
+    }
+
+    async fn retain_after_publish(
+        manifest_root: &Path,
+        retained_epochs: usize,
+        retained_manifests: &mut usize,
+    ) -> Result<()> {
+        *retained_manifests += 1;
+        if *retained_manifests > retained_epochs {
+            crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
+                manifest_root,
+                retained_epochs,
+            )
+            .await?;
+            *retained_manifests = retained_epochs;
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +288,7 @@ impl StreamSession {
         let mut session = Self::new_with_checkpointing(plan, config, watermarks, true)?;
         let opened = Self::open_storage(&session, checkpoints)?;
         SessionCheckpoints::ensure_fresh(&opened)?;
-        let checkpoints = SessionCheckpoints::new(opened, 0, config.retained_epochs)?;
+        let checkpoints = SessionCheckpoints::new(opened, 0, None, config.retained_epochs)?;
         session.checkpoints = Some(checkpoints);
         Ok(session)
     }
@@ -287,6 +337,7 @@ impl StreamSession {
         session.checkpoints = Some(SessionCheckpoints::new(
             opened,
             manifest.epoch,
+            Some(&manifest),
             config.retained_epochs,
         )?);
         Ok(session)

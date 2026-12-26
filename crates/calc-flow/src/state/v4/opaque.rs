@@ -77,6 +77,30 @@ impl V4OpaqueAdapter {
         &self.owner
     }
 
+    pub(crate) fn into_parts(self) -> (String, JsonMap, String, Vec<OpaqueObject>) {
+        (
+            self.owner,
+            self.inline_metadata,
+            self.state_fingerprint,
+            self.blocks,
+        )
+    }
+
+    pub(crate) fn build_operator(
+        mut blocks: Vec<V4Handle>,
+        state_fingerprint: String,
+        inline_metadata: JsonMap,
+    ) -> OperatorV4 {
+        blocks.sort_by(|left, right| left.object_id.cmp(&right.object_id));
+        OperatorV4::Opaque {
+            progress: BTreeMap::new(),
+            output_frontier: None,
+            state_fingerprint,
+            inline_metadata,
+            blocks,
+        }
+    }
+
     pub(crate) fn blocks_for_encoding(&self) -> Vec<OpaqueObject> {
         self.blocks.clone()
     }

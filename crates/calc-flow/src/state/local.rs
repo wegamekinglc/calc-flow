@@ -859,12 +859,15 @@ fn verify_contents(
 }
 
 fn file_digest(file: &mut File, path: &Path, length: u64) -> Result<Sha256> {
-    let mut buffer = [0; 8192];
+    const CHUNK_BYTES: usize = 16_384;
+    let mut buffer = [0_u8; CHUNK_BYTES];
     let mut remaining = length;
     let mut digest = Sha256::new();
     while remaining != 0 {
-        let count = usize::try_from(remaining.min(8192)).map_err(|_| CalcFlowError::Internal {
-            message: "verification buffer size overflowed".into(),
+        let count = usize::try_from(remaining.min(CHUNK_BYTES as u64)).map_err(|_| {
+            CalcFlowError::Internal {
+                message: "verification buffer size overflowed".into(),
+            }
         })?;
         file.read_exact(&mut buffer[..count])
             .map_err(|source| io_error(path, source))?;

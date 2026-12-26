@@ -114,8 +114,8 @@ impl DispSpec {
 fn slice_minmax_f64(values: &[f64]) -> (f64, f64) {
     let mut lo = [f64::INFINITY; 4];
     let mut hi = [f64::NEG_INFINITY; 4];
-    let mut chunks = values.chunks_exact(4);
-    for q in &mut chunks {
+    let (chunks, tail) = values.as_chunks::<4>();
+    for q in chunks {
         for i in 0..4 {
             lo[i] = lo[i].min(q[i]);
             hi[i] = hi[i].max(q[i]);
@@ -123,7 +123,7 @@ fn slice_minmax_f64(values: &[f64]) -> (f64, f64) {
     }
     let mut min_v = lo[0].min(lo[1]).min(lo[2].min(lo[3]));
     let mut max_v = hi[0].max(hi[1]).max(hi[2].max(hi[3]));
-    for &v in chunks.remainder() {
+    for &v in tail {
         min_v = min_v.min(v);
         max_v = max_v.max(v);
     }
@@ -132,14 +132,28 @@ fn slice_minmax_f64(values: &[f64]) -> (f64, f64) {
 
 #[inline]
 fn slice_minmax_f32(values: &[f32]) -> (f64, f64) {
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    for &raw in values {
-        let v = f64::from(raw);
+    let mut lo = [f32::INFINITY; 8];
+    let mut hi = [f32::NEG_INFINITY; 8];
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        for i in 0..8 {
+            lo[i] = lo[i].min(chunk[i]);
+            hi[i] = hi[i].max(chunk[i]);
+        }
+    }
+    let mut min_v = lo[0]
+        .min(lo[1])
+        .min(lo[2].min(lo[3]))
+        .min(lo[4].min(lo[5]).min(lo[6].min(lo[7])));
+    let mut max_v = hi[0]
+        .max(hi[1])
+        .max(hi[2].max(hi[3]))
+        .max(hi[4].max(hi[5]).max(hi[6].max(hi[7])));
+    for &v in tail {
         min_v = min_v.min(v);
         max_v = max_v.max(v);
     }
-    (min_v, max_v)
+    (f64::from(min_v), f64::from(max_v))
 }
 
 fn summarize_all_f64(values: &[f64], lanes: usize) -> (f64, f64, f64) {
@@ -227,15 +241,25 @@ fn scaled_offset(v: f64, mean: f64, scale: f64, offsets_finite: bool) -> f64 {
 fn fold_chunk_f64(values: &[f64], mean: f64, scale: f64, offsets_finite: bool) -> DispAccum {
     let mut off = [CompSum::default(); 4];
     let mut sq = [CompSum::default(); 4];
-    let mut chunks = values.chunks_exact(4);
-    for quad in &mut chunks {
-        for i in 0..4 {
-            let norm = scaled_offset(quad[i], mean, scale, offsets_finite);
-            off[i].add(norm);
-            sq[i].add(norm * norm);
+    let (chunks, tail) = values.as_chunks::<4>();
+    if offsets_finite {
+        for quad in chunks {
+            for i in 0..4 {
+                let norm = (quad[i] - mean) / scale;
+                off[i].add(norm);
+                sq[i].add(norm * norm);
+            }
+        }
+    } else {
+        for quad in chunks {
+            for i in 0..4 {
+                let norm = scaled_offset(quad[i], mean, scale, false);
+                off[i].add(norm);
+                sq[i].add(norm * norm);
+            }
         }
     }
-    for &v in chunks.remainder() {
+    for &v in tail {
         let norm = scaled_offset(v, mean, scale, offsets_finite);
         off[0].add(norm);
         sq[0].add(norm * norm);
@@ -246,15 +270,25 @@ fn fold_chunk_f64(values: &[f64], mean: f64, scale: f64, offsets_finite: bool) -
 fn fold_chunk_f32(values: &[f32], mean: f64, scale: f64, offsets_finite: bool) -> DispAccum {
     let mut off = [CompSum::default(); 4];
     let mut sq = [CompSum::default(); 4];
-    let mut chunks = values.chunks_exact(4);
-    for quad in &mut chunks {
-        for i in 0..4 {
-            let norm = scaled_offset(f64::from(quad[i]), mean, scale, offsets_finite);
-            off[i].add(norm);
-            sq[i].add(norm * norm);
+    let (chunks, tail) = values.as_chunks::<4>();
+    if offsets_finite {
+        for quad in chunks {
+            for i in 0..4 {
+                let norm = (f64::from(quad[i]) - mean) / scale;
+                off[i].add(norm);
+                sq[i].add(norm * norm);
+            }
+        }
+    } else {
+        for quad in chunks {
+            for i in 0..4 {
+                let norm = scaled_offset(f64::from(quad[i]), mean, scale, false);
+                off[i].add(norm);
+                sq[i].add(norm * norm);
+            }
         }
     }
-    for &raw in chunks.remainder() {
+    for &raw in tail {
         let norm = scaled_offset(f64::from(raw), mean, scale, offsets_finite);
         off[0].add(norm);
         sq[0].add(norm * norm);

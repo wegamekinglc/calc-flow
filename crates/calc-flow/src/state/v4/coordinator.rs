@@ -4,11 +4,26 @@
 //! never wait for object writes; durable publication, sink commit and source
 //! acknowledgement happen only in their specified order.
 
-use super::{OperatorV4, Result, V4Manifest, V4Store, mismatch, opaque::V4OpaqueAdapter};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    OpaqueObject, OperatorV4, Result, V4Handle, V4Manifest, V4Store, mismatch,
+    opaque::V4OpaqueAdapter,
+};
 use crate::state::{
     StateTable,
     table::v4::{V4PersistedTable, V4TableCapture},
 };
+
+type OpaqueContentKey = (String, u64, String);
+type OpaqueHandleMap = BTreeMap<OpaqueContentKey, V4Handle>;
+
+struct OpaqueOperatorMeta {
+    owner: String,
+    inline_metadata: crate::JsonMap,
+    state_fingerprint: String,
+    carried: Vec<V4Handle>,
+}
 
 #[allow(dead_code, reason = "P3.4 runner wiring uses these recovery states")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +44,7 @@ struct ActiveEpoch {
     manifest: Option<V4Manifest>,
     manifest_path: Option<std::path::PathBuf>,
     opaque: Vec<V4OpaqueAdapter>,
+    next_opaque: OpaqueHandleMap,
     opaque_persisted: bool,
     terminal: bool,
     barrier_forwarded: bool,
@@ -46,6 +62,7 @@ impl ActiveEpoch {
             manifest: Some(manifest),
             manifest_path: None,
             opaque: Vec::new(),
+            next_opaque: BTreeMap::new(),
             opaque_persisted: false,
             terminal,
             barrier_forwarded: false,
@@ -61,6 +78,7 @@ pub(crate) struct V4Coordinator {
     store: Option<V4Store>,
     active: Option<ActiveEpoch>,
     previous: Option<V4PersistedTable>,
+    previous_opaque: OpaqueHandleMap,
     last_completed: Option<u64>,
     recovery: Option<V4Recovery>,
     stopped: bool,
@@ -77,6 +95,7 @@ impl Default for V4Coordinator {
             store: None,
             active: None,
             previous: None,
+            previous_opaque: BTreeMap::new(),
             last_completed: None,
             recovery: None,
             stopped: false,
@@ -100,6 +119,32 @@ impl V4Coordinator {
     pub(crate) fn with_completed(store: V4Store, last_completed: u64) -> Self {
         Self {
             store: Some(store),
+            last_completed: Some(last_completed),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_completed_manifest(
+        store: V4Store,
+        last_completed: u64,
+        manifest: Option<&V4Manifest>,
+    ) -> Self {
+        let mut previous_opaque = BTreeMap::new();
+        if let Some(manifest) = manifest {
+            for (owner, operator) in &manifest.operators {
+                if let OperatorV4::Opaque { blocks, .. } = operator {
+                    for handle in blocks {
+                        previous_opaque.insert(
+                            (owner.clone(), handle.byte_len, handle.sha256.clone()),
+                            handle.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        Self {
+            store: Some(store),
+            previous_opaque,
             last_completed: Some(last_completed),
             ..Self::default()
         }
@@ -210,25 +255,124 @@ impl V4Coordinator {
 
     async fn persist_opaque(&mut self, epoch: u64) -> Result<()> {
         let adapters = std::mem::take(&mut self.active_mut(epoch)?.opaque);
-        for adapter in adapters {
-            let owner = adapter.owner().to_owned();
-            let (operator, _) = adapter.persist(self.store_mut()?, epoch).await?;
-            let active = self.active_mut(epoch)?;
-            Self::record_opaque_manifest(active, owner, operator)?;
+        if adapters.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let (metas, dirty, carried_count) = self.partition_opaque_blocks(adapters)?;
+        let written_by_owner = self.flush_dirty_opaque(epoch, dirty, carried_count).await?;
+        let active = self.active_mut(epoch)?;
+        Self::record_opaque_manifests(active, metas, written_by_owner)
     }
 
-    fn record_opaque_manifest(
+    async fn flush_dirty_opaque(
+        &mut self,
+        epoch: u64,
+        dirty: Vec<OpaqueObject>,
+        carried_count: usize,
+    ) -> Result<BTreeMap<String, Vec<V4Handle>>> {
+        if carried_count > 0 {
+            self.store_mut()?.record_carried(carried_count);
+        }
+        let encoded = if dirty.is_empty() {
+            Vec::new()
+        } else {
+            self.store_mut()?.write_opaque(epoch, dirty).await?
+        };
+        let mut written_by_owner: BTreeMap<String, Vec<V4Handle>> = BTreeMap::new();
+        for object in encoded {
+            written_by_owner
+                .entry(object.handle.owner.clone())
+                .or_default()
+                .push(object.handle);
+        }
+        Ok(written_by_owner)
+    }
+
+    fn partition_opaque_blocks(
+        &self,
+        adapters: Vec<V4OpaqueAdapter>,
+    ) -> Result<(Vec<OpaqueOperatorMeta>, Vec<OpaqueObject>, usize)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| mismatch("checkpoint store is absent".into()))?;
+        let mut metas = Vec::with_capacity(adapters.len());
+        let mut dirty = Vec::new();
+        let mut used_paths = BTreeSet::new();
+        let mut carried_count = 0_usize;
+        for adapter in adapters {
+            let (owner, inline_metadata, state_fingerprint, blocks) = adapter.into_parts();
+            let mut carried = Vec::new();
+            for block in blocks {
+                if let Some(reused) = self.reusable_opaque_handle(store, &block, &mut used_paths) {
+                    carried.push(reused);
+                    carried_count += 1;
+                } else {
+                    dirty.push(block);
+                }
+            }
+            metas.push(OpaqueOperatorMeta {
+                owner,
+                inline_metadata,
+                state_fingerprint,
+                carried,
+            });
+        }
+        Ok((metas, dirty, carried_count))
+    }
+
+    fn reusable_opaque_handle(
+        &self,
+        store: &V4Store,
+        block: &OpaqueObject,
+        used_paths: &mut BTreeSet<String>,
+    ) -> Option<V4Handle> {
+        let key = (
+            block.owner.clone(),
+            block.bytes.len() as u64,
+            block.sha256.clone(),
+        );
+        let prev = self.previous_opaque.get(&key)?;
+        if !store.object_exists(prev) || !used_paths.insert(prev.relative_path.clone()) {
+            return None;
+        }
+        Some(V4Handle {
+            owner: prev.owner.clone(),
+            epoch: prev.epoch,
+            object_id: block.object_id.clone(),
+            relative_path: prev.relative_path.clone(),
+            byte_len: prev.byte_len,
+            sha256: prev.sha256.clone(),
+        })
+    }
+
+    fn record_opaque_manifests(
         active: &mut ActiveEpoch,
-        owner: String,
-        operator: OperatorV4,
+        metas: Vec<OpaqueOperatorMeta>,
+        mut written_by_owner: BTreeMap<String, Vec<V4Handle>>,
     ) -> Result<()> {
         let manifest = active
             .manifest
             .as_mut()
             .expect("manifest is present after persistence");
-        manifest.operators.insert(owner, operator);
+        for meta in metas {
+            let mut blocks = meta.carried;
+            if let Some(written) = written_by_owner.remove(&meta.owner) {
+                blocks.extend(written);
+            }
+            for handle in &blocks {
+                active.next_opaque.insert(
+                    (meta.owner.clone(), handle.byte_len, handle.sha256.clone()),
+                    handle.clone(),
+                );
+            }
+            let operator = V4OpaqueAdapter::build_operator(
+                blocks,
+                meta.state_fingerprint,
+                meta.inline_metadata,
+            );
+            manifest.operators.insert(meta.owner, operator);
+        }
         let fingerprint = crate::state::v4::manifest_fingerprint(manifest)?;
         manifest.manifest_fingerprint = fingerprint;
         active.opaque_persisted = true;
@@ -296,6 +440,7 @@ impl V4Coordinator {
             .expect("validated active epoch remains present");
         self.last_completed = Some(epoch);
         self.previous = active.persisted;
+        self.previous_opaque = active.next_opaque;
         self.recovery = None;
         Ok(())
     }
@@ -493,7 +638,7 @@ mod tests {
         seed(&mut table);
         let snapshot = crate::OperatorStateSnapshot {
             inline_metadata: crate::JsonMap::from([("epoch".into(), serde_json::Value::from(1))]),
-            segments: std::collections::BTreeMap::from([(
+            segments: BTreeMap::from([(
                 "base".into(),
                 crate::StateSegment::new(b"state".to_vec()),
             )]),
@@ -519,5 +664,101 @@ mod tests {
             restored.segments["base"].bytes(),
             snapshot.segments["base"].bytes()
         );
+    }
+
+    fn opaque_snapshot(epoch: u64, seg_id: &str, payload: &[u8]) -> crate::OperatorStateSnapshot {
+        crate::OperatorStateSnapshot {
+            inline_metadata: crate::JsonMap::from([(
+                "epoch".into(),
+                serde_json::Value::from(epoch),
+            )]),
+            segments: BTreeMap::from([(seg_id.into(), crate::StateSegment::new(payload.to_vec()))]),
+        }
+    }
+
+    async fn commit_opaque_epoch(
+        coordinator: &mut V4Coordinator,
+        table: &mut StateTable,
+        epoch: u64,
+        snapshots: &[(&str, crate::OperatorStateSnapshot)],
+    ) -> V4Manifest {
+        coordinator
+            .begin(table, epoch, false, manifest_at(epoch))
+            .unwrap();
+        for (owner, snap) in snapshots {
+            coordinator
+                .begin_with_opaque(V4OpaqueAdapter::from_snapshot(owner, snap), epoch)
+                .unwrap();
+        }
+        coordinator.forward_barrier(epoch).unwrap();
+        coordinator.persist(epoch).await.unwrap();
+        coordinator.precommit_sink(epoch).unwrap();
+        coordinator.publish_manifest(epoch).unwrap();
+        coordinator.commit_sink(epoch).unwrap();
+        coordinator.acknowledge_source(table, epoch).unwrap();
+        let path = coordinator.previous.as_ref().unwrap().manifest_path.clone();
+        V4Store::read_manifest(&path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reuses_unchanged_opaque_blocks_across_epochs_and_reopen() {
+        let (temporary, store) = store();
+        let mut coordinator = V4Coordinator::new(store);
+        let mut table = schema();
+        seed(&mut table);
+        let m1 = commit_opaque_epoch(
+            &mut coordinator,
+            &mut table,
+            1,
+            &[
+                ("op_a", opaque_snapshot(1, "base-1", b"v1-a")),
+                ("op_b", opaque_snapshot(1, "base-1", b"static-b")),
+            ],
+        )
+        .await;
+        let before_e2_writes = coordinator.store_mut().unwrap().stats().opaque_blocks;
+        let m2 = commit_opaque_epoch(
+            &mut coordinator,
+            &mut table,
+            2,
+            &[
+                ("op_a", opaque_snapshot(2, "base-2", b"v2-a")),
+                ("op_b", opaque_snapshot(2, "base-2", b"static-b")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            coordinator.store_mut().unwrap().stats().opaque_blocks,
+            before_e2_writes + 1
+        );
+        let OperatorV4::Opaque { blocks: b1, .. } = &m1.operators["op_b"] else {
+            panic!("opaque op_b expected");
+        };
+        let OperatorV4::Opaque { blocks: b2, .. } = &m2.operators["op_b"] else {
+            panic!("opaque op_b expected");
+        };
+        assert_eq!(b2[0].relative_path, b1[0].relative_path);
+        assert_eq!(b2[0].object_id, "base-2");
+        let mut restored_store = V4Store::new(temporary.path().join("lineage"));
+        let r_b = V4OpaqueAdapter::restore(&mut restored_store, &m2, "op_b").unwrap();
+        assert_eq!(r_b.segments["base-2"].bytes(), b"static-b");
+
+        let mut reopened = V4Coordinator::with_completed_manifest(restored_store, 2, Some(&m2));
+        let mut table2 = schema();
+        seed(&mut table2);
+        let m3 = commit_opaque_epoch(
+            &mut reopened,
+            &mut table2,
+            3,
+            &[
+                ("op_a", opaque_snapshot(3, "base-3", b"v2-a")),
+                ("op_b", opaque_snapshot(3, "base-3", b"static-b")),
+            ],
+        )
+        .await;
+        assert_eq!(reopened.store_mut().unwrap().stats().opaque_blocks, 0);
+        assert_eq!(reopened.store_mut().unwrap().stats().carried_objects, 2);
+        let check_b = V4OpaqueAdapter::restore(reopened.store_mut().unwrap(), &m3, "op_b").unwrap();
+        assert_eq!(check_b.segments["base-3"].bytes(), b"static-b");
     }
 }

@@ -459,9 +459,19 @@ pub(super) fn apply_owned_binary_dense(
 
 #[inline]
 fn select_bits_scalar(dst: &mut [f64], src: &[f64], scalar: f64, word: u64) {
-    for (lane, out) in dst.iter_mut().enumerate() {
-        *out = if (word >> lane) & 1 != 0 {
-            src[lane]
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
+    let (src_chunks, src_tail) = src.as_chunks::<4>();
+    for (chunk_idx, (out, inp)) in dst_chunks.iter_mut().zip(src_chunks).enumerate() {
+        let bits = (word >> (chunk_idx * 4)) & 0x0f;
+        out[0] = if (bits & 1) != 0 { inp[0] } else { scalar };
+        out[1] = if (bits & 2) != 0 { inp[1] } else { scalar };
+        out[2] = if (bits & 4) != 0 { inp[2] } else { scalar };
+        out[3] = if (bits & 8) != 0 { inp[3] } else { scalar };
+    }
+    let base = dst_chunks.len() * 4;
+    for (lane, (out, &inp)) in dst_tail.iter_mut().zip(src_tail).enumerate() {
+        *out = if (word >> (base + lane)) & 1 != 0 {
+            inp
         } else {
             scalar
         };
@@ -652,11 +662,30 @@ fn select_word_pair(dst: &mut [f64], lhs: &[f64], rhs: &[f64], word: u64) {
 
 #[inline]
 fn select_bits_pair(dst: &mut [f64], lhs: &[f64], rhs: &[f64], word: u64) {
-    for (lane, out) in dst.iter_mut().enumerate() {
-        *out = if (word >> lane) & 1 != 0 {
-            lhs[lane]
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
+    let (lhs_chunks, lhs_tail) = lhs.as_chunks::<4>();
+    let (rhs_chunks, rhs_tail) = rhs.as_chunks::<4>();
+    for (chunk_idx, (out, (a, b))) in dst_chunks
+        .iter_mut()
+        .zip(lhs_chunks.iter().zip(rhs_chunks))
+        .enumerate()
+    {
+        let bits = (word >> (chunk_idx * 4)) & 0x0f;
+        out[0] = if (bits & 1) != 0 { a[0] } else { b[0] };
+        out[1] = if (bits & 2) != 0 { a[1] } else { b[1] };
+        out[2] = if (bits & 4) != 0 { a[2] } else { b[2] };
+        out[3] = if (bits & 8) != 0 { a[3] } else { b[3] };
+    }
+    let base = dst_chunks.len() * 4;
+    for (lane, (out, (&a, &b))) in dst_tail
+        .iter_mut()
+        .zip(lhs_tail.iter().zip(rhs_tail))
+        .enumerate()
+    {
+        *out = if (word >> (base + lane)) & 1 != 0 {
+            a
         } else {
-            rhs[lane]
+            b
         };
     }
 }

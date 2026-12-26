@@ -4,6 +4,28 @@ use crate::accumulate::{NumericAccumulator, two_sum};
 
 use super::{Result, Ring, RingPage, RingValue, internal};
 
+const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+#[inline]
+fn all_finite_f64(values: &[f64]) -> bool {
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        let ok = ((chunk[0].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[1].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[2].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[3].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[4].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[5].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[6].to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+            & ((chunk[7].to_bits() & F64_EXP_MASK) != F64_EXP_MASK);
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter()
+        .all(|value| (value.to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+}
+
 /// Selects mean or sum readout for single-window contiguous periodic kernels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SingleFastKind {
@@ -368,7 +390,7 @@ fn run_single_stat_burst<P: RingPageSlot, const IS_MEAN: bool>(
     let mut done_in_burst = 0_u32;
     while *tick < burst_end {
         let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
-        if !enter.iter().all(|value| value.is_finite()) {
+        if !all_finite_f64(enter) {
             flush_sum_parts(
                 pages,
                 0,
@@ -416,7 +438,7 @@ fn step_zero_burst<P: RingPageSlot>(
 ) -> Result<bool> {
     let stride = pages.len();
     let enter = &slice.data[tick * slice.width + slice.start..][..stride];
-    if !enter.iter().all(|value| value.is_finite()) {
+    if !all_finite_f64(enter) {
         return Ok(false);
     }
     let dst = scratch.tick_out.as_mut_slice();
@@ -745,7 +767,7 @@ fn run_dual_mean_diff_burst<P: RingPageSlot>(
     let mut done_in_burst = 0_u32;
     while *tick < burst_end {
         let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
-        if !enter.iter().all(|value| value.is_finite()) {
+        if !all_finite_f64(enter) {
             state.bufs.flush(pages, state.spec, done_in_burst);
             return false;
         }
@@ -821,7 +843,7 @@ pub(super) fn run_dual_mean_diff_dense<P: RingPageSlot>(
             .min(ticks_per_check);
         if burst == 0 {
             let enter = &slice.data[tick * slice.width + slice.start..][..stride];
-            if !enter.iter().all(|value| value.is_finite()) {
+            if !all_finite_f64(enter) {
                 return Ok(Some(tick));
             }
             let dst = state.tick_out.as_mut_slice();
