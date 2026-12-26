@@ -1,8 +1,77 @@
 # Native batch expression budgets and shared arithmetic
 
-The [follow-up plan](recheck-plan.md) covers the single-lane change in
-`0e2345e4` and evaluator refactoring in `acd5dc0d`. The five-case study
-below records the earlier implementation.
+## Ten million rows after the single-lane fix
+
+Four-partition `compute` and the compiled batch plan met the repository's
+improvement criterion, at 1.83× and 1.85× the throughput of main.
+Default `compute` remains **inconclusive**. Its median fell by 1.82%,
+but its P95 rose from 115.28 to 145.62 ms. The candidate won 11 of 20
+pairs at the default, 19 of 20 with four partitions and all 20 for Batch.
+Both intervals for the default still allow a regression. The original
++11.43% median change came from a separate run on the earlier code. The
+two runs cannot quantify the effect of the guard in isolation.
+
+This follow-up compares main `1d1e6d549a9b35a470e9bdc9c52f8e35a389e894` with
+`acd5dc0d5f0ce07362d780f2a8e8bc677e2d563a`. All three cases use the same
+Arrow data and three independent expressions. They read the same columns
+without repeating any arithmetic. The executor now keeps these formulas
+on the per-column path in one lane. A group that reuses an arithmetic result
+can still use tiles in one lane. The parallel path also admits independent
+expressions. The public defaults are unchanged.
+
+| Case             | P50 ms, base / PR | Change  | Base / PR | P95 ms, base / PR | Paired verdict |
+|------------------|-------------------|---------|-----------|-------------------|----------------|
+| Compute, default | 87.103 / 85.521   | -1.82%  | 1.02×     | 115.283 / 145.618 | Inconclusive   |
+| Compute, 4       | 94.896 / 51.834   | -45.38% | 1.83×     | 185.255 / 85.882  | Improved       |
+| Batch, 4         | 75.296 / 40.616   | -46.06% | 1.85×     | 97.367 / 50.991   | Improved       |
+
+Each row compares versions at the same settings. Both `compute` cases
+rebuild the declaration on every call and reuse a Python Runtime. A warm
+call can fork a cached stateless plan. The default uses one partition.
+The second case sets only `target_partitions=4`. Batch uses the reusable
+compiled plan with four partitions and diagnostics disabled. The cases ran
+sequentially, so their relative times cannot isolate the cost of planning
+or the effect of changing the partition count.
+
+### Paired changes and resource use
+
+| Case             | Round 1, median [low, high] % | Round 2, median [low, high] % |
+|------------------|-------------------------------|-------------------------------|
+| Compute, default | -1.7% [-23.8, +29.8]          | +2.5% [-6.2, +13.5]           |
+| Compute, 4       | -44.0% [-65.6, -23.0]         | -41.6% [-53.4, -28.3]         |
+| Batch, 4         | -48.6% [-59.2, -36.9]         | -38.9% [-59.4, -11.0]         |
+
+| Case             | CPU ms, base / PR | Peak MiB, base / PR | M rows/s, base / PR | Chunks |
+|------------------|-------------------|---------------------|---------------------|--------|
+| Compute, default | 85.30 / 85.52     | 1,001.6 / 1,002.3   | 114.81 / 116.93     | 1221   |
+| Compute, 4       | 207.28 / 128.11   | 1,002.1 / 1,003.0   | 105.38 / 192.92     | 1221   |
+| Batch, 4         | 182.71 / 95.92    | 1,000.2 / 1,001.1   | 132.81 / 246.21     | 1221   |
+
+| Case             | Base first ms, R1 / R2 | PR first ms, R1 / R2 | Available GiB, start / end | Full stalls |
+|------------------|------------------------|----------------------|----------------------------|-------------|
+| Compute, default | 1,547.03 / 650.39      | 226.49 / 203.66      | 13.4 / 13.0                | 4.73%       |
+| Compute, 4       | 103.52 / 116.63        | 187.92 / 133.67      | 13.0 / 15.4                | 0.15%       |
+| Batch, 4         | 93.21 / 61.39          | 106.60 / 80.84       | 15.4 / 18.4                | 0.04%       |
+
+The host was shared. Other builds ran during the follow-up, and the
+default case saw the most system-wide memory pressure. The first
+baseline call took 1.55 seconds. First calls are excluded from the paired
+samples. No worker reported additional major page faults between its first
+and last calls. These conditions limit conclusions about tail latency
+and the size of the gains on other machines.
+
+The [fixed plan and reproduction steps](recheck-plan.md) use the same
+interleaved protocol and 5% decision rule described below. The
+[follow-up observations](recheck.json.gz) include all 120 warm calls and
+12 first calls. Each round records the verified common environment and
+both native module hashes. All outputs passed the schema, sequence and
+bitwise value checks. Every baseline worker
+loaded the same native module as the five-case study. This run began on
+2026-12-26 at 18:29:48 UTC on logical CPUs 6, 8, 14 and 16. It took
+116.34 seconds. The candidate build took 9m 16s separately.
+The new comparison does not include Chain, SCE05 or Short. The results
+below for those cases describe `af023faf`. No samples were pooled across
+runs.
 
 ## Original five-case comparison
 
@@ -20,7 +89,7 @@ binaries include the same portable build settings. All times below cover
 batch execution through Arrow output. There is no dynamic code generation
 or streaming change in these commits.
 
-## Warm wall time
+### Warm wall time
 
 Each row contains 20 observations per version. Negative changes mean
 lower elapsed time. The ratio divides baseline P50 by candidate P50.
@@ -42,7 +111,7 @@ P95 uses linear interpolation and is descriptive at this sample size.
 | SCE05 1M    | 28.444–193.014       | 22.090–76.677      |
 | Short 100k  | 0.410–1.521          | 0.409–0.524        |
 
-## Workloads and interpretation
+### Workloads and interpretation
 
 - **Chain** uses one 500,000-row Arrow batch and three compiled expression
   stages that forward shared columns. P0 charges each stage by Arrow slice
@@ -58,9 +127,9 @@ P95 uses linear interpolation and is descriptive at this sample size.
   on every call and keeps one Python Runtime per worker. Warm calls can fork
   a cached stateless plan template. The default uses one partition.
   The compiled plans for Chain, Batch and SCE05 request four partitions
-  and disable diagnostics. Comparing
-  these cases cannot isolate planning cost. The two Compute rounds disagree
-  on direction. A public API regression remains possible.
+  and disable diagnostics. Comparing these cases cannot isolate planning
+  cost. The two Compute rounds disagree on direction. A public API
+  regression remains possible.
 - **SCE05** returns sequence and all 20 expressions over one million rows.
   Four expressions qualified in the independent binding check. The second
   interval includes changes smaller than a 5% improvement.
@@ -72,7 +141,7 @@ These comparisons use the complete candidate against main. There is no
 intermediate P0-only timing arm. No conclusion extends to the streaming
 engine, checkpointing, AVX2, AVX-512 or a JIT backend.
 
-## Paired decisions
+### Paired decisions
 
 | Case        | Round 1, median [low, high] % | Round 2, median [low, high] % |
 |-------------|-------------------------------|-------------------------------|
@@ -95,7 +164,7 @@ endpoints above +5% for regression. Otherwise an upper endpoint above
 +5% makes the result inconclusive. The remaining category is no confirmed
 regression. No case was dropped, reweighted or combined into a suite score.
 
-## CPU, memory and output
+### CPU, memory and output
 
 | Case        | CPU ms, base / PR | Peak MiB, base / PR | M rows/s, base / PR | Chunks |
 |-------------|-------------------|---------------------|---------------------|--------|
@@ -112,7 +181,7 @@ uses row count divided by median wall time. Both versions returned the
 same chunk counts for the first computed column. The RSS measurements do
 not establish a physical memory saving from P0.
 
-## First calls and host conditions
+### First calls and host conditions
 
 | Case        | Base first ms, R1 / R2 | PR first ms, R1 / R2 | Available GiB, start / end | Full stalls |
 |-------------|------------------------|----------------------|----------------------------|-------------|
@@ -132,7 +201,7 @@ were running on this WSL2 host. Workers reported no increase in major page
 faults between their first call and final warm sample, but CPU pinning does
 not isolate memory traffic, frequency changes or scheduling noise.
 
-## Correctness and execution paths
+### Correctness and execution paths
 
 All 200 measured calls and 20 first calls passed their checks. The driver
 checks row counts, column names and sequence order. Chain, Batch and Compute
@@ -162,7 +231,7 @@ verified shared data buffers for both an 8,192-row chunk and a 153-row tail.
 Small public API checks compared both builds bitwise for repeated Compute,
 all SCE05 outputs and Short.
 
-## Measurement record
+### Measurement record
 
 The [fixed plan](plan.md) used one first call per worker and ten interleaved
 pairs in each of two fresh-process rounds, alternating AB and BA. The run
@@ -182,7 +251,7 @@ under a 600-second total budget. Builds were separate. Cargo reported
   the case factory only in a private worker copy. The [workloads](cases.py)
   contain the expressions, public entry points and numerical checks.
 
-### Earlier interrupted run
+#### Earlier interrupted run
 
 The [earlier samples](interrupted.json.gz) used the same native module
 hashes and separate affinity. That run stopped 131.29 seconds in, during
@@ -194,9 +263,11 @@ or verdicts above.
 
 ## Reproduction
 
-Run from a clean checkout of the report commit on Linux x86-64 with Rust
-1.95.0, uv and Python 3.13. The two measured commits must be available
-locally. Use a fresh target directory. Builds and dependency installation
+The commands below reproduce the original five cases. For the three-case
+follow-up, apply the [changes in the measurement plan](recheck-plan.md).
+Use a clean checkout of this report on Linux x86-64 with Rust 1.95.0,
+uv and Python 3.13. Each run needs its two measured commits available
+locally and a fresh target directory. Builds and dependency installation
 are outside the measurement budget.
 
 ```bash
@@ -243,12 +314,13 @@ import gzip
 import json
 from scripts.benchmark_suite.report import comparison
 
-path = ".codex/artifacts/analysis/native-expr-budget-fusion/samples.json.gz"
-with gzip.open(path, "rt") as file:
-    report = json.load(file)
-assert len(report["results"]) == 5 and report["remaining"] == 0
-for row in report["results"]:
-    assert comparison(row) == row["result"]
-    print(row["id"], row["result"]["verdict"])
+root = ".codex/artifacts/analysis/native-expr-budget-fusion"
+for name, count in (("samples", 5), ("recheck", 3)):
+    with gzip.open(f"{root}/{name}.json.gz", "rt") as file:
+        report = json.load(file)
+    assert len(report["results"]) == count and report["remaining"] == 0
+    for row in report["results"]:
+        assert comparison(row) == row["result"]
+        print(name, row["id"], row["result"]["verdict"])
 PY
 ```
