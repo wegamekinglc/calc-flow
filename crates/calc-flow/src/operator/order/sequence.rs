@@ -26,9 +26,6 @@ pub(super) enum SequenceFrontier {
 
 impl SequenceFrontier {
     pub(super) fn for_stream(operator: &BoundedOrderOperator) -> Self {
-        if operator.fetch.is_none() || operator.is_over() {
-            return Self::Disabled;
-        }
         let SortTies::Sequence { columns } = operator.spec.ties() else {
             return Self::Disabled;
         };
@@ -36,13 +33,6 @@ impl SequenceFrontier {
             return Self::Disabled;
         };
         let schema = operator.input[0].schema().unwrap();
-        if !schema
-            .fields()
-            .iter()
-            .all(|field| field.data_type().is_primitive())
-        {
-            return Self::Disabled;
-        }
         match schema.field_with_name(column).map(Field::data_type) {
             Ok(DataType::Int64) => Self::Signed(None),
             Ok(DataType::UInt64) => Self::Unsigned(None),
@@ -219,9 +209,108 @@ fn validate_combined_sequence(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let table = history.batch.table_payload()?;
+    if let [col_name] = columns
+        && let Some(res) = try_validate_single_sequence_fast(table.batches(), col_name, check)
+    {
+        return res;
+    }
     let input = concat_batches(table.schema(), table.batches()).map_err(owned::error)?;
     let keys = sequence_keys(&input, columns)?;
     validate_unique(&keys, check)
+}
+
+fn try_validate_single_sequence_fast(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    col_name: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Option<Result<()>> {
+    let first = batches.first()?;
+    let idx = first.schema().index_of(col_name).ok()?;
+    match first.column(idx).data_type() {
+        DataType::Int64 => Some(check_unique_int::<Int64Type>(batches, idx, check)),
+        DataType::UInt64 => Some(check_unique_int::<UInt64Type>(batches, idx, check)),
+        _ => None,
+    }
+}
+
+fn check_unique_int<T: ArrowPrimitiveType>(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    idx: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()>
+where
+    T::Native: Eq + std::hash::Hash + Copy + Ord,
+{
+    #[cfg(test)]
+    SEQUENCE_SORTS.set(SEQUENCE_SORTS.get() + 1);
+    let total_rows: usize = batches
+        .iter()
+        .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+        .sum();
+    // Fast O(N) strictly-increasing check (zero hash allocations when ordered!).
+    if check_strictly_increasing_all::<T>(batches, idx, check)? {
+        return Ok(());
+    }
+    let mut seen: hashbrown::HashSet<T::Native, ahash::RandomState> =
+        hashbrown::HashSet::with_capacity_and_hasher(total_rows, ahash::RandomState::default());
+    for batch in batches {
+        let arr = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .unwrap();
+        if arr.null_count() != 0 {
+            return Err(invalid(
+                "sort.spec.ties",
+                "ordering_required",
+                "sequence must be non-NULL and unique over the whole H",
+            ));
+        }
+        for (row, &val) in arr.values().iter().enumerate() {
+            owned::check_row(row, check)?;
+            if !seen.insert(val) {
+                return Err(invalid(
+                    "sort.spec.ties",
+                    "ordering_required",
+                    "sequence tuple must be unique over the whole H; candidate not committed",
+                ));
+            }
+        }
+    }
+    check()
+}
+
+fn check_strictly_increasing_all<T: ArrowPrimitiveType>(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    idx: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool>
+where
+    T::Native: Ord + Copy,
+{
+    let mut prev: Option<T::Native> = None;
+    for batch in batches {
+        let arr = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .unwrap();
+        if arr.null_count() != 0 {
+            return Err(invalid(
+                "sort.spec.ties",
+                "ordering_required",
+                "sequence must be non-NULL and unique over the whole H",
+            ));
+        }
+        for (row, &val) in arr.values().iter().enumerate() {
+            owned::check_row(row, check)?;
+            if prev.is_some_and(|p| val <= p) {
+                return Ok(false);
+            }
+            prev = Some(val);
+        }
+    }
+    Ok(true)
 }
 
 fn sequence_keys(

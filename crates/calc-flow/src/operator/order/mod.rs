@@ -14,9 +14,11 @@ use datafusion::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 mod checkpoint;
+pub(in crate::operator) mod gather;
 mod late;
 #[cfg(test)]
 mod over_tests;
+mod parallel_sort;
 mod sequence;
 mod spec;
 #[cfg(test)]

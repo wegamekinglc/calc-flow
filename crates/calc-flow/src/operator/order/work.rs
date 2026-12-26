@@ -1,19 +1,19 @@
 //! Owned sort work never captures raw ingress or caller schema owners.
-use super::{BoundedOrderOperator, SortKey, SortTies, owned, workspace_bound};
+use super::{
+    BoundedOrderOperator, SortKey, SortTies, gather, owned, parallel_sort, workspace_bound,
+};
 use crate::Batch;
 use crate::runtime::streaming::{
     morsel_pool::{ManagedMorsel, MorselCost, MorselLease, execute_managed},
     stop::GatherStop,
 };
 use crate::{Result, RunContext, StreamOperatorContext};
+#[cfg(test)]
+use datafusion::arrow::compute::{
+    LexicographicalComparator, SortColumn, SortOptions, lexsort_to_indices,
+};
 use datafusion::{
-    arrow::{
-        compute::{
-            LexicographicalComparator, SortColumn, SortOptions, concat_batches, lexsort_to_indices,
-            take,
-        },
-        record_batch::RecordBatch,
-    },
+    arrow::record_batch::RecordBatch,
     execution::memory_pool::{MemoryPool, MemoryReservation},
 };
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub(super) struct FinalWork {
     fetch: Option<u64>,
     columns: Vec<String>,
     analytic: Option<crate::operator::over::Declaration>,
+    threads: usize,
     pool: Arc<dyn MemoryPool>,
     _workspace: MemoryReservation,
     _declaration: Arc<MemoryReservation>,
@@ -37,23 +38,51 @@ struct FinalOutput {
     _control: MemoryReservation,
 }
 impl FinalWork {
-    fn execute(&self, check: &dyn Fn() -> Result<()>) -> Result<owned::OwnedBatch> {
-        let history = &self.history;
+    fn sort_and_gather(
+        &self,
+        table: &crate::TableBatch,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<RecordBatch> {
+        let start = usize::try_from(self.offset).map_err(owned::error)?;
+        let fetch = self
+            .fetch
+            .map(|k| usize::try_from(k).map_err(owned::error))
+            .transpose()?;
+        let keys = parallel_sort::resolve_keys(table.schema(), &self.by, &self.ties);
+        let locs = parallel_sort::sort_multi_batch_locs(
+            table.batches(),
+            &keys,
+            start,
+            fetch,
+            self.threads,
+            check,
+        )?;
+        let input_cols: Vec<usize> = (0..table.schema().fields().len()).collect();
+        let fresh_schema = owned::fresh_schema(table.schema());
+        gather::gather_batch_parallel(
+            table.batches(),
+            &input_cols,
+            &fresh_schema,
+            &locs,
+            self.threads,
+            check,
+        )
+    }
+
+    fn execute(&self, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<owned::OwnedBatch> {
         let pool: Arc<dyn MemoryPool> = self.pool.clone();
         check()?;
-        let table = history.batch.table_payload()?;
-        let input = match table.batches() {
-            [single] => single.clone(),
-            batches => concat_batches(table.schema(), batches).map_err(owned::error)?,
-        };
-        let indices = self.sorted_indices(&input)?;
-        let batch = take_batch(&input, &indices, check)?;
+        let table = self.history.batch.table_payload()?;
+        let sorted = self.sort_and_gather(table, check)?;
         let batch = match &self.analytic {
-            Some(declaration) => crate::operator::over::evaluate(&batch, declaration, check)?,
-            None => batch,
+            Some(declaration) => {
+                crate::operator::over::evaluate_record(sorted, declaration, self.threads, check)?
+            }
+            None => Batch::table(vec![sorted], crate::BatchMetadata::default())?,
         };
-        owned::normalize(&batch, &self.columns, &pool, None, check)
+        owned::adopt_detached(batch, &self.columns, &pool, check)
     }
+    #[cfg(test)]
     fn sorted_indices(&self, input: &RecordBatch) -> Result<datafusion::arrow::array::UInt32Array> {
         let mut keys = self
             .by
@@ -118,6 +147,10 @@ impl BoundedOrderOperator {
             .transpose()?
             .unwrap_or(0);
         let workspace = owned::reserve(&pool, owned::add(base, extra)?, "sort workspace/output")?;
+        let threads = match self.config.parallelism_mode {
+            crate::DataFusionParallelismMode::Fixed => self.config.target_partitions.max(1),
+            _ => self.config.max_partitions.max(1),
+        };
         Ok(FinalWork {
             history,
             by: self.by.clone(),
@@ -132,6 +165,7 @@ impl BoundedOrderOperator {
                 .map(|f| f.name().clone())
                 .collect(),
             analytic: self.analytic.clone(),
+            threads,
             pool,
             _workspace: workspace,
             _declaration: declaration,
@@ -217,6 +251,7 @@ impl BoundedOrderOperator {
     }
 }
 
+#[cfg(test)]
 fn small_top_k_limit(keys: &[SortColumn], rows: usize, end: usize) -> Result<Option<usize>> {
     // Use Arrow's bounded heap only for a small prefix with multiple sort keys.
     if keys.len() < 2 || end == 0 || end > 64.min(rows / 10) {
@@ -228,23 +263,6 @@ fn small_top_k_limit(keys: &[SortColumn], rows: usize, end: usize) -> Result<Opt
     let compare = LexicographicalComparator::try_new(keys).map_err(owned::error)?;
     let reverse = (1..rows.min(17)).all(|row| compare.compare(row, row - 1).is_lt());
     Ok((!reverse).then_some(end))
-}
-
-fn take_batch(
-    input: &RecordBatch,
-    indices: &datafusion::arrow::array::UInt32Array,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Batch> {
-    let arrays = input
-        .columns()
-        .iter()
-        .map(|a| {
-            check()?;
-            take(a.as_ref(), indices, None).map_err(owned::error)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let record = RecordBatch::try_new(input.schema(), arrays).map_err(owned::error)?;
-    Batch::table(vec![record], crate::BatchMetadata::default())
 }
 
 pub(super) fn validate_string_capacity(

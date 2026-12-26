@@ -166,6 +166,115 @@ pub(in crate::operator) fn normalize(
     normalize_with_counts(raw, columns, pool, domain, &counts, check)
 }
 
+fn is_all_selected(domain: Option<&DistinctHistory>) -> bool {
+    !matches!(domain, Some(DistinctHistory::ClosedWindow { .. }))
+}
+
+/// Adopts an already-detached `Batch` whose buffers have `strong_count == 1`
+/// and whose schema/metadata are owned, reserving the exact `OwnedBatch` leases
+/// without an extra full-table copy.
+pub(in crate::operator) fn adopt_detached(
+    batch: Batch,
+    columns: &[String],
+    pool: &Arc<dyn MemoryPool>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<OwnedBatch> {
+    check()?;
+    let counts: Vec<usize> = batch
+        .table_payload()?
+        .batches()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .collect();
+    let (data, metadata) = normalization_leases(&batch, columns, pool, None, &counts, check)?;
+    validate_backing(&batch, data.size())?;
+    check()?;
+    Ok(OwnedBatch {
+        batch,
+        data_lease: data,
+        metadata_lease: metadata,
+    })
+}
+
+fn detached_col_bound(
+    schema: &SchemaRef,
+    name: &str,
+    rows: usize,
+    str_bytes: usize,
+    has_null: bool,
+) -> Result<usize> {
+    let field = schema.field_with_name(name).map_err(error)?;
+    let val_bytes = detached_value_bytes(field.data_type(), rows, str_bytes)?;
+    let parts = [
+        COLUMN_DESCRIPTOR_BYTES,
+        align(val_bytes)?,
+        offset_bytes(field.data_type(), rows)?,
+        null_bytes(rows, has_null)?,
+    ];
+    parts.into_iter().try_fold(0, add)
+}
+
+/// Reserves output leases for a detached batch of `rows` rows before allocating
+/// output schema/arrays, matching `normalize`'s prepaid layout contract.
+pub(in crate::operator) fn reserve_detached_output(
+    schema: &SchemaRef,
+    columns: &[String],
+    rows: usize,
+    string_bytes_per_col: &[usize],
+    has_null_per_col: &[bool],
+    metadata: &BatchMetadata,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(MemoryReservation, MemoryReservation)> {
+    let fields = columns
+        .iter()
+        .map(|name| schema.field_with_name(name).map_err(error));
+    let mut bound = add(column_schema_bound(fields)?, RECORD_DESCRIPTOR_BYTES)?;
+    for (idx, name) in columns.iter().enumerate() {
+        let col = detached_col_bound(
+            schema,
+            name,
+            rows,
+            string_bytes_per_col[idx],
+            has_null_per_col[idx],
+        )?;
+        bound = add(bound, col)?;
+    }
+    let data = reserve(pool, bound, "normalization/schema")?;
+    let meta_lease = reserve_copy_metadata(metadata, pool)?;
+    Ok((data, meta_lease))
+}
+
+fn detached_value_bytes(dtype: &DataType, rows: usize, str_bytes: usize) -> Result<usize> {
+    match dtype {
+        DataType::Utf8 | DataType::LargeUtf8 => Ok(str_bytes),
+        DataType::Boolean => Ok(rows.div_ceil(8)),
+        other => mul(
+            rows,
+            other
+                .primitive_width()
+                .ok_or_else(|| error("input_normalization_unsupported"))?,
+        ),
+    }
+}
+
+pub(in crate::operator) fn finish_adopted_output(
+    batch: Batch,
+    data_lease: MemoryReservation,
+    metadata_lease: MemoryReservation,
+) -> Result<OwnedBatch> {
+    validate_backing(&batch, data_lease.size())?;
+    Ok(OwnedBatch {
+        batch,
+        data_lease,
+        metadata_lease,
+    })
+}
+
+pub(in crate::operator) fn record_target_allocation() {
+    #[cfg(test)]
+    tests::before_target_allocation();
+}
+
 pub(in crate::operator) fn normalize_with_counts(
     raw: &Batch,
     columns: &[String],
@@ -234,6 +343,7 @@ fn record_bound(
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
+    let all = is_all_selected(domain);
     columns
         .iter()
         .try_fold(RECORD_DESCRIPTOR_BYTES, |bound, name| {
@@ -242,7 +352,7 @@ fn record_bound(
                 .ok_or_else(|| error("missing key"))?;
             add(
                 bound,
-                column_bound(array, n, &|row| member(record, row, domain), check)?,
+                column_bound(array, n, all, &|row| member(record, row, domain), check)?,
             )
         })
 }
@@ -277,12 +387,14 @@ fn copy_record(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<RecordBatch> {
     check()?;
+    let all = is_all_selected(domain);
     let arrays = columns
         .iter()
         .map(|name| {
             copy_column(
                 record.column_by_name(name).unwrap(),
                 n,
+                all,
                 &|row| member(record, row, domain),
                 check,
             )
@@ -300,12 +412,13 @@ fn validate_backing(batch: &Batch, bound: usize) -> Result<()> {
 fn column_bound(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
     let parts = [
         COLUMN_DESCRIPTOR_BYTES,
-        align(value_bytes(array, n, selected, check)?)?,
+        align(value_bytes(array, n, all, selected, check)?)?,
         offset_bytes(array.data_type(), n)?,
         null_bytes(n, array.null_count() > 0)?,
     ];
@@ -314,17 +427,20 @@ fn column_bound(
 fn value_bytes(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
     match array.data_type() {
         DataType::Utf8 => string_bytes(
             array.as_any().downcast_ref::<StringArray>().unwrap(),
+            all,
             selected,
             check,
         ),
         DataType::LargeUtf8 => string_bytes(
             array.as_any().downcast_ref::<LargeStringArray>().unwrap(),
+            all,
             selected,
             check,
         ),
@@ -353,7 +469,16 @@ fn null_bytes(n: usize, has_null: bool) -> Result<usize> {
     }
 }
 
-fn string_bytes<O: OffsetSizeTrait>(
+fn string_bytes_dense<O: OffsetSizeTrait>(array: &GenericStringArray<O>) -> Result<usize> {
+    let offsets = array.value_offsets();
+    let bytes = offsets[array.len()].as_usize() - offsets[0].as_usize();
+    if O::from_usize(bytes).is_none() {
+        return Err(error("string offset overflow"));
+    }
+    Ok(bytes)
+}
+
+fn string_bytes_filtered<O: OffsetSizeTrait>(
     array: &GenericStringArray<O>,
     selected: &dyn Fn(usize) -> Result<bool>,
     check: &dyn Fn() -> Result<()>,
@@ -370,15 +495,66 @@ fn string_bytes<O: OffsetSizeTrait>(
     }
     Ok(bytes)
 }
-fn validity(
+
+fn chunk_nulls_empty<O: OffsetSizeTrait>(
+    offsets: &[O],
+    base: usize,
+    valid_word: u64,
+    bits: usize,
+) -> bool {
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    };
+    let mut nulls = (!valid_word) & mask;
+    while nulls != 0 {
+        let bit = usize::try_from(nulls.trailing_zeros()).unwrap();
+        let idx = base + bit;
+        if offsets[idx + 1] != offsets[idx] {
+            return false;
+        }
+        nulls &= nulls - 1;
+    }
+    true
+}
+
+fn all_nulls_empty_str<O: OffsetSizeTrait>(array: &GenericStringArray<O>) -> bool {
+    let Some(nulls) = array.nulls() else {
+        return true;
+    };
+    let offsets = array.value_offsets();
+    let chunks = nulls.inner().bit_chunks();
+    let mut base = 0usize;
+    for word in &chunks {
+        if word != u64::MAX && !chunk_nulls_empty(offsets, base, word, 64) {
+            return false;
+        }
+        base += 64;
+    }
+    let rem = chunks.remainder_len();
+    rem == 0 || chunk_nulls_empty(offsets, base, chunks.remainder_bits(), rem)
+}
+
+fn string_bytes<O: OffsetSizeTrait>(
+    array: &GenericStringArray<O>,
+    all: bool,
+    selected: &dyn Fn(usize) -> Result<bool>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    if all && (array.null_count() == 0 || all_nulls_empty_str(array)) {
+        check()?;
+        return string_bytes_dense(array);
+    }
+    string_bytes_filtered(array, selected, check)
+}
+
+fn validity_filtered(
     array: &dyn Array,
     n: usize,
     selected: &dyn Fn(usize) -> Result<bool>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Option<NullBuffer>> {
-    if array.null_count() == 0 {
-        return Ok(None);
-    }
+) -> Result<NullBuffer> {
     let mut bits = MutableBuffer::from_len_zeroed(n.div_ceil(8));
     let mut j = 0;
     for i in 0..array.len() {
@@ -390,62 +566,99 @@ fn validity(
             j += 1;
         }
     }
-    Ok(Some(NullBuffer::new(BooleanBuffer::new(bits.into(), 0, n))))
+    Ok(NullBuffer::new(BooleanBuffer::new(bits.into(), 0, n)))
+}
+
+fn validity(
+    array: &dyn Array,
+    n: usize,
+    all: bool,
+    selected: &dyn Fn(usize) -> Result<bool>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<NullBuffer>> {
+    if array.null_count() == 0 {
+        return Ok(None);
+    }
+    if all && let Some(nulls) = array.nulls() {
+        check()?;
+        let mut bits = MutableBuffer::from_len_zeroed(n.div_ceil(8));
+        copy_validity_all(nulls, bits.as_slice_mut(), n);
+        return Ok(Some(NullBuffer::new(BooleanBuffer::new(bits.into(), 0, n))));
+    }
+    Ok(Some(validity_filtered(array, n, selected, check)?))
+}
+fn copy_validity_all(nulls: &NullBuffer, dst: &mut [u8], n: usize) {
+    let inner = nulls.inner();
+    if inner.offset().is_multiple_of(8) {
+        let start = inner.offset() / 8;
+        let len = n.div_ceil(8);
+        dst[..len].copy_from_slice(&inner.values()[start..start + len]);
+        return;
+    }
+    for i in 0..n {
+        if nulls.is_valid(i) {
+            dst[i / 8] |= 1 << (i % 8);
+        }
+    }
 }
 fn copy_column(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ArrayRef> {
     #[cfg(test)]
     tests::before_target_allocation();
-    let nulls = validity(array.as_ref(), n, selected, check)?;
+    let nulls = validity(array.as_ref(), n, all, selected, check)?;
     match array.data_type() {
-        DataType::Int8 => copy_primitive::<Int8Type>(array, n, selected, nulls, check),
-        DataType::Int16 => copy_primitive::<Int16Type>(array, n, selected, nulls, check),
-        DataType::Int32 => copy_primitive::<Int32Type>(array, n, selected, nulls, check),
-        DataType::Int64 => copy_primitive::<Int64Type>(array, n, selected, nulls, check),
-        _ => copy_unsigned(array, n, selected, nulls, check),
+        DataType::Int8 => copy_primitive::<Int8Type>(array, n, all, selected, nulls, check),
+        DataType::Int16 => copy_primitive::<Int16Type>(array, n, all, selected, nulls, check),
+        DataType::Int32 => copy_primitive::<Int32Type>(array, n, all, selected, nulls, check),
+        DataType::Int64 => copy_primitive::<Int64Type>(array, n, all, selected, nulls, check),
+        _ => copy_unsigned(array, n, all, selected, nulls, check),
     }
 }
 fn copy_unsigned(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     nulls: Option<NullBuffer>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ArrayRef> {
     match array.data_type() {
-        DataType::UInt8 => copy_primitive::<UInt8Type>(array, n, selected, nulls, check),
-        DataType::UInt16 => copy_primitive::<UInt16Type>(array, n, selected, nulls, check),
-        DataType::UInt32 => copy_primitive::<UInt32Type>(array, n, selected, nulls, check),
-        DataType::UInt64 => copy_primitive::<UInt64Type>(array, n, selected, nulls, check),
-        _ => copy_temporal(array, n, selected, nulls, check),
+        DataType::UInt8 => copy_primitive::<UInt8Type>(array, n, all, selected, nulls, check),
+        DataType::UInt16 => copy_primitive::<UInt16Type>(array, n, all, selected, nulls, check),
+        DataType::UInt32 => copy_primitive::<UInt32Type>(array, n, all, selected, nulls, check),
+        DataType::UInt64 => copy_primitive::<UInt64Type>(array, n, all, selected, nulls, check),
+        _ => copy_temporal(array, n, all, selected, nulls, check),
     }
 }
 fn copy_temporal(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     nulls: Option<NullBuffer>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ArrayRef> {
     match array.data_type() {
-        DataType::Date32 => copy_primitive::<Date32Type>(array, n, selected, nulls, check),
-        DataType::Date64 => copy_primitive::<Date64Type>(array, n, selected, nulls, check),
+        DataType::Date32 => copy_primitive::<Date32Type>(array, n, all, selected, nulls, check),
+        DataType::Date64 => copy_primitive::<Date64Type>(array, n, all, selected, nulls, check),
         DataType::Timestamp(TimeUnit::Millisecond, None) => {
-            copy_primitive::<TimestampMillisecondType>(array, n, selected, nulls, check)
+            copy_primitive::<TimestampMillisecondType>(array, n, all, selected, nulls, check)
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            copy_primitive::<TimestampMicrosecondType>(array, n, selected, nulls, check)
+            copy_primitive::<TimestampMicrosecondType>(array, n, all, selected, nulls, check)
         }
-        _ => copy_variable(array, n, selected, nulls, check),
+        _ => copy_variable(array, n, all, selected, nulls, check),
     }
 }
 fn copy_variable(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     nulls: Option<NullBuffer>,
     check: &dyn Fn() -> Result<()>,
@@ -455,6 +668,7 @@ fn copy_variable(
         DataType::Utf8 => copy_string(
             array.as_any().downcast_ref::<StringArray>().unwrap(),
             n,
+            all,
             selected,
             nulls,
             check,
@@ -463,6 +677,7 @@ fn copy_variable(
         DataType::LargeUtf8 => copy_string(
             array.as_any().downcast_ref::<LargeStringArray>().unwrap(),
             n,
+            all,
             selected,
             nulls,
             check,
@@ -471,9 +686,69 @@ fn copy_variable(
         _ => Err(error("input_normalization_unsupported")),
     }
 }
+fn zero_chunk_nulls<N: Default>(dst: &mut [N], base: usize, valid_word: u64, bits: usize) {
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    };
+    let mut nulls = (!valid_word) & mask;
+    while nulls != 0 {
+        let bit = usize::try_from(nulls.trailing_zeros()).unwrap();
+        dst[base + bit] = N::default();
+        nulls &= nulls - 1;
+    }
+}
+
+fn zero_null_primitives<N: Default>(dst: &mut [N], nulls: &NullBuffer) {
+    let chunks = nulls.inner().bit_chunks();
+    let mut base = 0usize;
+    for word in &chunks {
+        if word != u64::MAX {
+            zero_chunk_nulls(dst, base, word, 64);
+        }
+        base += 64;
+    }
+    let rem = chunks.remainder_len();
+    if rem > 0 {
+        zero_chunk_nulls(dst, base, chunks.remainder_bits(), rem);
+    }
+}
+
+fn fill_primitive_all<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(
+    src: &PrimitiveArray<T>,
+    values: &mut MutableBuffer,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
+    values.extend_from_slice(src.values().as_ref());
+    if src.null_count() > 0
+        && let Some(nulls) = src.nulls()
+    {
+        zero_null_primitives(values.typed_data_mut::<T::Native>(), nulls);
+    }
+    Ok(())
+}
+
+fn fill_primitive_filtered<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(
+    src: &PrimitiveArray<T>,
+    values: &mut MutableBuffer,
+    selected: &dyn Fn(usize) -> Result<bool>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    for i in 0..src.len() {
+        check_row(i, check)?;
+        if selected(i)? {
+            values.push(primitive_value(src, i));
+        }
+    }
+    Ok(())
+}
+
 fn copy_primitive<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(
     array: &ArrayRef,
     n: usize,
+    all: bool,
     selected: &dyn Fn(usize) -> Result<bool>,
     nulls: Option<NullBuffer>,
     check: &dyn Fn() -> Result<()>,
@@ -483,11 +758,10 @@ fn copy_primitive<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(
         .downcast_ref::<PrimitiveArray<T>>()
         .ok_or_else(|| error("input_normalization_unsupported"))?;
     let mut values = MutableBuffer::with_capacity(mul(n, size_of::<T::Native>())?);
-    for i in 0..src.len() {
-        check_row(i, check)?;
-        if selected(i)? {
-            values.push(primitive_value(src, i));
-        }
+    if all {
+        fill_primitive_all(src, &mut values, check)?;
+    } else {
+        fill_primitive_filtered(src, &mut values, selected, check)?;
     }
     Ok(Arc::new(
         PrimitiveArray::<T>::new(ScalarBuffer::new(values.into(), 0, n), nulls)
@@ -538,29 +812,70 @@ pub(in crate::operator) fn check_row(i: usize, check: &dyn Fn() -> Result<()>) -
     Ok(())
 }
 
-fn copy_string<O: OffsetSizeTrait>(
+fn copy_string_all_dense<O: OffsetSizeTrait>(
     src: &GenericStringArray<O>,
     n: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<GenericStringArray<O>> {
+    let src_offsets = src.value_offsets();
+    let base = src_offsets[0].as_usize();
+    let end = src_offsets[n].as_usize();
+    let bytes = end - base;
+    let mut offsets = string_offsets::<O>(n)?;
+    if base == 0 {
+        offsets.extend_from_slice(&src_offsets[..=n]);
+    } else {
+        for &off in &src_offsets[..=n] {
+            offsets.push(O::from_usize(off.as_usize() - base).unwrap());
+        }
+    }
+    let mut values = MutableBuffer::with_capacity(bytes);
+    values.extend_from_slice(&src.value_data()[base..end]);
+    Ok(GenericStringArray::new(
+        OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, n + 1)),
+        values.into(),
+        nulls,
+    ))
+}
+
+fn copy_string_rows<O: OffsetSizeTrait>(
+    src: &GenericStringArray<O>,
+    n: usize,
+    bytes: usize,
     selected: &dyn Fn(usize) -> Result<bool>,
     nulls: Option<NullBuffer>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<GenericStringArray<O>> {
-    let bytes = string_bytes(src, selected, check)?;
     let mut offsets = string_offsets::<O>(n)?;
     let mut values = MutableBuffer::with_capacity(bytes);
     offsets.push(O::from_usize(0).unwrap());
     for i in 0..src.len() {
         check_row(i, check)?;
-        if !selected(i)? {
-            continue;
+        if selected(i)? {
+            push_string_value(src, i, &mut values, &mut offsets)?;
         }
-        push_string_value(src, i, &mut values, &mut offsets)?;
     }
     Ok(GenericStringArray::new(
         OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, n + 1)),
         values.into(),
         nulls,
     ))
+}
+
+fn copy_string<O: OffsetSizeTrait>(
+    src: &GenericStringArray<O>,
+    n: usize,
+    all: bool,
+    selected: &dyn Fn(usize) -> Result<bool>,
+    nulls: Option<NullBuffer>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<GenericStringArray<O>> {
+    if all && (src.null_count() == 0 || all_nulls_empty_str(src)) {
+        check()?;
+        return copy_string_all_dense(src, n, nulls);
+    }
+    let bytes = string_bytes(src, all, selected, check)?;
+    copy_string_rows(src, n, bytes, selected, nulls, check)
 }
 fn push_string_value<O: OffsetSizeTrait>(
     src: &GenericStringArray<O>,
@@ -600,6 +915,10 @@ fn count_record(
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
+    if is_all_selected(domain) {
+        check()?;
+        return Ok(record.num_rows());
+    }
     let mut count = 0;
     for i in 0..record.num_rows() {
         check_row(i, check)?;
@@ -650,7 +969,7 @@ pub(in crate::operator) fn event_time(
     let t = EventTime::import_timestamp(value, array.data_type(), event_time_column)?.as_micros();
     Ok(Some(t))
 }
-fn own_dtype(dtype: &DataType) -> DataType {
+pub(in crate::operator) fn own_dtype(dtype: &DataType) -> DataType {
     match dtype {
         DataType::Timestamp(unit, tz) => {
             DataType::Timestamp(*unit, tz.as_ref().map(|tz| Arc::from(tz.as_ref())))

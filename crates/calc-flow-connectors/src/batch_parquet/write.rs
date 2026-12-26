@@ -101,28 +101,8 @@ impl FiniteSinkFactory for ParquetSinkFactory {
         mut stream: SendableRecordBatchStream,
         context: &FiniteWriteContext<'_>,
     ) -> Result<FiniteWriteReceipt> {
-        let options = SinkOptions::parse(binding)?;
-        check_operation_id(context.operation_id)?;
-        let write = WriteRequest {
-            options,
-            binding: binding.binding.clone(),
-            operation: context.operation_id.to_owned(),
-            plan: context.plan_fingerprint.to_owned(),
-            source: context.source.clone(),
-            source_snapshot: context
-                .source_snapshot
-                .ok_or_else(|| {
-                    invalid(
-                        "source",
-                        "Parquet publication requires a local source snapshot identity",
-                    )
-                })?
-                .to_owned(),
-            schema: stream.schema(),
-            cancellation: context.cancellation.clone(),
-            deadline: context.deadline,
-        };
-        let (send, receive) = mpsc::channel(1);
+        let write = build_write_request(binding, stream.schema(), context)?;
+        let (send, receive) = mpsc::channel(4);
         let (ready, opened) = oneshot::channel();
         let task = tokio::task::spawn_blocking(move || write.run(receive, ready));
         if opened.await.is_err() {
@@ -152,6 +132,35 @@ impl FiniteSinkFactory for ParquetSinkFactory {
         .await
         .map_err(|error| failure("verify", error))?
     }
+}
+
+fn build_write_request(
+    binding: &ProjectSinkBinding,
+    schema: SchemaRef,
+    context: &FiniteWriteContext<'_>,
+) -> Result<WriteRequest> {
+    let options = SinkOptions::parse(binding)?;
+    check_operation_id(context.operation_id)?;
+    let source_snapshot = context
+        .source_snapshot
+        .ok_or_else(|| {
+            invalid(
+                "source",
+                "Parquet publication requires a local source snapshot identity",
+            )
+        })?
+        .to_owned();
+    Ok(WriteRequest {
+        options,
+        binding: binding.binding.clone(),
+        operation: context.operation_id.to_owned(),
+        plan: context.plan_fingerprint.to_owned(),
+        source: context.source.clone(),
+        source_snapshot,
+        schema,
+        cancellation: context.cancellation.clone(),
+        deadline: context.deadline,
+    })
 }
 
 async fn forward_stream(
@@ -290,17 +299,41 @@ impl WriteRequest {
         if ready.send(()).is_err() {
             return Err(failure("write", "input stopped before completion"));
         }
+        let (hash_tx, hash_rx) = std::sync::mpsc::sync_channel::<RecordBatch>(2);
+        std::thread::scope(|scope| {
+            let hasher = scope.spawn(move || {
+                for batch in hash_rx {
+                    digest.append(&batch)?;
+                }
+                Ok::<(u64, String), CalcFlowError>(digest.finish())
+            });
+            let write_res = self.consume_loop(writer, &mut receive, &hash_tx, max_groups);
+            drop(hash_tx);
+            let hash_res = hasher
+                .join()
+                .map_err(|_| failure("write", "Parquet digest worker panicked"))?;
+            write_res?;
+            hash_res
+        })
+    }
+
+    fn consume_loop(
+        &self,
+        writer: &mut ArrowWriter<File>,
+        receive: &mut Receiver<Input>,
+        hash_tx: &std::sync::mpsc::SyncSender<RecordBatch>,
+        max_groups: usize,
+    ) -> Result<()> {
         loop {
             self.check_cancelled()?;
             match receive.blocking_recv() {
                 Some(Input::Batch(batch)) => {
-                    self.write_batch(writer, &mut digest, &batch, max_groups)?;
+                    self.write_batch_pipelined(writer, hash_tx, &batch, max_groups)?;
                 }
-                Some(Input::End) => break,
+                Some(Input::End) => return Ok(()),
                 None => return Err(failure("write", "input stopped before completion")),
             }
         }
-        Ok(digest.finish())
     }
 
     fn seal(&self, writer: ArrowWriter<File>, temporary: &NamedTempFile) -> Result<u64> {
@@ -341,10 +374,10 @@ impl WriteRequest {
             .map_err(|error| failure("open", error))
     }
 
-    fn write_batch(
+    fn write_batch_pipelined(
         &self,
         writer: &mut ArrowWriter<File>,
-        digest: &mut ContentDigest,
+        hash_tx: &std::sync::mpsc::SyncSender<RecordBatch>,
         batch: &RecordBatch,
         max_groups: usize,
     ) -> Result<()> {
@@ -358,7 +391,9 @@ impl WriteRequest {
         if writer.in_progress_size().saturating_add(bytes) > self.options.row_group_bytes {
             writer.flush().map_err(|error| failure("write", error))?;
         }
-        digest.append(batch)?;
+        if hash_tx.send(batch.clone()).is_err() {
+            return Err(failure("write", "Parquet digest worker stopped early"));
+        }
         let mut offset = 0;
         while offset < batch.num_rows() {
             // One new group per row is the worst case. Reserve room for the

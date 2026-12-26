@@ -137,9 +137,90 @@ impl FormatDecoder for JsonLinesCodec {
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
+        #[cfg(feature = "fixed-json")]
+        if !schema.is_empty()
+            && let Some(batch) = self.try_decode_explicit_fast(bytes, bounds, schema)?
+        {
+            return Ok(batch);
+        }
         let arrow_schema = self.resolve_schema(bytes, schema)?;
         self.decode_with_schema(bytes, bounds, arrow_schema)
     }
+}
+
+#[cfg(feature = "fixed-json")]
+impl JsonLinesCodec {
+    fn try_decode_explicit_fast(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<Option<Batch>> {
+        let expected = schema_from_spec(schema)?;
+        if expected.fields().iter().any(|field| field.is_nullable()) {
+            return Ok(None);
+        }
+        let max_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
+        let Some(mut fast) = build_explicit_fast_decoder(&expected, max_rows) else {
+            return Ok(None);
+        };
+        let Some(batches) = decode_fast_lines(&mut fast, bytes, max_rows) else {
+            return Ok(None);
+        };
+        Ok(Some(bounded_table_batch(
+            &self.identity,
+            batches,
+            bounds,
+            IDENTITY,
+            0,
+        )?))
+    }
+}
+
+#[cfg(feature = "fixed-json")]
+fn build_explicit_fast_decoder(
+    expected: &SchemaRef,
+    max_rows: usize,
+) -> Option<crate::fixed_json::FastNdjsonDecoder> {
+    let indices: Vec<usize> = (0..expected.fields().len()).collect();
+    crate::fixed_json::FastNdjsonDecoder::new_projected(
+        expected,
+        expected,
+        &indices,
+        max_rows.clamp(1, 65_536),
+    )
+}
+
+#[cfg(feature = "fixed-json")]
+fn is_blank_json_line(line: &[u8]) -> bool {
+    line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+#[cfg(feature = "fixed-json")]
+fn decode_fast_lines(
+    fast: &mut crate::fixed_json::FastNdjsonDecoder,
+    bytes: &[u8],
+    max_rows: usize,
+) -> Option<Vec<arrow::record_batch::RecordBatch>> {
+    let mut batches = Vec::new();
+    let mut total_rows = 0usize;
+    for line in bytes.split(|&b| b == b'\n') {
+        if is_blank_json_line(line) {
+            continue;
+        }
+        total_rows += 1;
+        if total_rows > max_rows || !fast.push_single_object(line) {
+            return None;
+        }
+        if total_rows.is_multiple_of(65_536) {
+            batches.extend(fast.flush());
+        }
+    }
+    if total_rows == 0 {
+        return None;
+    }
+    batches.extend(fast.flush());
+    Some(batches)
 }
 
 impl FormatEncoder for JsonLinesCodec {
@@ -204,5 +285,69 @@ impl JsonLinesCodec {
                 .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(all(test, feature = "fixed-json"))]
+mod tests {
+    use super::*;
+
+    fn explicit_specs(nullable: bool) -> Vec<ArrowFieldSpec> {
+        vec![
+            ArrowFieldSpec {
+                name: "id".into(),
+                data_type: "int64".into(),
+                nullable,
+            },
+            ArrowFieldSpec {
+                name: "sym".into(),
+                data_type: "string".into(),
+                nullable,
+            },
+        ]
+    }
+
+    #[test]
+    fn explicit_fast_path_decodes_non_nullable_and_falls_back_cleanly() {
+        let codec = JsonLinesCodec::new("1").unwrap();
+        let bounds = DecodeBounds {
+            max_rows: 10,
+            max_bytes: 65_536,
+        };
+        let payload = b"{\"id\":1,\"sym\":\"A\"}\n\n{\"id\":2,\"sym\":\"B\"}\n";
+        let fast = codec
+            .decode(payload, &bounds, &explicit_specs(false))
+            .unwrap();
+        let nullable = codec
+            .decode(payload, &bounds, &explicit_specs(true))
+            .unwrap();
+        assert_eq!(fast.num_rows(), 2);
+        assert_eq!(nullable.num_rows(), 2);
+
+        // Escaped key falls back cleanly to standard decoder.
+        let escaped = b"{\"\\u0069d\":7,\"sym\":\"C\"}\n";
+        assert_eq!(
+            codec
+                .decode(escaped, &bounds, &explicit_specs(false))
+                .unwrap()
+                .num_rows(),
+            1
+        );
+
+        // Row limit and blank-only payloads fall back to standard validation.
+        let tight = DecodeBounds {
+            max_rows: 1,
+            max_bytes: 65_536,
+        };
+        assert!(
+            codec
+                .decode(payload, &tight, &explicit_specs(false))
+                .is_err()
+        );
+        assert!(
+            codec
+                .decode(b"   \n\t\r\n", &bounds, &explicit_specs(false))
+                .is_err()
+        );
     }
 }

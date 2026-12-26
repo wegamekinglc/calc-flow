@@ -7,15 +7,15 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, StringArray,
-    TimestampMicrosecondArray,
+    ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    FixedSizeBinaryBuilder, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+    StringBuilder, TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use calc_flow::{ArrowFieldSpec, CalcFlowError, Result};
 use tokio_postgres::Row;
-use tokio_postgres::types::{ToSql, Type as PgType};
+use tokio_postgres::types::{FromSql, ToSql, Type as PgType};
 
 /// One discovered relation column.
 #[derive(Clone, Debug)]
@@ -105,40 +105,88 @@ pub fn record_batch(columns: &[PgColumn], rows: &[Row]) -> Result<RecordBatch> {
 
 fn column_array(column: &PgColumn, rows: &[Row], index: usize) -> Result<ArrayRef> {
     let name = &column.name;
-    macro_rules! typed {
-        ($builder:ty, $cast:ty) => {{
-            let mut values = Vec::with_capacity(rows.len());
-            for row in rows {
-                let value: Option<$cast> = row
-                    .try_get::<_, Option<$cast>>(index)
-                    .map_err(cell_error(name))?;
-                values.push(value);
-            }
-            Ok(Arc::new(<$builder>::from(values)) as ArrayRef)
-        }};
+    match column.data_type {
+        PgType::BOOL
+        | PgType::INT2
+        | PgType::INT4
+        | PgType::INT8
+        | PgType::FLOAT4
+        | PgType::FLOAT8 => scalar_column_array(&column.data_type, rows, index, name),
+        PgType::TEXT
+        | PgType::VARCHAR
+        | PgType::BPCHAR
+        | PgType::NAME
+        | PgType::NUMERIC
+        | PgType::JSON
+        | PgType::JSONB
+        | PgType::BYTEA => text_or_bytes_column_array(&column.data_type, rows, index, name),
+        _ => temporal_or_uuid_column_array(&column.data_type, rows, index, name),
     }
-    match column.data_type.clone() {
-        PgType::BOOL => typed!(BooleanArray, bool),
-        PgType::INT2 => typed!(Int16Array, i16),
-        PgType::INT4 => typed!(Int32Array, i32),
-        PgType::INT8 => typed!(Int64Array, i64),
-        PgType::FLOAT4 => typed!(Float32Array, f32),
-        PgType::FLOAT8 => typed!(Float64Array, f64),
+}
+
+fn typed_column_array<B, T>(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef>
+where
+    B: From<Vec<Option<T>>> + arrow::array::Array + 'static,
+    T: for<'a> FromSql<'a>,
+{
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value: Option<T> = row
+            .try_get::<_, Option<T>>(index)
+            .map_err(cell_error(name))?;
+        values.push(value);
+    }
+    Ok(Arc::new(B::from(values)) as ArrayRef)
+}
+
+fn scalar_column_array(
+    data_type: &PgType,
+    rows: &[Row],
+    index: usize,
+    name: &str,
+) -> Result<ArrayRef> {
+    match *data_type {
+        PgType::BOOL => typed_column_array::<BooleanArray, bool>(rows, index, name),
+        PgType::INT2 => typed_column_array::<Int16Array, i16>(rows, index, name),
+        PgType::INT4 => typed_column_array::<Int32Array, i32>(rows, index, name),
+        PgType::INT8 => typed_column_array::<Int64Array, i64>(rows, index, name),
+        PgType::FLOAT4 => typed_column_array::<Float32Array, f32>(rows, index, name),
+        _ => typed_column_array::<Float64Array, f64>(rows, index, name),
+    }
+}
+
+fn text_or_bytes_column_array(
+    data_type: &PgType,
+    rows: &[Row],
+    index: usize,
+    name: &str,
+) -> Result<ArrayRef> {
+    match *data_type {
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME => {
-            typed!(StringArray, String)
+            text_array(rows, index, name)
         }
         PgType::NUMERIC => numeric_array(rows, index, name),
         PgType::JSON | PgType::JSONB => json_array(rows, index, name),
-        PgType::BYTEA => bytea_array(rows, index, name),
+        _ => bytea_array(rows, index, name),
+    }
+}
+
+fn temporal_or_uuid_column_array(
+    data_type: &PgType,
+    rows: &[Row],
+    index: usize,
+    name: &str,
+) -> Result<ArrayRef> {
+    match *data_type {
         PgType::DATE => date_array(rows, index, name),
         PgType::TIMESTAMP => timestamp_array(rows, index, name),
         PgType::TIMESTAMPTZ => timestamptz_array(rows, index, name),
         PgType::UUID => uuid_array(rows, index, name),
-        other => Err(CalcFlowError::InvalidArgument {
+        _ => Err(CalcFlowError::InvalidArgument {
             field: format!("column {name}"),
             message: format!(
                 "`PostgreSQL` type {} is outside the reviewed matrix",
-                other.name()
+                data_type.name()
             ),
         }),
     }
@@ -173,38 +221,59 @@ pub(crate) fn parse_timestamptz_text(value: &str) -> Result<i64> {
     })
 }
 
+fn text_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(rows.len(), rows.len().saturating_mul(16));
+    for row in rows {
+        let value: Option<&str> = row
+            .try_get::<_, Option<&str>>(index)
+            .map_err(cell_error(name))?;
+        builder.append_option(value);
+    }
+    Ok(Arc::new(builder.finish()) as ArrayRef)
+}
+
 fn numeric_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
-    let mut values = Vec::with_capacity(rows.len());
+    use std::fmt::Write as _;
+    let mut builder = StringBuilder::with_capacity(rows.len(), rows.len().saturating_mul(16));
+    let mut scratch = String::with_capacity(32);
     for row in rows {
         let value: Option<rust_decimal::Decimal> = row
             .try_get::<_, Option<rust_decimal::Decimal>>(index)
             .map_err(cell_error(name))?;
-        values.push(value.map(|value| value.to_string()));
+        if let Some(value) = value {
+            scratch.clear();
+            let _ = write!(scratch, "{value}");
+            builder.append_value(&scratch);
+        } else {
+            builder.append_null();
+        }
     }
-    Ok(Arc::new(StringArray::from(values)) as ArrayRef)
+    Ok(Arc::new(builder.finish()) as ArrayRef)
 }
 
 fn json_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
-    let mut values = Vec::with_capacity(rows.len());
+    let mut builder = StringBuilder::with_capacity(rows.len(), rows.len().saturating_mul(32));
     for row in rows {
         let value: Option<serde_json::Value> = row
             .try_get::<_, Option<serde_json::Value>>(index)
             .map_err(cell_error(name))?;
-        values.push(value.map(|value| value.to_string()));
+        match value {
+            Some(value) => builder.append_value(value.to_string()),
+            None => builder.append_null(),
+        }
     }
-    Ok(Arc::new(StringArray::from(values)) as ArrayRef)
+    Ok(Arc::new(builder.finish()) as ArrayRef)
 }
 
 fn bytea_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
-    let mut values = Vec::with_capacity(rows.len());
+    let mut builder = BinaryBuilder::with_capacity(rows.len(), rows.len().saturating_mul(16));
     for row in rows {
-        let value: Option<Vec<u8>> = row
-            .try_get::<_, Option<Vec<u8>>>(index)
+        let value: Option<&[u8]> = row
+            .try_get::<_, Option<&[u8]>>(index)
             .map_err(cell_error(name))?;
-        values.push(value);
+        builder.append_option(value);
     }
-    let converted: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_deref()).collect();
-    Ok(Arc::new(BinaryArray::from_opt_vec(converted)) as ArrayRef)
+    Ok(Arc::new(builder.finish()) as ArrayRef)
 }
 
 fn date_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
@@ -241,18 +310,14 @@ fn timestamptz_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef>
 }
 
 fn uuid_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
-    let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(rows.len());
+    let mut builder = FixedSizeBinaryBuilder::with_capacity(rows.len(), 16);
     for row in rows {
         let value: Option<uuid::Uuid> = row
             .try_get::<_, Option<uuid::Uuid>>(index)
             .map_err(cell_error(name))?;
-        values.push(value.map(|id| id.as_bytes().to_vec()));
-    }
-    let mut builder = arrow::array::FixedSizeBinaryBuilder::with_capacity(values.len(), 16);
-    for value in values {
         match value {
-            Some(bytes) => {
-                let _ = builder.append_value(bytes.as_slice());
+            Some(id) => {
+                let _ = builder.append_value(id.as_bytes());
             }
             None => builder.append_null(),
         }

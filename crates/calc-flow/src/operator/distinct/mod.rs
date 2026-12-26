@@ -1,5 +1,5 @@
 //! Final-only relations with mandatory owned input and output normalization.
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -12,15 +12,15 @@ use datafusion::{
 
 use super::{BatchOperator, BatchOperatorContext, OperatorMetadata};
 use crate::{
-    Batch, BatchKind, BatchMetadata, DataFusionConfig, DataFusionRuntime, EventTime, JsonMap, Port,
-    Result, StreamCollector, StreamOperator, StreamOperatorContext, StreamOperatorLifecycle,
-    dataframe::{invalid, quote},
-    state_memory_pool::OwnedStatePool,
+    Batch, BatchKind, BatchMetadata, DataFusionConfig, EventTime, JsonMap, Port, Result,
+    StreamCollector, StreamOperator, StreamOperatorContext, StreamOperatorLifecycle,
+    dataframe::invalid, state_memory_pool::OwnedStatePool,
 };
 
 mod budget;
 mod checkpoint;
 mod late;
+mod native_hash;
 pub(crate) mod owned;
 mod spec;
 pub use spec::{DistinctHistory, DistinctSpec};
@@ -154,12 +154,26 @@ impl DistinctOperator {
         &self.spec
     }
 
-    async fn finite(&self, input: &Batch, context: &BatchOperatorContext<'_>) -> Result<Batch> {
+    fn finite(&self, input: &Batch, context: &BatchOperatorContext<'_>) -> Result<Batch> {
         let check = || context.run.check_cancelled();
         check()?;
         self.input[0].validate(input, "distinct.input")?;
         let counts = owned::counts(input, Some(self.spec.history()), &check)?;
-        let rows = owned::total(&counts)?;
+        self.check_finite_row_limit(&counts)?;
+        let pool: Arc<dyn MemoryPool> = self.pool.clone();
+        let history = owned::normalize_with_counts(
+            input,
+            &self.columns,
+            &pool,
+            Some(self.spec.history()),
+            &counts,
+            &check,
+        )?;
+        Ok(self.finalize(&history, &pool, &check)?.batch)
+    }
+
+    fn check_finite_row_limit(&self, counts: &[usize]) -> Result<()> {
+        let rows = owned::total(counts)?;
         if rows as u64 > self.spec.state_budget().max_rows() {
             return Err(invalid(
                 "distinct.spec.state_budget",
@@ -171,83 +185,29 @@ impl DistinctOperator {
                 ),
             ));
         }
-        let pool: Arc<dyn MemoryPool> = self.pool.clone();
-        // The borrowed input never enters this function's asynchronous query scope.
-        let history = owned::normalize_with_counts(
-            input,
-            &self.columns,
-            &pool,
-            Some(self.spec.history()),
-            &counts,
-            &check,
-        )?;
-        Ok(self.finalize(&history, pool, &check).await?.batch)
+        Ok(())
     }
 
-    async fn finalize(
+    fn finalize(
         &self,
         history: &owned::OwnedBatch,
-        pool: Arc<dyn MemoryPool>,
+        pool: &Arc<dyn MemoryPool>,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<owned::OwnedBatch> {
-        let (runtime, lease) = self.prepare_query(history, &pool)?;
-        check()?;
-        let result = runtime
-            .sql(
-                &self.query_text(),
-                &BTreeMap::from([("input".into(), history.batch.clone())]),
-                Some(&self.name),
-            )
-            .await?;
-        check()?;
-        let compact = self.compact_result(&result, lease.size(), &pool, check)?;
-        check()?;
-        Ok(compact)
-    }
-    fn query_text(&self) -> String {
-        format!(
-            "SELECT DISTINCT {} FROM input",
-            self.columns
-                .iter()
-                .map(|n| quote(n))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    }
-    fn prepare_query(
-        &self,
-        history: &owned::OwnedBatch,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Result<(
-        DataFusionRuntime,
-        datafusion::execution::memory_pool::MemoryReservation,
-    )> {
-        let partitions = match self.config.parallelism_mode {
-            crate::DataFusionParallelismMode::Fixed => self.config.target_partitions,
-            _ => self.config.max_partitions,
+        let threads = match self.config.parallelism_mode {
+            crate::DataFusionParallelismMode::Fixed => self.config.target_partitions.max(1),
+            _ => self.config.max_partitions.max(1),
         };
-        let bound = prepared_bound(history.charge(), self.columns.len(), partitions)?;
-        let lease = owned::reserve(pool, bound, "prepared query result")?;
-        let runtime = DataFusionRuntime::new_with_pool(self.config, pool.clone(), Instant::now())?;
-        Ok((runtime, lease))
-    }
-    fn compact_result(
-        &self,
-        result: &Batch,
-        bound: usize,
-        pool: &Arc<dyn MemoryPool>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<owned::OwnedBatch> {
-        self.output[0].validate(result, "distinct.output")?;
-        if owned::backing(result)? > bound {
-            return Err(owned::error("query result exceeded prepaid bound"));
-        }
-        let mut compact = owned::normalize(result, &self.columns, pool, None, check)?;
-        compact.batch =
-            compact
-                .batch
-                .with_metadata(BatchMetadata::new(&self.name, 0, JsonMap::new())?);
-        Ok(compact)
+        let output_schema = self.output[0].schema().unwrap();
+        native_hash::execute_native_distinct(
+            &self.name,
+            history,
+            &self.columns,
+            output_schema,
+            pool,
+            threads,
+            check,
+        )
     }
 
     fn ensure_stream(&mut self) -> Result<()> {
@@ -283,9 +243,7 @@ impl DistinctOperator {
         if state.closed {
             return Ok(());
         }
-        let result = self
-            .final_stream_result(state, &|| context.check_cancelled())
-            .await?;
+        let result = self.final_stream_result(state, &|| context.check_cancelled())?;
         validate_final(&result.batch, context.output_budget())?;
         context.check_cancelled()?;
         output.emit("output", result.batch.clone()).await?;
@@ -297,7 +255,7 @@ impl DistinctOperator {
         state.capture = None;
         Ok(())
     }
-    async fn final_stream_result(
+    fn final_stream_result(
         &self,
         state: &StreamState,
         check: &(dyn Fn() -> Result<()> + Sync),
@@ -311,7 +269,7 @@ impl DistinctOperator {
             );
         }
         let combined = self.combine_history(state, check)?;
-        self.finalize(&combined, state.pool.clone(), check).await
+        self.finalize(&combined, &state.pool, check)
     }
     fn combine_history(
         &self,
@@ -599,7 +557,6 @@ impl BatchOperator for DistinctOperator {
             .get("input")
             .ok_or_else(|| invalid("distinct.input", "invalid_literal", "missing input"))?;
         self.finite(input, context)
-            .await
             .map(|output| BTreeMap::from([("output".into(), output)]))
             .map_err(|e| qualify(&self.name, e))
     }
@@ -755,12 +712,6 @@ pub(in crate::operator) fn window_time_type(dtype: &DataType) -> bool {
     use datafusion::arrow::datatypes::TimeUnit;
     matches!(dtype, DataType::Timestamp(TimeUnit::Millisecond, None))
         || matches!(dtype,DataType::Timestamp(TimeUnit::Microsecond,tz) if tz.as_deref().is_none_or(|tz|tz=="UTC"))
-}
-fn prepared_bound(history: usize, columns: usize, partitions: usize) -> Result<usize> {
-    owned::add(
-        owned::mul(history, 16)?,
-        owned::mul(owned::mul(columns, partitions)?, 131_072)?,
-    )
 }
 fn validate_final(batch: &Batch, budget: crate::EdgeBudget) -> Result<()> {
     if batch.num_rows() > budget.max_rows || batch.estimated_bytes()? > budget.max_bytes {

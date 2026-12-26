@@ -370,17 +370,27 @@ struct ParquetPartition {
     predicates: Vec<Predicate>,
 }
 
+const PARQUET_CHANNEL_CAPACITY: usize = 8;
+const MAX_PARQUET_WORKERS: usize = 8;
+
 impl PartitionStream for ParquetPartition {
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
-    fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
+    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let workers = context
+            .session_config()
+            .target_partitions()
+            .clamp(1, MAX_PARQUET_WORKERS);
+        let mut builder = RecordBatchReceiverStreamBuilder::new(
+            Arc::clone(&self.schema),
+            PARQUET_CHANNEL_CAPACITY,
+        );
         let sender = builder.tx();
         let scan = self.clone();
         builder.spawn_blocking(move || {
-            scan.read(&sender)
+            scan.read(&sender, workers)
                 .map_err(|error| DataFusionError::External(Box::new(error)))
         });
         builder.build()
@@ -391,12 +401,75 @@ impl ParquetPartition {
     fn read(
         &self,
         sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+        workers: usize,
+    ) -> Result<()> {
+        if workers <= 1 || self.files.len() < 2 {
+            return self.read_serial(sender);
+        }
+        self.read_parallel_ordered(sender, workers)
+    }
+
+    fn read_serial(
+        &self,
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
     ) -> Result<()> {
         for file in &*self.files {
             if sender.is_closed() {
                 return Ok(());
             }
             self.read_file(file, sender)?;
+        }
+        Ok(())
+    }
+
+    fn read_parallel_ordered(
+        &self,
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+        workers: usize,
+    ) -> Result<()> {
+        for wave in self.files.chunks(workers) {
+            if sender.is_closed() {
+                return Ok(());
+            }
+            self.read_file_wave(wave, sender)?;
+        }
+        Ok(())
+    }
+
+    fn read_file_wave(
+        &self,
+        wave: &[FrozenFile],
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let mut receivers = Vec::with_capacity(wave.len());
+            let mut handles = Vec::with_capacity(wave.len());
+            for file in wave {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(PARQUET_CHANNEL_CAPACITY);
+                receivers.push(rx);
+                handles.push(scope.spawn(move || self.read_file_into(file, &tx)));
+            }
+            let forward = forward_ordered_receivers(receivers, sender);
+            join_file_workers(handles, forward)
+        })
+    }
+
+    fn read_file_into(
+        &self,
+        file: &FrozenFile,
+        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+    ) -> Result<()> {
+        let batches = self.open_file(file)?;
+        for batch in batches {
+            let batch = batch.map_err(|error| failure("read", error))?;
+            let batch = self.remap_batch(&batch)?;
+            if tx.send(Ok(batch)).is_err() {
+                return Ok(());
+            }
+        }
+        if FileStamp::at(&file.path).map_err(|error| failure("read", error))? != file.stamp {
+            return Err(failure("read", "Parquet input changed during the run"));
         }
         Ok(())
     }
@@ -490,5 +563,103 @@ impl ParquetPartition {
             ));
         }
         Ok(index)
+    }
+}
+
+fn forward_ordered_receivers(
+    receivers: Vec<std::sync::mpsc::Receiver<Result<RecordBatch>>>,
+    sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+) -> Result<()> {
+    for rx in receivers {
+        for item in rx {
+            let batch = item?;
+            if sender.blocking_send(Ok(batch)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_file_workers(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>,
+    forward: Result<()>,
+) -> Result<()> {
+    let mut first_err = forward.err();
+    for handle in handles {
+        let worker_res = handle
+            .join()
+            .map_err(|_| failure("read", "Parquet prefetch worker panicked"))?;
+        if first_err.is_none() {
+            first_err = worker_res.err();
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use parquet::arrow::ArrowWriter;
+    use tempfile::TempDir;
+
+    fn write_id_parquet(path: &Path, ids: &[i64]) {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(ids.to_vec()))],
+        )
+        .unwrap();
+        let file = File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_parquet_multi_file_preserves_exact_order() {
+        let dir = TempDir::new().unwrap();
+        write_id_parquet(&dir.path().join("01.parquet"), &[1, 2]);
+        write_id_parquet(&dir.path().join("02.parquet"), &[3, 4]);
+        write_id_parquet(&dir.path().join("03.parquet"), &[5, 6]);
+        let binding: ProjectSourceBinding = serde_json::from_value(serde_json::json!({
+            "binding": "input",
+            "connector": {"provider": "calc-flow-connectors", "name": "file", "version": "2.0.0"},
+            "format": {"name": "parquet", "version": "1"},
+            "options": {"path": dir.path(), "max_batch_rows": 16, "max_batch_bytes": 65_536},
+            "schema": [{"name": "id", "data_type": "int64", "nullable": false}]
+        }))
+        .unwrap();
+        let opened = open(&binding).await.unwrap();
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+        ctx.register_table("t", opened.provider).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
     }
 }
