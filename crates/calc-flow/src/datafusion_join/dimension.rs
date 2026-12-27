@@ -9,12 +9,15 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray,
-            UInt32Array, UInt64Array,
+            Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, PrimitiveArray,
+            StringArray, UInt32Array, UInt64Array,
         },
         buffer::{Buffer, NullBuffer, OffsetBuffer},
         compute::{concat_batches, take},
-        datatypes::{ArrowNativeType, DataType, Schema, SchemaRef},
+        datatypes::{
+            ArrowNativeType, ArrowPrimitiveType, DataType, Float64Type, Int64Type, Schema,
+            SchemaRef, UInt64Type,
+        },
         record_batch::RecordBatch,
     },
     common::{
@@ -874,30 +877,23 @@ fn gather_utf8_non_null(arr: &StringArray, rows: &[u32]) -> Option<ArrayRef> {
     )))
 }
 
+#[inline]
+fn gather_prim_non_null<T: ArrowPrimitiveType>(col: &ArrayRef, rows: &[u32]) -> Option<ArrayRef> {
+    let vals = col.as_any().downcast_ref::<PrimitiveArray<T>>()?.values();
+    Some(Arc::new(PrimitiveArray::<T>::from_iter_values(
+        rows.iter().map(|&r| vals[r as usize]),
+    )))
+}
+
 fn gather_right_non_null(col: &ArrayRef, right_rows: &[u32]) -> Option<ArrayRef> {
     match col.data_type() {
-        DataType::Utf8 => {
-            let arr = col.as_any().downcast_ref::<StringArray>()?;
-            gather_utf8_non_null(arr, right_rows)
-        }
-        DataType::Float64 => {
-            let vals = col.as_any().downcast_ref::<Float64Array>()?.values();
-            Some(Arc::new(Float64Array::from_iter_values(
-                right_rows.iter().map(|&r| vals[r as usize]),
-            )))
-        }
-        DataType::Int64 => {
-            let vals = col.as_any().downcast_ref::<Int64Array>()?.values();
-            Some(Arc::new(Int64Array::from_iter_values(
-                right_rows.iter().map(|&r| vals[r as usize]),
-            )))
-        }
-        DataType::UInt64 => {
-            let vals = col.as_any().downcast_ref::<UInt64Array>()?.values();
-            Some(Arc::new(UInt64Array::from_iter_values(
-                right_rows.iter().map(|&r| vals[r as usize]),
-            )))
-        }
+        DataType::Utf8 => col
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .and_then(|arr| gather_utf8_non_null(arr, right_rows)),
+        DataType::Float64 => gather_prim_non_null::<Float64Type>(col, right_rows),
+        DataType::Int64 => gather_prim_non_null::<Int64Type>(col, right_rows),
+        DataType::UInt64 => gather_prim_non_null::<UInt64Type>(col, right_rows),
         _ => None,
     }
 }
