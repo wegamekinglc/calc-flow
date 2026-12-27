@@ -8,10 +8,12 @@ use super::{ArrayDType, ArrayExecutionOptions, NativeArray, invalid, provider::s
 use crate::Result;
 
 mod document;
+mod fused;
 mod operation;
 mod run;
 
 use document::{Document, Input, Node, Reference};
+use fused::FusedFloatGraph;
 use operation::Operation;
 
 #[derive(Clone, Copy)]
@@ -43,6 +45,7 @@ pub struct PreparedPlan {
     outputs: Vec<Output>,
     slot_count: usize,
     execution: ArrayExecutionOptions,
+    fused: Option<FusedFloatGraph>,
 }
 
 impl PreparedPlan {
@@ -152,6 +155,7 @@ fn compile(doc: Document, execution: ArrayExecutionOptions) -> Result<PreparedPl
     let mut descriptors = describe_inputs(&doc.inputs)?;
     let input_count = descriptors.len();
     let mut ends: Vec<_> = (0..=input_count).collect();
+    let step_kinds: Vec<_> = doc.nodes.iter().map(|node| node.op).collect();
     let mut steps = compile_steps(doc.nodes, &mut descriptors, &mut ends, execution)?;
     let slot_count = descriptors.len();
     let output_slots = doc
@@ -166,12 +170,15 @@ fn compile(doc: Document, execution: ArrayExecutionOptions) -> Result<PreparedPl
         input_count,
         slot_count,
     )?;
+    let fused =
+        FusedFloatGraph::try_compile(input_count, &descriptors, &step_kinds, &steps, &outputs);
     Ok(PreparedPlan {
         inputs: doc.inputs,
         steps,
         outputs,
         slot_count,
         execution,
+        fused,
     })
 }
 

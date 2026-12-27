@@ -3,6 +3,7 @@
 
 use std::{ops::Range, sync::Arc};
 
+use ahash::AHashSet;
 use datafusion::arrow::{
     array::{
         Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Float32Array, Float64Array,
@@ -86,7 +87,11 @@ const fn normalized_key_f32(value: f32) -> i32 {
 
 /// Exact `DataFusion` float comparison: normalizes `-0.0` to `+0.0`, then applies IEEE-754 `totalOrder`.
 #[inline]
-pub(super) fn cmp_f64_total(op: CmpOp, a: f64, b: f64) -> bool {
+pub(in crate::operator::expression::native_batch) fn cmp_f64_total(
+    op: CmpOp,
+    a: f64,
+    b: f64,
+) -> bool {
     cmp_ord(op, normalized_key_f64(a), normalized_key_f64(b))
 }
 
@@ -235,6 +240,16 @@ fn and_is_not_null(nulls: Option<&NullBuffer>, range: &Range<usize>, out: &mut [
     }
 }
 
+const UTF8_IN_HASH_MIN_ITEMS: usize = 6;
+
+fn build_utf8_set(values: &[String]) -> AHashSet<&str> {
+    let mut set = AHashSet::with_capacity(values.len());
+    for value in values {
+        set.insert(value.as_str());
+    }
+    set
+}
+
 fn fill_utf8_in(
     arr: &StringArray,
     range: &Range<usize>,
@@ -242,6 +257,14 @@ fn fill_utf8_in(
     negated: bool,
     out: &mut [u8],
 ) {
+    if values.len() >= UTF8_IN_HASH_MIN_ITEMS {
+        let set = build_utf8_set(values);
+        for (i, o) in out.iter_mut().enumerate() {
+            let hit = set.contains(arr.value(range.start + i));
+            *o = u8::from(hit ^ negated);
+        }
+        return;
+    }
     for (i, o) in out.iter_mut().enumerate() {
         let s = arr.value(range.start + i);
         let hit = values.iter().any(|v| v.as_str() == s);
@@ -256,6 +279,16 @@ fn and_utf8_in(
     negated: bool,
     out: &mut [u8],
 ) {
+    if values.len() >= UTF8_IN_HASH_MIN_ITEMS {
+        let set = build_utf8_set(values);
+        for (i, o) in out.iter_mut().enumerate() {
+            if *o != 0 {
+                let hit = set.contains(arr.value(range.start + i));
+                *o = u8::from(hit ^ negated);
+            }
+        }
+        return;
+    }
     for (i, o) in out.iter_mut().enumerate() {
         if *o != 0 {
             let s = arr.value(range.start + i);
@@ -407,6 +440,23 @@ fn negate_trits(mut v: Vec<u8>) -> Vec<u8> {
 
 // ---------- Range-based 3-valued Bool evaluation ----------
 
+fn eval_isnan_trits(vals: &[f64], nulls: Option<&NullBuffer>) -> Vec<u8> {
+    if let Some(mask) = nulls {
+        return vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if mask.is_valid(i) {
+                    u8::from(v.is_nan())
+                } else {
+                    2
+                }
+            })
+            .collect();
+    }
+    vals.iter().map(|&v| u8::from(v.is_nan())).collect()
+}
+
 fn eval_bool_trits_extra(
     expr: &BoolExpr,
     batch: &RecordBatch,
@@ -414,6 +464,10 @@ fn eval_bool_trits_extra(
 ) -> Result<Vec<u8>, EvalFallback> {
     match expr {
         BoolExpr::IsNull { target, negated } => eval_is_null_slice(target, *negated, batch, range),
+        BoolExpr::IsNan(inner) => {
+            let (vals, nulls) = eval_f64_array_slice(inner, batch, range)?;
+            Ok(eval_isnan_trits(&vals, nulls.as_ref()))
+        }
         BoolExpr::InList { list, negated } => eval_in_list_slice(list, *negated, batch, range),
         BoolExpr::Case {
             branches,
@@ -791,6 +845,16 @@ fn eval_in_utf8(
     has_null: bool,
     negated: bool,
 ) -> Vec<u8> {
+    if list.len() >= UTF8_IN_HASH_MIN_ITEMS {
+        let set = build_utf8_set(list);
+        return vals
+            .iter()
+            .map(|v| match v {
+                None => 2,
+                Some(s) => in_list_trit(set.contains(s.as_str()), has_null, negated),
+            })
+            .collect();
+    }
     vals.iter()
         .map(|v| match v {
             None => 2,
@@ -808,6 +872,10 @@ fn eval_bool_trits_sel_extra(
 ) -> Result<Vec<u8>, EvalFallback> {
     match expr {
         BoolExpr::IsNull { target, negated } => eval_is_null_sel(target, *negated, batch, sel),
+        BoolExpr::IsNan(inner) => {
+            let (vals, nulls) = eval_f64_array_sel(inner, batch, sel)?;
+            Ok(eval_isnan_trits(&vals, nulls.as_ref()))
+        }
         BoolExpr::InList { list, negated } => eval_in_list_sel(list, *negated, batch, sel),
         BoolExpr::Case {
             branches,

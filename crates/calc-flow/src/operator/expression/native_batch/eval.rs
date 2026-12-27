@@ -12,13 +12,13 @@ use datafusion::arrow::{
 };
 
 mod case_coalesce;
-mod filter;
+pub(super) mod filter;
 mod fused;
 mod typed;
 
 pub(crate) use super::ir::{
-    BinArith, BoolExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr, IntArith, IntExpr,
-    NullCheckTarget, Utf8Expr,
+    BinArith, BoolExpr, CmpOp, Float32Expr, FloatExpr, FloatMathUnary, InListKind, Int32Expr,
+    IntArith, IntExpr, NullCheckTarget, Utf8Expr,
 };
 pub(crate) use filter::{FilterSelection, eval_filter_selection, filter_pass_through};
 pub(crate) use typed::{
@@ -128,8 +128,13 @@ pub(super) fn collect_float_nulls(
         | FloatExpr::Sqrt(inner)
         | FloatExpr::GuardedSqrt(inner)
         | FloatExpr::Ln(inner)
-        | FloatExpr::Exp(inner) => collect_float_nulls(inner, batch, range),
-        FloatExpr::Binary { left, right, .. } => union_nulls(
+        | FloatExpr::Exp(inner)
+        | FloatExpr::MathUnary { arg: inner, .. } => collect_float_nulls(inner, batch, range),
+        FloatExpr::Binary { left, right, .. }
+        | FloatExpr::Power {
+            base: left,
+            exp: right,
+        } => union_nulls(
             collect_float_nulls(left, batch, range).as_ref(),
             collect_float_nulls(right, batch, range).as_ref(),
         ),
@@ -155,8 +160,13 @@ pub(super) fn collect_float_nulls_sel(
         | FloatExpr::Sqrt(inner)
         | FloatExpr::GuardedSqrt(inner)
         | FloatExpr::Ln(inner)
-        | FloatExpr::Exp(inner) => collect_float_nulls_sel(inner, batch, sel),
-        FloatExpr::Binary { left, right, .. } => union_nulls(
+        | FloatExpr::Exp(inner)
+        | FloatExpr::MathUnary { arg: inner, .. } => collect_float_nulls_sel(inner, batch, sel),
+        FloatExpr::Binary { left, right, .. }
+        | FloatExpr::Power {
+            base: left,
+            exp: right,
+        } => union_nulls(
             collect_float_nulls_sel(left, batch, sel).as_ref(),
             collect_float_nulls_sel(right, batch, sel).as_ref(),
         ),
@@ -176,10 +186,13 @@ fn float_needs_dynamic_nulls(expr: &FloatExpr) -> bool {
         | FloatExpr::Sqrt(e)
         | FloatExpr::GuardedSqrt(e)
         | FloatExpr::Ln(e)
-        | FloatExpr::Exp(e) => float_needs_dynamic_nulls(e),
-        FloatExpr::Binary { left, right, .. } => {
-            float_needs_dynamic_nulls(left) || float_needs_dynamic_nulls(right)
-        }
+        | FloatExpr::Exp(e)
+        | FloatExpr::MathUnary { arg: e, .. } => float_needs_dynamic_nulls(e),
+        FloatExpr::Binary { left, right, .. }
+        | FloatExpr::Power {
+            base: left,
+            exp: right,
+        } => float_needs_dynamic_nulls(left) || float_needs_dynamic_nulls(right),
         _ => false,
     }
 }
@@ -306,6 +319,7 @@ enum F64UnaryOp {
     GuardedSqrt,
     Sqrt,
     Ln,
+    Math(FloatMathUnary),
 }
 
 fn split_f64_unary(expr: &FloatExpr) -> Option<(F64UnaryOp, &FloatExpr)> {
@@ -316,7 +330,20 @@ fn split_f64_unary(expr: &FloatExpr) -> Option<(F64UnaryOp, &FloatExpr)> {
         FloatExpr::GuardedSqrt(inner) => Some((F64UnaryOp::GuardedSqrt, inner)),
         FloatExpr::Sqrt(inner) => Some((F64UnaryOp::Sqrt, inner)),
         FloatExpr::Ln(inner) => Some((F64UnaryOp::Ln, inner)),
+        FloatExpr::MathUnary { op, arg } => Some((F64UnaryOp::Math(*op), arg)),
         _ => None,
+    }
+}
+
+pub(super) fn apply_float_math_unary(op: FloatMathUnary, vals: &mut [f64]) {
+    match op {
+        FloatMathUnary::Ceil => vals.iter_mut().for_each(|d| *d = d.ceil()),
+        FloatMathUnary::Floor => vals.iter_mut().for_each(|d| *d = d.floor()),
+        FloatMathUnary::Round => vals.iter_mut().for_each(|d| *d = d.round()),
+        FloatMathUnary::Acos => vals.iter_mut().for_each(|d| *d = d.acos()),
+        FloatMathUnary::Acosh => vals.iter_mut().for_each(|d| *d = d.acosh()),
+        FloatMathUnary::Asin => vals.iter_mut().for_each(|d| *d = d.asin()),
+        FloatMathUnary::Asinh => vals.iter_mut().for_each(|d| *d = d.asinh()),
     }
 }
 
@@ -332,8 +359,109 @@ fn apply_f64_unary(
         F64UnaryOp::GuardedSqrt => apply_guarded_sqrt(vals),
         F64UnaryOp::Sqrt => apply_sqrt_checked(vals, nulls)?,
         F64UnaryOp::Ln => apply_ln_checked(vals, nulls)?,
+        F64UnaryOp::Math(math) => apply_float_math_unary(math, vals),
     }
     Ok(())
+}
+
+fn apply_power_f64_slice(dst: &mut [f64], rhs: &[f64]) {
+    dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d = d.powf(r));
+}
+
+fn map_float_math_unary(op: FloatMathUnary, src: &[f64]) -> Vec<f64> {
+    match op {
+        FloatMathUnary::Ceil => src.iter().map(|&v| v.ceil()).collect(),
+        FloatMathUnary::Floor => src.iter().map(|&v| v.floor()).collect(),
+        FloatMathUnary::Round => src.iter().map(|&v| v.round()).collect(),
+        FloatMathUnary::Acos => src.iter().map(|&v| v.acos()).collect(),
+        FloatMathUnary::Acosh => src.iter().map(|&v| v.acosh()).collect(),
+        FloatMathUnary::Asin => src.iter().map(|&v| v.asin()).collect(),
+        FloatMathUnary::Asinh => src.iter().map(|&v| v.asinh()).collect(),
+    }
+}
+
+fn eval_unary_col_f64_vec(
+    op: F64UnaryOp,
+    src: &[f64],
+    nulls: Option<&NullBuffer>,
+) -> Result<Vec<f64>, EvalFallback> {
+    match op {
+        F64UnaryOp::Neg => Ok(src.iter().map(|&v| -v).collect()),
+        F64UnaryOp::Abs => Ok(src.iter().map(|&v| v.abs()).collect()),
+        F64UnaryOp::Exp => Ok(src.iter().map(|&v| v.exp()).collect()),
+        F64UnaryOp::GuardedSqrt => Ok(src
+            .iter()
+            .map(|&v| {
+                if filter::cmp_f64_total(CmpOp::Lt, v, 0.0) {
+                    f64::NAN
+                } else {
+                    v.sqrt()
+                }
+            })
+            .collect()),
+        F64UnaryOp::Math(math) => Ok(map_float_math_unary(math, src)),
+        F64UnaryOp::Sqrt | F64UnaryOp::Ln => {
+            let mut dst = src.to_vec();
+            apply_f64_unary(op, &mut dst, nulls)?;
+            Ok(dst)
+        }
+    }
+}
+
+fn eval_power_f64_vec(
+    base: &FloatExpr,
+    exp: &FloatExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+    nulls: Option<&NullBuffer>,
+) -> Result<Vec<f64>, EvalFallback> {
+    if let FloatExpr::Col(b_idx) = base {
+        let src = &f64_col(batch, *b_idx).values()[range.clone()];
+        match exp {
+            FloatExpr::Lit(lit) => return Ok(src.iter().map(|&v| v.powf(*lit)).collect()),
+            FloatExpr::Col(e_idx) => {
+                let rhs = &f64_col(batch, *e_idx).values()[range.clone()];
+                return Ok(src.iter().zip(rhs).map(|(&x, &y)| x.powf(y)).collect());
+            }
+            _ => {}
+        }
+    }
+    let mut dst = eval_f64_vec(base, batch, range, nulls)?;
+    match exp {
+        FloatExpr::Lit(lit) => dst.iter_mut().for_each(|d| *d = d.powf(*lit)),
+        FloatExpr::Col(idx) => {
+            apply_power_f64_slice(&mut dst, &f64_col(batch, *idx).values()[range.clone()]);
+        }
+        other => {
+            let rhs = eval_f64_vec(other, batch, range, nulls)?;
+            apply_power_f64_slice(&mut dst, &rhs);
+        }
+    }
+    Ok(dst)
+}
+
+fn eval_power_f64_sel_vec(
+    base: &FloatExpr,
+    exp: &FloatExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+    nulls: Option<&NullBuffer>,
+) -> Result<Vec<f64>, EvalFallback> {
+    let mut dst = eval_f64_sel_vec(base, batch, sel, nulls)?;
+    match exp {
+        FloatExpr::Lit(lit) => dst.iter_mut().for_each(|d| *d = d.powf(*lit)),
+        FloatExpr::Col(idx) => {
+            let src = f64_col(batch, *idx).values();
+            dst.iter_mut()
+                .zip(sel)
+                .for_each(|(d, &i)| *d = d.powf(src[i]));
+        }
+        other => {
+            let rhs = eval_f64_sel_vec(other, batch, sel, nulls)?;
+            apply_power_f64_slice(&mut dst, &rhs);
+        }
+    }
+    Ok(dst)
 }
 
 fn eval_unary_f64_vec(
@@ -343,6 +471,10 @@ fn eval_unary_f64_vec(
     nulls: Option<&NullBuffer>,
 ) -> Result<Vec<f64>, EvalFallback> {
     let (op, inner) = split_f64_unary(expr).ok_or(EvalFallback)?;
+    if let FloatExpr::Col(idx) = inner {
+        let src = &f64_col(batch, *idx).values()[range.clone()];
+        return eval_unary_col_f64_vec(op, src, nulls);
+    }
     let mut dst = eval_f64_vec(inner, batch, range, nulls)?;
     apply_f64_unary(op, &mut dst, nulls)?;
     Ok(dst)
@@ -497,6 +629,7 @@ pub(super) fn eval_f64_vec(
         FloatExpr::Binary { op, left, right } => {
             eval_binary_f64_vec(*op, left, right, batch, range, nulls)
         }
+        FloatExpr::Power { base, exp } => eval_power_f64_vec(base, exp, batch, range, nulls),
         FloatExpr::CastInt(_)
         | FloatExpr::CastInt32(_)
         | FloatExpr::CastUInt64(_)
@@ -549,6 +682,12 @@ fn eval_f64_dynamic_slice(
             apply_bin_f64_slice(*op, &mut lv, &rv);
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
+        FloatExpr::Power { base, exp } => {
+            let (mut lv, ln) = eval_f64_array_slice(base, batch, range)?;
+            let (rv, rn) = eval_f64_array_slice(exp, batch, range)?;
+            apply_power_f64_slice(&mut lv, &rv);
+            Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+        }
         other => eval_f64_dynamic_cast_slice(other, batch, range),
     }
 }
@@ -599,6 +738,25 @@ fn apply_int_op(op: IntArith, a: i64, b: i64) -> Option<i64> {
     }
 }
 
+#[inline]
+fn apply_int_overflowing(op: IntArith, a: i64, b: i64) -> (i64, bool) {
+    match op {
+        IntArith::Add => a.overflowing_add(b),
+        IntArith::Sub => a.overflowing_sub(b),
+        IntArith::Mul => a.overflowing_mul(b),
+    }
+}
+
+fn apply_bin_i64_nonnull(op: IntArith, dst: &mut [i64], rhs: &[i64]) -> Result<(), EvalFallback> {
+    let mut overflow = false;
+    for (d, &r) in dst.iter_mut().zip(rhs) {
+        let (val, ov) = apply_int_overflowing(op, *d, r);
+        *d = val;
+        overflow |= ov;
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
 fn apply_bin_i64_slice(
     op: IntArith,
     dst: &mut [i64],
@@ -613,10 +771,7 @@ fn apply_bin_i64_slice(
         }
         return Ok(());
     }
-    for (d, &r) in dst.iter_mut().zip(rhs) {
-        *d = apply_int_op(op, *d, r).ok_or(EvalFallback)?;
-    }
-    Ok(())
+    apply_bin_i64_nonnull(op, dst, rhs)
 }
 
 fn apply_bin_i64_scalar(
@@ -633,10 +788,31 @@ fn apply_bin_i64_scalar(
         }
         return Ok(());
     }
+    let mut overflow = false;
     for d in dst.iter_mut() {
-        *d = apply_int_op(op, *d, lit).ok_or(EvalFallback)?;
+        let (val, ov) = apply_int_overflowing(op, *d, lit);
+        *d = val;
+        overflow |= ov;
     }
-    Ok(())
+    if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
+fn apply_unary_i64_nonnull(is_abs: bool, dst: &mut [i64]) -> Result<(), EvalFallback> {
+    let mut overflow = false;
+    if is_abs {
+        for d in dst.iter_mut() {
+            let (val, ov) = d.overflowing_abs();
+            *d = val;
+            overflow |= ov;
+        }
+    } else {
+        for d in dst.iter_mut() {
+            let (val, ov) = d.overflowing_neg();
+            *d = val;
+            overflow |= ov;
+        }
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
 }
 
 fn apply_unary_i64(
@@ -644,8 +820,11 @@ fn apply_unary_i64(
     dst: &mut [i64],
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
+    let Some(mask) = nulls else {
+        return apply_unary_i64_nonnull(is_abs, dst);
+    };
     for (i, d) in dst.iter_mut().enumerate() {
-        if nulls.is_none_or(|m| m.is_valid(i)) {
+        if mask.is_valid(i) {
             let next = if is_abs {
                 d.checked_abs()
             } else {
@@ -849,6 +1028,7 @@ pub(super) fn eval_f64_sel_vec(
             eval_f64_sel_rhs(*op, right, batch, sel, nulls, &mut dst)?;
             Ok(dst)
         }
+        FloatExpr::Power { base, exp } => eval_power_f64_sel_vec(base, exp, batch, sel, nulls),
         other => eval_unary_f64_sel_vec(other, batch, sel, nulls),
     }
 }
@@ -1019,6 +1199,12 @@ fn eval_f64_dynamic_sel(
             let (mut lv, ln) = eval_f64_array_sel(left, batch, sel)?;
             let (rv, rn) = eval_f64_array_sel(right, batch, sel)?;
             apply_bin_f64_slice(*op, &mut lv, &rv);
+            Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+        }
+        FloatExpr::Power { base, exp } => {
+            let (mut lv, ln) = eval_f64_array_sel(base, batch, sel)?;
+            let (rv, rn) = eval_f64_array_sel(exp, batch, sel)?;
+            apply_power_f64_slice(&mut lv, &rv);
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
         other => eval_f64_dynamic_cast_sel(other, batch, sel),

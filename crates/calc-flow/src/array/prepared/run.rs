@@ -14,6 +14,11 @@ type Slots = SmallVec<[Option<NativeArray>; 8]>;
 type BufferKey = (usize, usize);
 
 pub(super) fn execute(plan: &PreparedPlan, inputs: &[&NativeArray]) -> Result<Vec<NativeArray>> {
+    if let Some(fused) = &plan.fused
+        && let Some(result) = fused.try_execute(inputs, &plan.execution)
+    {
+        return result;
+    }
     let mut slots = smallvec![None; plan.slot_count - inputs.len()];
     let mut memory = Memory::default();
     for step in &plan.steps {
