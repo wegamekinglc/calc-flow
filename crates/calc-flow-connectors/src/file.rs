@@ -202,6 +202,7 @@ fn parse_schema(options: &calc_flow::JsonMap) -> Result<Vec<ArrowFieldSpec>> {
 /// The finite file snapshot source.
 pub struct FileSource {
     config: FileSourceConfig,
+    schema_specs: Arc<[ArrowFieldSpec]>,
     exact_schema: Option<SchemaRef>,
     capabilities: SourceCapabilities,
     files: Vec<PathBuf>,
@@ -313,8 +314,10 @@ impl FileSource {
             schema,
             native_watermarks: calc_flow::NativeWatermarkCapability::NeverEmits,
         };
+        let schema_specs: Arc<[ArrowFieldSpec]> = Arc::from(config.schema.as_slice());
         Ok(Self {
             config,
+            schema_specs,
             exact_schema,
             capabilities,
             files: Vec::new(),
@@ -442,7 +445,7 @@ impl FileSource {
         path: &Path,
         format: FileFormat,
         bounds: DecodeBounds,
-        schema: Vec<ArrowFieldSpec>,
+        schema: Arc<[ArrowFieldSpec]>,
     ) -> Result<Option<Batch>> {
         let bytes = history
             .load(&frozen::segment_id(file_index))
@@ -456,7 +459,7 @@ impl FileSource {
     async fn decode_current_file(&mut self, path: &Path) -> Result<Option<Batch>> {
         let bounds = self.config.bounds()?;
         let format = self.config.format.clone();
-        let schema = self.config.schema.clone();
+        let schema = Arc::clone(&self.schema_specs);
         if let Some(history) = &self.history {
             return Self::decode_history_file(
                 history,
@@ -546,7 +549,7 @@ impl FileSource {
                 .expect("the caller loaded the file");
             (Arc::clone(&cache.bytes), cache.offset)
         };
-        let schema_specs = self.config.schema.clone();
+        let schema_specs = Arc::clone(&self.schema_specs);
         let exact_schema = self.exact_schema.clone();
         let path = self
             .files
@@ -595,25 +598,29 @@ impl FileSource {
 
 fn read_local_file_sync(path: &Path, ceiling: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)
+    let file = std::fs::File::open(path)
         .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
-    let mut bytes = Vec::new();
-    let mut probe = vec![0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut probe)
-            .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        if u64::try_from(bytes.len() + read).unwrap_or(u64::MAX) > ceiling {
-            return Err(FileSource::fail(
-                "read",
-                path,
-                &format!("payload exceeds the {ceiling} byte file ceiling"),
-            ));
-        }
-        bytes.extend_from_slice(&probe[..read]);
+    let hint = file.metadata().ok().map_or(0, |meta| meta.len());
+    if hint > ceiling {
+        return Err(FileSource::fail(
+            "read",
+            path,
+            &format!("payload exceeds the {ceiling} byte file ceiling"),
+        ));
+    }
+    let capacity = usize::try_from(hint.min(ceiling))
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(ceiling.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ceiling {
+        return Err(FileSource::fail(
+            "read",
+            path,
+            &format!("payload exceeds the {ceiling} byte file ceiling"),
+        ));
     }
     Ok(bytes)
 }

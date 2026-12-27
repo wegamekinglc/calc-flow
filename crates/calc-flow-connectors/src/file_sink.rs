@@ -417,12 +417,18 @@ fn write_staged_part(
         "write",
         path.to_path_buf(),
     ))?;
-    let writer = HashingWriter::new(std::io::BufWriter::new(file));
+    let writer = std::io::BufWriter::with_capacity(256 * 1024, HashingWriter::new(file));
     let result = codec.encode_to_writer(batch, writer).and_then(|writer| {
-        writer.finish().map_err(TransactionalParquetSink::map_io(
-            "write",
-            path.to_path_buf(),
-        ))
+        writer
+            .into_inner()
+            .map_err(|error| {
+                TransactionalParquetSink::map_io("write", path.to_path_buf())(error.into_error())
+            })?
+            .finish()
+            .map_err(TransactionalParquetSink::map_io(
+                "write",
+                path.to_path_buf(),
+            ))
     });
     if result.is_err() {
         let _ = std::fs::remove_file(path);
