@@ -70,6 +70,12 @@ be mutated through aliases. Compilation validates ports and topology and binds
 an immutable `UdfRegistrySnapshot`. `BatchExecutionPlan::execute` is
 asynchronous and accepts only `Batch` values.
 
+`BatchExecutionPlan::fork_stateless(&self) -> Option<Self>` creates an
+independent plan in constant time. Forks share the compiled graph and its
+DataFusion query templates and can execute concurrently with separate inputs
+and run state. A plan containing an external batch operator returns `None`.
+Compile a separate plan in that case.
+
 ### Engine boundary
 
 `ExpressionOperator`, `SqlOperator`, `RollingOperator`, and
@@ -97,9 +103,9 @@ through `ProviderRegistry` and lifecycle-specific factories, covered below.
 create no DataFusion session or UDF snapshot.
 `BatchExecutionPlan::requires_datafusion()` returns the classification alone.
 Ordinary DataFusion queries share a session that initializes on demand during
-the run. A query that preserves input order uses a dedicated serial session
-with the same memory pool. An admitted Arrow column projection can finish
-without a DataFusion session.
+the run. A query that preserves input order uses a dedicated serial runtime
+with the same memory pool. An admitted Arrow column projection or a matching
+query template can finish without creating a DataFusion session.
 `DataFusionConfig` keeps `parallelism_mode=Fixed` and
 `target_partitions=1` as its compatible default. Opt-in `Auto` freezes a
 whole-run external-row policy for batch graphs containing multi-input SQL, and

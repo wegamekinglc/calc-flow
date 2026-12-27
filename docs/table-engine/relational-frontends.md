@@ -57,7 +57,8 @@ target shape. Prepared caches still include mode and registration identity;
 plans are distinct across modes and stream contexts always own a fresh job.
 Repeated `Program.compile_batch` calls on the same runtime can return the
 same plan. Batch `Program.execute` delegates to `collect`, which can reuse
-the lowered document but creates a fresh plan for each call. See
+the lowered document and fork a cached stateless plan for independent
+execution. See
 [symbolic compilation](../symbolic-api.md#symbolic-compilation).
 
 For append streams, multi-alias `sql` supports the
