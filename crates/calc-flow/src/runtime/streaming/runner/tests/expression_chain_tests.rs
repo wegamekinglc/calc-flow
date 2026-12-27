@@ -440,8 +440,19 @@ fn test_managed_generated_expression_chain_keeps_physical_edges_for_large_batche
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(assert_generated_chain_ends(4, 4096));
+    runtime.block_on(assert_generated_chain_ends(4, 256));
     assert_physical_chain(&observer);
+    drop(runtime);
+    drop(observer);
+    let large_observer = Observer::start();
+    let large_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .on_thread_start(large_observer.on_thread_start())
+        .enable_all()
+        .build()
+        .unwrap();
+    large_runtime.block_on(assert_generated_chain_ends(4, 4096));
+    assert_physical_chain(&large_observer);
 }
 
 #[test]

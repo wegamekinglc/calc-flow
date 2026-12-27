@@ -4881,7 +4881,7 @@ fn admits_expression_chain_source(
     prepared: &super::progress::PreparedStreamJob,
     sources: &BTreeMap<String, SourceBinding>,
 ) -> bool {
-    const MAX_MULTI_WORKER_CHAIN_BATCH_ROWS: usize = 256;
+    const MAX_MULTI_WORKER_CHAIN_BATCH_ROWS: usize = 64;
     let [binding] = prepared.bindings.as_ref() else {
         return false;
     };
