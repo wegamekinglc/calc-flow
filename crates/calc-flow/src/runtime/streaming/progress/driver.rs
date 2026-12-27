@@ -2159,13 +2159,16 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         end_ordinals.sort();
         end_ordinals.dedup();
         let mut admission = self.admission.lock();
-        let (transitions, mut tails) = match stage_successful_drain_trace(
-            &mut admission,
+        let trace_context = DrainTraceContext {
             epoch,
             coordinate,
             fences,
+            selected: &selected,
+        };
+        let (transitions, mut tails) = match stage_successful_drain_trace(
+            &mut admission,
+            trace_context,
             trace_meta,
-            &selected,
             &end_ordinals,
         ) {
             Ok(planned) => planned,
@@ -2199,17 +2202,18 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "staging commits either the zero-clone live counters or the recorded trace records"
-)]
-fn stage_successful_drain_trace(
-    admission: &mut AdmissionState,
+#[derive(Clone, Copy)]
+struct DrainTraceContext<'a> {
     epoch: DrainEpoch,
     coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
+    fences: &'a [InboxFenceCoordinate],
+    selected: &'a [RawIngressEnvelope],
+}
+
+fn stage_successful_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
     trace_meta: DrainTraceMeta,
-    selected: &[RawIngressEnvelope],
     end_ordinals: &[BindingOrdinal],
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
@@ -2221,29 +2225,14 @@ fn stage_successful_drain_trace(
             due_timers,
         } if admission.trace.is_live() => stage_live_successful_drain_trace(
             admission,
-            epoch,
-            coordinate,
-            fences,
+            context,
             selected_items,
             due_timers,
-            selected,
             end_ordinals,
         ),
-        DrainTraceMeta::Recorded {
-            identities,
-            key_range,
-            due_timers,
-        } => stage_recorded_successful_drain_trace(
-            admission,
-            epoch,
-            coordinate,
-            fences,
-            identities,
-            key_range,
-            due_timers,
-            selected,
-            end_ordinals,
-        ),
+        DrainTraceMeta::Recorded(recorded) => {
+            stage_recorded_successful_drain_trace(admission, context, recorded, end_ordinals)
+        }
         DrainTraceMeta::Live { .. } => {
             unreachable!("live drain trace metadata only pairs with live trace mode")
         }
@@ -2306,21 +2295,20 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         error: SelectedItemError,
     ) -> Result<CommittedDrain> {
         let mut admission = self.admission.lock();
-        let (transitions, mut queued) = match stage_failed_drain_trace(
-            &mut admission,
+        let trace_context = DrainTraceContext {
             epoch,
             coordinate,
             fences,
-            trace_meta,
-            &selected,
-            &error,
-        ) {
-            Ok(planned) => planned,
-            Err((phase, trace_error)) => {
-                drop(admission);
-                return self.fatal_phase_cleanup(phase, trace_error, selected, coordinate);
-            }
+            selected: &selected,
         };
+        let (transitions, mut queued) =
+            match stage_failed_drain_trace(&mut admission, trace_context, trace_meta, &error) {
+                Ok(planned) => planned,
+                Err((phase, trace_error)) => {
+                    drop(admission);
+                    return self.fatal_phase_cleanup(phase, trace_error, selected, coordinate);
+                }
+            };
         self.next_drain_epoch
             .allocate()
             .expect("drain epoch successor was reserved before freezing admission");
@@ -3043,16 +3031,18 @@ fn ready_steps(
     steps
 }
 
+struct RecordedDrainMeta {
+    identities: Vec<ReadyItemIdentity>,
+    key_range: ReadyKeyRange,
+    due_timers: Vec<TimerIdentity>,
+}
+
 enum DrainTraceMeta {
     Live {
         selected_items: usize,
         due_timers: usize,
     },
-    Recorded {
-        identities: Vec<ReadyItemIdentity>,
-        key_range: ReadyKeyRange,
-        due_timers: Vec<TimerIdentity>,
-    },
+    Recorded(RecordedDrainMeta),
 }
 
 struct EvaluatedSteps {
@@ -3091,11 +3081,11 @@ fn build_drain_trace_meta(steps: &[ReadyStep], is_live: bool) -> DrainTraceMeta 
             ReadyStep::Raw(_) => None,
         })
         .collect::<Vec<_>>();
-    DrainTraceMeta::Recorded {
+    DrainTraceMeta::Recorded(RecordedDrainMeta {
         identities,
         key_range,
         due_timers,
-    }
+    })
 }
 
 fn evaluate_ready_steps(
@@ -3163,18 +3153,11 @@ fn evaluate_one_ready_step(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "live drain commit validates room, plans end transitions, and updates counters atomically"
-)]
 fn stage_live_successful_drain_trace(
     admission: &mut AdmissionState,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
+    context: DrainTraceContext<'_>,
     selected_items: usize,
     due_timers: usize,
-    selected: &[RawIngressEnvelope],
     end_ordinals: &[BindingOrdinal],
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
@@ -3189,19 +3172,23 @@ fn stage_live_successful_drain_trace(
             },
         ));
     }
-    let (transitions, tails) =
-        plan_end_transitions(admission, end_ordinals, coordinate, Some(epoch))
-            .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
+    let (transitions, tails) = plan_end_transitions(
+        admission,
+        end_ordinals,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
     let post_end_tail_settlements: u64 = transitions
         .iter()
         .map(|transition| u64::try_from(transition.extracted_tail.len()).unwrap_or(u64::MAX))
         .fold(0_u64, u64::saturating_add);
     let stats = LiveDrainCommitStats {
-        inbox_fences: u64::try_from(fences.len()).unwrap_or(u64::MAX),
+        inbox_fences: u64::try_from(context.fences.len()).unwrap_or(u64::MAX),
         selected_items: u64::try_from(selected_items).unwrap_or(u64::MAX),
         due_timers: u64::try_from(due_timers).unwrap_or(u64::MAX),
         gate_transitions: u64::try_from(transitions.len()).unwrap_or(u64::MAX),
-        commit_settlements: u64::try_from(selected.len()).unwrap_or(u64::MAX),
+        commit_settlements: u64::try_from(context.selected.len()).unwrap_or(u64::MAX),
         post_end_tail_settlements,
     };
     admission
@@ -3211,19 +3198,10 @@ fn stage_live_successful_drain_trace(
     Ok((transitions, tails))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "recorded drain commit preserves exact record and replay trace semantics"
-)]
 fn stage_recorded_successful_drain_trace(
     admission: &mut AdmissionState,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
-    identities: Vec<ReadyItemIdentity>,
-    key_range: ReadyKeyRange,
-    due_timers: Vec<TimerIdentity>,
-    selected: &[RawIngressEnvelope],
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
     end_ordinals: &[BindingOrdinal],
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
@@ -3232,48 +3210,46 @@ fn stage_recorded_successful_drain_trace(
     let mut trace = admission.trace.clone();
     append_drain_record(
         &mut trace,
-        epoch,
-        coordinate,
-        fences,
-        identities,
-        key_range,
-        due_timers,
+        context,
+        recorded,
         DrainEpochOutcomeRecord::Committed,
     )
     .map_err(|error| (DriverFailurePhase::ReplayRecordValidation, error))?;
-    let (transitions, tails) =
-        plan_end_transitions(admission, end_ordinals, coordinate, Some(epoch))
-            .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
-    append_end_commit_settlements(&mut trace, epoch, coordinate, &transitions, selected)
-        .map_err(|error| (DriverFailurePhase::SettlementPlanning, error))?;
+    let (transitions, tails) = plan_end_transitions(
+        admission,
+        end_ordinals,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
+    append_end_commit_settlements(
+        &mut trace,
+        context.epoch,
+        context.coordinate,
+        &transitions,
+        context.selected,
+    )
+    .map_err(|error| (DriverFailurePhase::SettlementPlanning, error))?;
     admission.trace = trace;
     Ok((transitions, tails))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "record helper maps every drain record field without duplicating the struct literal"
-)]
 fn append_drain_record(
     trace: &mut TraceController,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
-    identities: Vec<ReadyItemIdentity>,
-    key_range: ReadyKeyRange,
-    due_timers: Vec<TimerIdentity>,
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
     outcome: DrainEpochOutcomeRecord,
 ) -> Result<()> {
     let (record_ordinal, record_position) = trace.next_coordinates()?;
     trace.append(ProgressTraceRecord::Drain(DrainEpochRecord {
         trace_record_ordinal: record_ordinal,
         trace_position: record_position,
-        epoch,
-        driver_clock: coordinate,
-        inbox_fences: fences.to_owned(),
-        selected_items_in_ready_order: identities,
-        selected_key_range: key_range,
-        due_timers_in_ready_order: due_timers,
+        epoch: context.epoch,
+        driver_clock: context.coordinate,
+        inbox_fences: context.fences.to_owned(),
+        selected_items_in_ready_order: recorded.identities,
+        selected_key_range: recorded.key_range,
+        due_timers_in_ready_order: recorded.due_timers,
         outcome,
     }))
 }
@@ -3428,17 +3404,10 @@ fn append_end_commit_settlements(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "failed drain staging dispatches live counter updates or recorded trace validation"
-)]
 fn stage_failed_drain_trace(
     admission: &mut AdmissionState,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
+    context: DrainTraceContext<'_>,
     trace_meta: DrainTraceMeta,
-    selected: &[RawIngressEnvelope],
     error: &SelectedItemError,
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
@@ -3448,23 +3417,12 @@ fn stage_failed_drain_trace(
         DrainTraceMeta::Live {
             selected_items,
             due_timers,
-        } if admission.trace.is_live() => stage_live_failed_drain_trace(
-            admission,
-            epoch,
-            coordinate,
-            fences,
-            selected_items,
-            due_timers,
-            selected,
-        ),
-        DrainTraceMeta::Recorded {
-            identities,
-            key_range,
-            due_timers,
-        } => stage_recorded_failed_drain_trace(
-            admission, epoch, coordinate, fences, identities, key_range, due_timers, selected,
-            error,
-        ),
+        } if admission.trace.is_live() => {
+            stage_live_failed_drain_trace(admission, context, selected_items, due_timers)
+        }
+        DrainTraceMeta::Recorded(recorded) => {
+            stage_recorded_failed_drain_trace(admission, context, recorded, error)
+        }
         DrainTraceMeta::Live { .. } => {
             unreachable!("live drain trace metadata only pairs with live trace mode")
         }
@@ -3473,12 +3431,9 @@ fn stage_failed_drain_trace(
 
 fn stage_live_failed_drain_trace(
     admission: &mut AdmissionState,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
+    context: DrainTraceContext<'_>,
     selected_items: usize,
     due_timers: usize,
-    selected: &[RawIngressEnvelope],
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
     (DriverFailurePhase, CalcFlowError),
@@ -3498,8 +3453,8 @@ fn stage_live_failed_drain_trace(
         &ordinals,
         AdmissionGateState::ClosedFatal,
         TerminalTransitionCause::Fatal,
-        coordinate,
-        Some(epoch),
+        context.coordinate,
+        Some(context.epoch),
     )
     .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
     let fatal_settlements: u64 = transitions
@@ -3507,11 +3462,11 @@ fn stage_live_failed_drain_trace(
         .map(|transition| u64::try_from(transition.extracted_tail.len()).unwrap_or(u64::MAX))
         .fold(0_u64, u64::saturating_add);
     let stats = LiveDrainFailureStats {
-        inbox_fences: u64::try_from(fences.len()).unwrap_or(u64::MAX),
+        inbox_fences: u64::try_from(context.fences.len()).unwrap_or(u64::MAX),
         selected_items: u64::try_from(selected_items).unwrap_or(u64::MAX),
         due_timers: u64::try_from(due_timers).unwrap_or(u64::MAX),
         gate_transitions: u64::try_from(transitions.len()).unwrap_or(u64::MAX),
-        transaction_error_settlements: u64::try_from(selected.len()).unwrap_or(u64::MAX),
+        transaction_error_settlements: u64::try_from(context.selected.len()).unwrap_or(u64::MAX),
         fatal_settlements,
     };
     admission
@@ -3521,19 +3476,10 @@ fn stage_live_failed_drain_trace(
     Ok((transitions, queued))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "recorded failed drain preserves exact record and replay trace semantics"
-)]
 fn stage_recorded_failed_drain_trace(
     admission: &mut AdmissionState,
-    epoch: DrainEpoch,
-    coordinate: DriverClockCoordinate,
-    fences: &[InboxFenceCoordinate],
-    identities: Vec<ReadyItemIdentity>,
-    key_range: ReadyKeyRange,
-    due_timers: Vec<TimerIdentity>,
-    selected: &[RawIngressEnvelope],
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
     error: &SelectedItemError,
 ) -> std::result::Result<
     (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
@@ -3542,12 +3488,8 @@ fn stage_recorded_failed_drain_trace(
     let mut trace = admission.trace.clone();
     append_drain_record(
         &mut trace,
-        epoch,
-        coordinate,
-        fences,
-        identities,
-        key_range,
-        due_timers,
+        context,
+        recorded,
         DrainEpochOutcomeRecord::SelectedItemFailed {
             first_error_key: error.first_error_key,
             path: error.failure.path.to_string(),
@@ -3561,12 +3503,19 @@ fn stage_recorded_failed_drain_trace(
         &ordinals,
         AdmissionGateState::ClosedFatal,
         TerminalTransitionCause::Fatal,
-        coordinate,
-        Some(epoch),
+        context.coordinate,
+        Some(context.epoch),
     )
     .map_err(|transition_error| (DriverFailurePhase::GateClosePlanning, transition_error))?;
-    append_failed_drain_settlements(&mut trace, epoch, coordinate, &transitions, selected, error)
-        .map_err(|trace_error| (DriverFailurePhase::SettlementPlanning, trace_error))?;
+    append_failed_drain_settlements(
+        &mut trace,
+        context.epoch,
+        context.coordinate,
+        &transitions,
+        context.selected,
+        error,
+    )
+    .map_err(|trace_error| (DriverFailurePhase::SettlementPlanning, trace_error))?;
     admission.trace = trace;
     Ok((transitions, queued))
 }
@@ -4964,11 +4913,13 @@ fn commit_single_live_success_counters(
     advance_single_live_fences(admission, epoch, ordinal, inbox);
     let committed = install_single_live_upstream(
         admission,
-        ordinal,
+        SingleLiveAdmissionIds {
+            ordinal,
+            attempt,
+            receipt,
+            inbox,
+        },
         binding,
-        attempt,
-        receipt,
-        inbox,
         upstream_position,
         build_receipt,
     );
@@ -5268,23 +5219,24 @@ fn build_single_live_fences(
         .collect()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single-event live upstream install moves position when no receipt is needed"
-)]
-fn install_single_live_upstream(
-    admission: &mut AdmissionState,
+#[derive(Clone, Copy)]
+struct SingleLiveAdmissionIds {
     ordinal: BindingOrdinal,
-    binding: &BindingIdentity,
     attempt: AdmissionAttemptOrdinal,
     receipt: ReceiptSequence,
     inbox: InboxSequence,
+}
+
+fn install_single_live_upstream(
+    admission: &mut AdmissionState,
+    ids: SingleLiveAdmissionIds,
+    binding: &BindingIdentity,
     upstream_position: RawUpstreamPosition,
     build_receipt: bool,
 ) -> Option<CommittedRawInput> {
     let binding_state = admission
         .bindings
-        .get_mut(&ordinal)
+        .get_mut(&ids.ordinal)
         .expect("binding exists");
     if !build_receipt {
         binding_state.last_committed_upstream = Some(upstream_position);
@@ -5293,10 +5245,10 @@ fn install_single_live_upstream(
     binding_state.last_committed_upstream = Some(upstream_position.clone());
     let accepted_identity = AcceptedEnvelopeIdentity {
         binding: binding.clone(),
-        binding_ordinal: ordinal,
-        admission_attempt: attempt,
-        receipt_sequence: receipt,
-        inbox_sequence: inbox,
+        binding_ordinal: ids.ordinal,
+        admission_attempt: ids.attempt,
+        receipt_sequence: ids.receipt,
+        inbox_sequence: ids.inbox,
         upstream_position: upstream_position.clone(),
     };
     Some(CommittedRawInput {

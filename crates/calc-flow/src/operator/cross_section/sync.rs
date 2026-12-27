@@ -111,6 +111,38 @@ impl SyncCrossSectionOperator {
             && self.inner.state.groups.is_empty()
     }
 
+    fn checked_admitted_charge(
+        &self,
+        incoming: &RecordBatch,
+        node_id: &str,
+    ) -> Result<Option<StateCharge>> {
+        let Some(incoming_charge) =
+            bounded_pending_columnar_charge(incoming, &self.inner.compiled, node_id)?
+        else {
+            return Ok(None);
+        };
+        let Ok(charge) = self
+            .inner
+            .state
+            .charge
+            .checked_add(incoming_charge, node_id)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .inner
+            .state_budget
+            .allows(charge.rows, charge.bytes)
+            .then_some(charge))
+    }
+
+    fn join_or_init_columnar(&self, incoming: RecordBatch) -> Option<RecordBatch> {
+        match &self.inner.state.pending_columnar {
+            Some(pending) => columnar::join_advancing(pending, &incoming, &self.inner.compiled),
+            None => Some(incoming),
+        }
+    }
+
     fn try_stage_columnar(
         &self,
         batch: &Batch,
@@ -123,37 +155,12 @@ impl SyncCrossSectionOperator {
         ) else {
             return Ok(None);
         };
-        let Some(incoming_charge) = bounded_pending_columnar_charge(
-            &incoming,
-            &self.inner.compiled,
-            context.operator_id(),
-        )?
-        else {
+        let Some(charge) = self.checked_admitted_charge(&incoming, context.operator_id())? else {
             return Ok(None);
         };
-        let Ok(charge) = self
-            .inner
-            .state
-            .charge
-            .checked_add(incoming_charge, context.operator_id())
-        else {
-            return Ok(None);
-        };
-        if !self.inner.state_budget.allows(charge.rows, charge.bytes) {
-            return Ok(None);
-        }
-        let record = match &self.inner.state.pending_columnar {
-            Some(pending) => {
-                let Some(joined) =
-                    columnar::join_advancing(pending, &incoming, &self.inner.compiled)
-                else {
-                    return Ok(None);
-                };
-                joined
-            }
-            None => incoming,
-        };
-        Ok(Some((record, charge)))
+        Ok(self
+            .join_or_init_columnar(incoming)
+            .map(|record| (record, charge)))
     }
 
     fn try_buffer_columnar(&mut self, batch: &Batch, context: &SyncContext<'_>) -> Result<bool> {
@@ -267,6 +274,31 @@ impl SyncCrossSectionOperator {
         self.emit_record(&record, context, out)
     }
 
+    fn emit_columnar_partial(
+        &mut self,
+        input: &RecordBatch,
+        closed: usize,
+        context: &SyncContext<'_>,
+        out: &mut Emitter,
+    ) -> Result<bool> {
+        let Some(tail) = columnar::compact_last_group(
+            input,
+            closed,
+            &self.inner.compiled,
+            context.operator_id(),
+        )?
+        else {
+            return Ok(false);
+        };
+        let charge =
+            bounded_pending_columnar_charge(&tail, &self.inner.compiled, context.operator_id())?
+                .expect("a compacted columnar group has bounded state");
+        self.emit_columnar(&input.slice(0, closed), context, out)?;
+        self.inner.state.pending_columnar = Some(tail);
+        self.inner.state.charge = charge;
+        Ok(true)
+    }
+
     fn emit_columnar_prefix(
         &mut self,
         input: &RecordBatch,
@@ -284,22 +316,7 @@ impl SyncCrossSectionOperator {
             self.inner.state.charge = StateCharge::default();
             return Ok(true);
         }
-        let Some(tail) = columnar::compact_last_group(
-            input,
-            closed,
-            &self.inner.compiled,
-            context.operator_id(),
-        )?
-        else {
-            return Ok(false);
-        };
-        let charge =
-            bounded_pending_columnar_charge(&tail, &self.inner.compiled, context.operator_id())?
-                .expect("a compacted columnar group has bounded state");
-        self.emit_columnar(&input.slice(0, closed), context, out)?;
-        self.inner.state.pending_columnar = Some(tail);
-        self.inner.state.charge = charge;
-        Ok(true)
+        self.emit_columnar_partial(input, closed, context, out)
     }
 
     fn emit_groups(
