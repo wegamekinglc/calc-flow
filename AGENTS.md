@@ -218,7 +218,8 @@ dashes span the full column width, including cell spaces.
 - `BatchExecutionPlan::execute` returns `RunResult` with named outputs, node
   timings, DataFusion query metrics, and metadata. Ordinary queries share a
   lazy run-scoped session. Queries that preserve input order use dedicated
-  serial sessions. Schema-proven column projections can reuse Arrow arrays and
+  serial runtimes. Eligible query templates can skip session creation.
+  Schema-proven column projections can reuse Arrow arrays and
   contribute node timings directly.
 - `UdfRegistry` owns trusted native implementations.
   `UdfRegistrySnapshot` is captured at compile time; configurations contain
@@ -271,8 +272,10 @@ statements, multiple statements, and table backend selectors.
   `sql_snapshot_state_budget` covers latest relations or pending cuts,
   candidates, and checkpoint captures.
 - `compute` and `collect` return Arrow tables using logical declaration names.
-  Each convenience call owns a fresh batch plan. Async calls capture mappings
-  and Batch references at entry; Arrow buffers remain shared and read-only.
+  Each call binds its own inputs and runs independently. The runtime can
+  fork a cached stateless batch plan without touching explicit plans.
+  Async calls capture mappings and Batch references at entry. Arrow buffers
+  remain shared and read-only.
   Internal schema normalization preserves caller metadata and `Batch.metadata`.
 - `TableExpr.stream` and `Program.stream` translate logical bindings and own
   one native job through `async with` and `async for`. Results are Arrow tables

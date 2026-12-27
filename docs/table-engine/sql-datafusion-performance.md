@@ -7,6 +7,14 @@ default configuration uses one fixed partition. Applications can opt into
 conservative auto parallelism and independently control SQL rolling rewrites
 and diagnostic collection.
 
+DataFusion query templates belong to the compiled batch graph. Stateless
+forks of that graph share its templates, including forks used by Python
+`compute` and table `collect`. Each execution binds the current rows. With
+one input partition, an eligible template hit can skip session creation.
+See [the Python API](python-api.md#reusable-programs-and-collection) for
+query eligibility and [symbolic compiler design](../symbolic-design.md#compile-cache-and-inspection)
+for runtime cache keys and invalidation.
+
 For direct multi-input joins with one input partition, a fragmented
 table shares its original batch list until DataFusion requests a scan.
 The scan takes references only to requested columns and keeps each
@@ -152,6 +160,7 @@ parallelism to that effective count, so registering an input table as one
 The effective partition decision described above (fixed mode or the opted-in
 `auto` policy) is therefore the SQL parallelism control; splitting the input
 into extra table partitions does not add parallelism for this workload.
+Partition-preserving DAG envelopes are disabled.
 
 ## Telemetry
 
@@ -456,6 +465,16 @@ a complete matching window with consecutive offsets can be copied in order
 when it fits in the current output batch. Partial windows, gaps and ties
 keep the per-offset checks.
 
+## Shared sorting for SQL windows
+
+Independent stacked windows can share a sort when their `PARTITION BY`
+expressions match and the outer `ORDER BY` extends the inner ordering.
+For example, sorting by `ts, seq` within each partition also satisfies
+`ORDER BY ts`. The optimizer can evaluate the more specific ordering first.
+It preserves the original order of evaluation when the outer window reads
+an inner window's result or when the sort directions disagree.
+This optimization is independent of `enable_rolling_rewrite`.
+
 ## Rolling rewrite boundary
 
 The bounded rewrite accepts bounded `ROWS ... PRECEDING AND CURRENT ROW` windows
@@ -517,11 +536,3 @@ Rollback in this order:
    spill, or skew regressions.
 3. Set `collect_diagnostics=false` only to remove observational overhead; this
    does not change query results or physical planning.
-
-DataFusion query templates are private to one compiled plan and are not shared
-across plans; each convenience `compute` or `collect` call still compiles a
-fresh plan. Partition-preserving DAG envelopes are not enabled. Python's
-symbolic runtime compile cache is a separate mechanism; see
-[symbolic compiler design](../symbolic-design.md#compile-cache-and-inspection)
-and [the Python API](python-api.md#reusable-programs-and-collection) for template
-eligibility.

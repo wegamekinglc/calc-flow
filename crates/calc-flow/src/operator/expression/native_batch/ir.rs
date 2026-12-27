@@ -27,6 +27,17 @@ pub(crate) enum CmpOp {
     GtEq,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FloatMathUnary {
+    Ceil,
+    Floor,
+    Round,
+    Acos,
+    Acosh,
+    Asin,
+    Asinh,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum FloatExpr {
     Col(usize),
@@ -46,6 +57,14 @@ pub(crate) enum FloatExpr {
     GuardedSqrt(Box<Self>),
     Ln(Box<Self>),
     Exp(Box<Self>),
+    MathUnary {
+        op: FloatMathUnary,
+        arg: Box<Self>,
+    },
+    Power {
+        base: Box<Self>,
+        exp: Box<Self>,
+    },
     Binary {
         op: BinArith,
         left: Box<Self>,
@@ -211,6 +230,7 @@ pub(crate) enum BoolExpr {
         target: NullCheckTarget,
         negated: bool,
     },
+    IsNan(Box<FloatExpr>),
     InList {
         list: InListKind,
         negated: bool,
@@ -243,11 +263,21 @@ pub(crate) struct BoundNativeExpr {
     pub(crate) schema: SchemaRef,
 }
 
+fn math_unary_is_heavy(op: FloatMathUnary) -> bool {
+    matches!(
+        op,
+        FloatMathUnary::Acos | FloatMathUnary::Acosh | FloatMathUnary::Asin | FloatMathUnary::Asinh
+    )
+}
+
 pub(crate) fn float_has_heavy_op(expr: &FloatExpr) -> bool {
     match expr {
-        FloatExpr::Sqrt(_) | FloatExpr::GuardedSqrt(_) | FloatExpr::Ln(_) | FloatExpr::Exp(_) => {
-            true
-        }
+        FloatExpr::Sqrt(_)
+        | FloatExpr::GuardedSqrt(_)
+        | FloatExpr::Ln(_)
+        | FloatExpr::Exp(_)
+        | FloatExpr::Power { .. } => true,
+        FloatExpr::MathUnary { op, arg } => math_unary_is_heavy(*op) || float_has_heavy_op(arg),
         FloatExpr::Neg(e) | FloatExpr::Abs(e) => float_has_heavy_op(e),
         FloatExpr::Binary { left, right, .. } => {
             float_has_heavy_op(left) || float_has_heavy_op(right)

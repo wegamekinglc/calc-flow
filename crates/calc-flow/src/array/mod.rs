@@ -64,6 +64,7 @@ pub use provider::{
 pub(crate) use provider::{
     NativeCheckpointRecord, NativeIoCompletion, NativeSequenceFailure, NativeSequenceInventory,
     NativeStreamOperator, into_native_sequence, is_native_sequence_operator,
+    is_stateless_native_operator, process_stateless_native_operator,
 };
 pub use reduction::{Reduction, ReductionOptions, max, mean, min, reduce, sum};
 pub use rolling::{EwmaOptions, ewma};

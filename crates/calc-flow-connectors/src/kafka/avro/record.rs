@@ -567,20 +567,24 @@ impl AvroColBuilder {
         }
     }
 
-    fn push(&mut self, value: Datum<'_>) -> DecodeResult<()> {
-        if matches!(value, Datum::Null) {
-            self.push_null();
-            return Ok(());
-        }
+    fn push_numeric(&mut self, value: Datum<'_>) -> DecodeResult<()> {
         match (self, value) {
-            (Self::Bool(b), Datum::Bool(v)) => b.append_value(v),
             (Self::Int32(b), Datum::Int(v)) => b.append_value(v),
             (Self::Int64(b), Datum::Long(v)) => b.append_value(v),
             (Self::Int64(b), Datum::Int(v)) => b.append_value(i64::from(v)),
             (Self::Float32(b), Datum::Float(v)) => b.append_value(v),
             (Self::Float64(b), Datum::Double(v)) => b.append_value(v),
-            (Self::Utf8(b), Datum::String(v)) => b.append_value(v),
             _ => return Err("incompatible Avro datum for Arrow builder"),
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, value: Datum<'_>) -> DecodeResult<()> {
+        match (self, value) {
+            (builder, Datum::Null) => builder.push_null(),
+            (Self::Bool(b), Datum::Bool(v)) => b.append_value(v),
+            (Self::Utf8(b), Datum::String(v)) => b.append_value(v),
+            (builder, other) => return builder.push_numeric(other),
         }
         Ok(())
     }

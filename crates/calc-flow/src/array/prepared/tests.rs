@@ -573,3 +573,65 @@ fn unary_float64_reuses_last_use_buffer_in_place() {
     let actual = plan.run(&[&input]).unwrap();
     assert_eq!(actual[0].as_arrow().as_ref(), expected.as_arrow().as_ref());
 }
+
+#[test]
+fn fused_float64_graph_matches_stepwise_and_obeys_allocation_limits() {
+    let values = [
+        -3.5,
+        -0.0,
+        0.0,
+        1.25,
+        4.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let len = 512;
+    let x_vec: Vec<f64> = values.iter().copied().cycle().take(len).collect();
+    let y_vec: Vec<f64> = values.iter().copied().cycle().skip(2).take(len).collect();
+    let x = NativeArray::from_f64(x_vec, vec![len], None).unwrap();
+    let y = NativeArray::from_f64(y_vec, vec![len], None).unwrap();
+    let doc = r#"{
+      "inputs": [
+        {"name":"x","dtype":"float64","shape":[null]},
+        {"name":"y","dtype":"float64","shape":[null]}
+      ],
+      "nodes": [
+        {"op":"literal","inputs":[],"dtype":"float64","value":1.0},
+        {"op":"literal","inputs":[],"dtype":"float64","value":2.0},
+        {"op":"multiply","inputs":[{"node":0,"port":0},{"node":0,"port":0}]},
+        {"op":"add","inputs":[{"node":4,"port":0},{"node":2,"port":0}]},
+        {"op":"pow","inputs":[{"node":5,"port":0},{"node":3,"port":0}]},
+        {"op":"abs","inputs":[{"node":1,"port":0}]},
+        {"op":"add","inputs":[{"node":7,"port":0},{"node":2,"port":0}]},
+        {"op":"divide","inputs":[{"node":6,"port":0},{"node":8,"port":0}]}
+      ],
+      "outputs": [{"node":9,"port":0}]
+    }"#;
+    let vector_bytes = len * size_of::<f64>() + size_of::<usize>();
+    let too_tight = PreparedPlan::from_json(
+        doc,
+        ArrayExecutionOptions::default().with_max_allocation_bytes(vector_bytes - 1),
+    )
+    .unwrap();
+    assert!(too_tight.run(&[&x, &y]).is_err());
+
+    let exact_fit = PreparedPlan::from_json(
+        doc,
+        ArrayExecutionOptions::default().with_max_allocation_bytes(vector_bytes),
+    )
+    .unwrap();
+    assert!(exact_fit.fused.is_some());
+    let actual = exact_fit.run(&[&x, &y]).unwrap();
+
+    let limits = ArrayExecutionOptions::default();
+    let one = NativeArray::from_f64(vec![1.0], vec![], None).unwrap();
+    let two = NativeArray::from_f64(vec![2.0], vec![], None).unwrap();
+    let t1 = crate::array::multiply(x.view(), x.view(), &limits).unwrap();
+    let t2 = crate::array::add(t1.view(), one.view(), &limits).unwrap();
+    let t3 = crate::array::pow(t2.view(), two.view(), &limits).unwrap();
+    let t4 = crate::array::abs(y.view(), &limits).unwrap();
+    let t5 = crate::array::add(t4.view(), one.view(), &limits).unwrap();
+    let expected = crate::array::divide(t3.view(), t5.view(), &limits).unwrap();
+    assert_eq!(actual[0].as_arrow().as_ref(), expected.as_arrow().as_ref());
+}

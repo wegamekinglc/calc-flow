@@ -866,18 +866,13 @@ async fn persist_operators(
                     .await?
             }
             None => {
-                persist_opaque_operator(
-                    store,
-                    job,
-                    batch,
-                    opaque_ctx,
+                let op = OpaqueOperatorInput {
                     node_id,
                     snapshot,
-                    epoch,
                     progress,
                     output_frontier,
-                )
-                .await?
+                };
+                persist_opaque_operator(store, job, batch, opaque_ctx, epoch, op).await?
             }
         };
         operators.insert(node_id.clone(), operator);
@@ -885,23 +880,23 @@ async fn persist_operators(
     Ok((operators, rolling_pages))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "opaque operator staging keeps carry-forward, batch staging, and progress together"
-)]
+struct OpaqueOperatorInput<'a> {
+    node_id: &'a str,
+    snapshot: &'a OperatorStateSnapshot,
+    progress: BTreeMap<String, crate::OperatorIngressManifestEntry>,
+    output_frontier: Option<EventTime>,
+}
+
 async fn persist_opaque_operator(
     store: &V4Store,
     job: &StreamJobContext,
     batch: &mut EpochEncodedBatch,
     opaque_ctx: &mut EpochOpaqueContext<'_>,
-    node_id: &str,
-    snapshot: &OperatorStateSnapshot,
     epoch: u64,
-    progress: BTreeMap<String, crate::OperatorIngressManifestEntry>,
-    output_frontier: Option<EventTime>,
+    op: OpaqueOperatorInput<'_>,
 ) -> Result<OperatorV4> {
     let (_owner, inline_metadata, state_fingerprint, blocks) =
-        V4OpaqueAdapter::from_snapshot(node_id, snapshot).into_parts();
+        V4OpaqueAdapter::from_snapshot(op.node_id, op.snapshot).into_parts();
     let mut handles = Vec::with_capacity(blocks.len());
     let mut dirty = Vec::new();
     for block in blocks {
@@ -912,10 +907,11 @@ async fn persist_opaque_operator(
         }
     }
     if !dirty.is_empty() {
-        let encoded = encode_objects(job, node_id, dirty, store.root().to_owned(), epoch).await?;
+        let encoded =
+            encode_objects(job, op.node_id, dirty, store.root().to_owned(), epoch).await?;
         handles.extend(batch.stage_opaque_handles(encoded));
     }
-    opaque_ctx.record_next(node_id, &handles);
+    opaque_ctx.record_next(op.node_id, &handles);
     let mut operator = V4OpaqueAdapter::build_operator(handles, state_fingerprint, inline_metadata);
     if let OperatorV4::Opaque {
         progress: current,
@@ -923,8 +919,8 @@ async fn persist_opaque_operator(
         ..
     } = &mut operator
     {
-        *current = progress;
-        *frontier = output_frontier;
+        *current = op.progress;
+        *frontier = op.output_frontier;
     }
     Ok(operator)
 }

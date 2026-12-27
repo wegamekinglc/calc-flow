@@ -6,9 +6,9 @@
 
 ## 为什么此前的 SMA 优化没有覆盖 ALL_TRUE
 
-[`ts.all_true`](../../../../python/calc_flow/symbolic/ops.py#L818) 把 NaN 和空值视为缺失，将真假转换为可空的 Int64 指示值，比较窗口内真值之和与有效值个数。两边都受最小有效样本数限制。比如窗口为 `[1, null, 2]` 时真值和与有效值个数均为 2。对全空窗口，默认最小样本数为 1，结果为空。用窗口长度代替有效值个数会改变这两种结果。`any_true` 检查和是否大于零。`count_positive` 求正数指示值之和。
+[`ts.all_true`](https://github.com/wegamekinglc/calc-flow/blob/b540630fc86ea4678fd28827faff4478d5d0b7a5/python/calc_flow/symbolic/ops.py#L818) 把 NaN 和空值视为缺失，将真假转换为可空的 Int64 指示值，比较窗口内真值之和与有效值个数。两边都受最小有效样本数限制。比如窗口为 `[1, null, 2]` 时真值和与有效值个数均为 2。对全空窗口，默认最小样本数为 1，结果为空。用窗口长度代替有效值个数会改变这两种结果。`any_true` 检查和是否大于零。`count_positive` 求正数指示值之和。
 
-此前的[周期窗口](../../../../crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs#L41)使用 Float64 数值状态和输出。报告每批 64 个实体各 100 行，6,400 行远低于两路所需的 262,144 行。单独把批次放大到这一门槛也无法改变整数求和及计数的类型。两种批量的实测派发均为零。线程列表示 Tokio 工作线程配置，不能将版本间差异解读为增加线程带来的加速。
+此前的[周期窗口](https://github.com/wegamekinglc/calc-flow/blob/847f6f2dfc5671222fa1adcac8793aa0537f0bc1/crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs#L41)使用 Float64 数值状态和输出。报告每批 64 个实体各 100 行，6,400 行远低于两路所需的 262,144 行。单独把批次放大到这一门槛也无法改变整数求和及计数的类型。两种批量的实测派发均为零。线程列表示 Tokio 工作线程配置，不能将版本间差异解读为增加线程带来的加速。
 
 [本次实现](../../../../crates/calc-flow/src/operator/rolling/kernel/signed_rows.rs)针对同一列、同一行窗口的有符号整数求和及可选计数。每批一次性取得被访问实体的可写状态。窗口满后，有效样本换入换出保持有效个数，使用经过溢出检查的宽整数更新精确和，同时复用 SMA 的补偿累加逻辑。预热、涉及缺失值的替换和周期重建沿用通用更新。其他输出组合、时间窗口和实体过于稀疏的批次继续由已有路径处理。未改变公共 API、调度阈值和检查点格式。
 
@@ -72,6 +72,6 @@ CPU 为进程消耗时间中位数，平均使用核数取每次进程 CPU 时�
 
 ## 环境与复现
 
-基线 `847f6f2d`，候选 `b540630f`。扩展均使用相同的系统分配器和 release 配置。复用基线构建用时 5 分 32 秒，候选增量构建 2 分 57 秒。正式计时使用 [engine_stream 的普通模式](../../../../benchmarks/engine_stream.py#L722)，开启托管检查点，周期为 24 小时。每个样本都核对了计时期间没有完成检查点。上文的恢复验证单独进行。[每次计时](../../../../benchmarks/engine_stream.py#L568)从所有源就绪后开始，覆盖输入投递、收集和拼接完整 Arrow 输出。输入和参考的构建、编译及输出校验在每个样本的计时区间外。包含预检、夹具、预热、正式样本、校验、汇总和进程退出的预算实际消耗约 38 秒。
+基线 `847f6f2d`，候选 `b540630f`。扩展均使用相同的系统分配器和 release 配置。复用基线构建用时 5 分 32 秒，候选增量构建 2 分 57 秒。正式计时使用 [engine_stream 的普通模式](https://github.com/wegamekinglc/calc-flow/blob/b540630fc86ea4678fd28827faff4478d5d0b7a5/benchmarks/engine_stream.py#L722)，开启托管检查点，周期为 24 小时。每个样本都核对了计时期间没有完成检查点。上文的恢复验证单独进行。[每次计时](https://github.com/wegamekinglc/calc-flow/blob/b540630fc86ea4678fd28827faff4478d5d0b7a5/benchmarks/engine_stream.py#L568)从所有源就绪后开始，覆盖输入投递、收集和拼接完整 Arrow 输出。输入和参考的构建、编译及输出校验在每个样本的计时区间外。包含预检、夹具、预热、正式样本、校验、汇总和进程退出的预算实际消耗约 38 秒。
 
 [复现步骤](verification.md)列出环境、构建、测试、计时及原始样本复算方式。保留了[全部 220 条记录](samples.csv)、[未舍入的汇总](summary.csv)、[执行记录和二进制摘要](measurement.txt)及[编译负载采样](load.csv)。

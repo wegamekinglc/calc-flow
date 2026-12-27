@@ -170,9 +170,10 @@ share the process default `Runtime` and its cache. An explicit runtime keeps
 its own registrations and cache. For table calculations, the entry point
 determines what can be reused.
 
-- `compute` and `collect` can reuse the lowered project document and binding
-  names. Each call creates a fresh batch plan and leaves explicitly compiled
-  plans and their state untouched.
+- Table `compute` and `collect` can reuse the lowered project document and
+  binding names. For eligible graphs the runtime also
+  [forks a cached plan](symbolic-design.md#compile-cache-and-inspection).
+  Each call runs independently and leaves explicitly compiled plans untouched.
 - `Program.compile_batch` returns the cached plan for a matching key.
 - `Program.compile_stream` caches immutable project JSON after successful
   native compilation. Each call returns a fresh plan because a

@@ -621,9 +621,7 @@ impl PostgresCdcSource {
         Ok(())
     }
 
-    fn decode_relation(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
-        let relation = Arc::new(decoder.relation()?);
-        decoder.finish()?;
+    fn validate_relation_metadata(&self, relation: &Relation) -> Result<()> {
         if self.relation_id != Some(relation.id) || relation.name != self.config.table {
             return Err(cdc_error(
                 "schema",
@@ -633,16 +631,27 @@ impl PostgresCdcSource {
                 ),
             ));
         }
-        validate_relation_schema(&self.config, &relation)?;
         if self.config.require_before && relation.replica_identity != b'f' {
             return Err(cdc_error(
                 "replica_identity",
                 "require_before needs REPLICA IDENTITY FULL",
             ));
         }
-        if let Some(previous) = self.relations.get(&relation.id)
-            && previous.as_ref() != relation.as_ref()
-        {
+        Ok(())
+    }
+
+    fn relation_changed(&self, relation: &Relation) -> bool {
+        self.relations
+            .get(&relation.id)
+            .is_some_and(|previous| previous.as_ref() != relation)
+    }
+
+    fn decode_relation(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
+        let relation = Arc::new(decoder.relation()?);
+        decoder.finish()?;
+        self.validate_relation_metadata(&relation)?;
+        validate_relation_schema(&self.config, &relation)?;
+        if self.relation_changed(&relation) {
             return Err(cdc_error(
                 "schema",
                 "relation schema changed while the CDC source was running",
@@ -672,21 +681,36 @@ impl PostgresCdcSource {
         })
     }
 
+    fn parse_update_old_tuple<'a>(
+        decoder: &mut Decoder<'a>,
+        width: usize,
+    ) -> Result<OldUpdateTuple<'a>> {
+        let old_kind = decoder.byte()?;
+        if old_kind == b'N' {
+            return Ok(OldUpdateTuple {
+                old: None,
+                new_tag: b'N',
+            });
+        }
+        if !matches!(old_kind, b'K' | b'O') {
+            return Err(cdc_error(
+                "decode",
+                format!("invalid update tuple tag {old_kind:#x}"),
+            ));
+        }
+        let tuple = decoder.tuple(width)?;
+        let new_tag = decoder.byte()?;
+        Ok(OldUpdateTuple {
+            old: Some((old_kind, tuple)),
+            new_tag,
+        })
+    }
+
     fn parse_update_tuples<'a>(
         decoder: &mut Decoder<'a>,
         width: usize,
     ) -> Result<UpdateTuples<'a>> {
-        let old_kind = decoder.byte()?;
-        let (old, new_tag) = match old_kind {
-            b'K' | b'O' => (Some((old_kind, decoder.tuple(width)?)), decoder.byte()?),
-            b'N' => (None, b'N'),
-            other => {
-                return Err(cdc_error(
-                    "decode",
-                    format!("invalid update tuple tag {other:#x}"),
-                ));
-            }
-        };
+        let OldUpdateTuple { old, new_tag } = Self::parse_update_old_tuple(decoder, width)?;
         if new_tag != b'N' {
             return Err(cdc_error("decode", "update is missing its new tuple"));
         }
@@ -1706,6 +1730,11 @@ fn validate_relation_schema(config: &PostgresSourceConfig, relation: &Relation) 
     Ok(())
 }
 
+struct OldUpdateTuple<'a> {
+    old: Option<(u8, Vec<RawTupleValue<'a>>)>,
+    new_tag: u8,
+}
+
 struct UpdateTuples<'a> {
     old: Option<(u8, Vec<RawTupleValue<'a>>)>,
     new: Vec<RawTupleValue<'a>>,
@@ -2581,24 +2610,26 @@ fn cdc_timestamp_array(values: &[Option<CellRef<'_>>], with_tz: bool) -> Result<
     }
 }
 
+fn parse_cdc_uuid_cell(cell: Option<CellRef<'_>>) -> Result<Option<[u8; 16]>> {
+    match cell {
+        None => Ok(None),
+        Some(CellRef::Text(bytes)) => {
+            let uuid = uuid::Uuid::parse_str(borrow_utf8(bytes)?)
+                .map_err(|_| cdc_error("decode", "invalid UUID tuple value"))?;
+            Ok(Some(*uuid.as_bytes()))
+        }
+        Some(CellRef::Binary(bytes)) => fixed_be::<16>(bytes, "uuid").map(Some),
+    }
+}
+
 fn cdc_uuid_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
     let mut builder = FixedSizeBinaryBuilder::with_capacity(values.len(), 16);
-    for cell in values {
-        match cell {
+    for &cell in values {
+        match parse_cdc_uuid_cell(cell)? {
             None => builder.append_null(),
-            Some(CellRef::Text(bytes)) => {
-                let uuid = uuid::Uuid::parse_str(borrow_utf8(bytes)?)
-                    .map_err(|_| cdc_error("decode", "invalid UUID tuple value"))?;
-                builder
-                    .append_value(uuid.as_bytes())
-                    .map_err(|error| cdc_error("batch", error.to_string()))?;
-            }
-            Some(CellRef::Binary(bytes)) => {
-                let raw = fixed_be::<16>(bytes, "uuid")?;
-                builder
-                    .append_value(raw)
-                    .map_err(|error| cdc_error("batch", error.to_string()))?;
-            }
+            Some(raw) => builder
+                .append_value(raw)
+                .map_err(|error| cdc_error("batch", error.to_string()))?,
         }
     }
     Ok(Arc::new(builder.finish()))

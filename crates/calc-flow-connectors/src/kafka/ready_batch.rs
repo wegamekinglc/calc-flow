@@ -1266,6 +1266,52 @@ impl ReadyBatching {
     }
 }
 
+fn match_or_select_avro_writer(
+    selected: &mut Option<(u32, Arc<AvroWriter>)>,
+    avro: &super::avro::Source,
+    schema_id: u32,
+) -> bool {
+    match selected {
+        None => match avro.cached_writer(schema_id) {
+            Some(writer) => {
+                *selected = Some((schema_id, writer));
+                true
+            }
+            None => false,
+        },
+        Some((expected_id, _)) => *expected_id == schema_id,
+    }
+}
+
+struct AvroStep<'a> {
+    schema_id: u32,
+    body: &'a [u8],
+    next_offset: i64,
+    remaining: usize,
+    next_seq: u64,
+}
+
+fn next_avro_step<'a>(
+    item: &RawAvroItem<'a>,
+    config: &KafkaSourceConfig,
+    avro: &super::avro::Source,
+    next_offsets: &BTreeMap<i32, i64>,
+    input_budget: usize,
+    sequence: u64,
+) -> Option<AvroStep<'a>> {
+    let next_offset = checked_avro_offset(item, config, next_offsets)?;
+    let (schema_id, body) = avro.parse_envelope(item.payload).ok()?;
+    let remaining = input_budget.checked_sub(body.len())?;
+    let next_seq = sequence.checked_add(1)?;
+    Some(AvroStep {
+        schema_id,
+        body,
+        next_offset,
+        remaining,
+        next_seq,
+    })
+}
+
 fn scan_uniform_avro_prefix<'a>(
     items: &[RawAvroItem<'a>],
     config: &KafkaSourceConfig,
@@ -1280,31 +1326,18 @@ fn scan_uniform_avro_prefix<'a>(
     let mut positions = Vec::with_capacity(items.len());
     let mut selected: Option<(u32, Arc<AvroWriter>)> = None;
     for item in items {
-        let Some(next_offset) = checked_avro_offset(item, config, &next_offsets) else {
+        let Some(step) = next_avro_step(item, config, avro, &next_offsets, input_budget, sequence)
+        else {
             break;
         };
-        let Ok((schema_id, body)) = avro.parse_envelope(item.payload) else {
+        if !match_or_select_avro_writer(&mut selected, avro, step.schema_id) {
             break;
-        };
-        let Some(remaining) = input_budget.checked_sub(body.len()) else {
-            break;
-        };
-        let Some(next_seq) = sequence.checked_add(1) else {
-            break;
-        };
-        match &selected {
-            None => {
-                let writer = avro.cached_writer(schema_id)?;
-                selected = Some((schema_id, writer));
-            }
-            Some((expected_id, _)) if *expected_id != schema_id => break,
-            Some(_) => {}
         }
-        input_budget = remaining;
-        sequence = next_seq;
-        next_offsets.insert(item.partition, next_offset);
+        input_budget = step.remaining;
+        sequence = step.next_seq;
+        next_offsets.insert(item.partition, step.next_offset);
         positions.push((item.partition, item.offset));
-        bodies.push(body);
+        bodies.push(step.body);
     }
     let (_, writer) = selected?;
     Some(UniformAvroPrefix {

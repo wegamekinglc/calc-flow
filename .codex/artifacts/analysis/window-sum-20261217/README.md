@@ -13,12 +13,12 @@
 
 1. [周期分组与补偿求和](../../../../crates/calc-flow/src/operator/window/periodic_sum.rs)复用已解析的列。限单个至少 1,024 行的 RecordBatch、一个 Utf8 分组列、一个 Float64 SUM、非递减的微秒时间戳和非重叠的固定窗口。检查空值、分组周期、键唯一性、每个完整块的字节及相对偏移、尾部和窗口边界。周期长度从键列推断且要整除 512，每个窗口段都要包含完整周期。按输入顺序累加，继承未闭窗口的总和及补偿项。遇到不符合条件的输入或预算风险，交回原有处理路径。
 2. **长窗口**沿用同一套验证，通过后直接按周期累加。主干的重复块路径仍需为每行保存一对 u32 索引。百万行可省去 8,000,000 字节（约 7.63 MiB）的索引空间。该值描述一次候选分配，无法由此直接推算进程峰值变化。
-3. [检查点标记](../../../../crates/calc-flow/src/operator/window.rs#L1114)只在完整交付后清理。部分闭窗须至少关闭 256 项、关闭量至少为存活量的八倍、标记表足够密集、所有标记均为本轮创建且无待删除记录、总数与关闭及存活项之和相符。否则逐项处理，保留已持久化键的删除记录。
-4. [四路分片](../../../../crates/calc-flow/src/operator/window/partitioned.rs#L724)在适用的非空分组求和上使用与快照相同的有序归并迭代器。先确定输出块的行数和字节边界，再按同一顺序构建 Arrow 结果。每个分片保留自己的已关闭前缀，失败时还原，已成功交付的序号继续生效。成功时按每个分片中较小的一侧计算用量，省去重新路由。分片仍须显式启用，归并过程保持有序。
+3. [检查点标记](https://github.com/wegamekinglc/calc-flow/blob/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f/crates/calc-flow/src/operator/window.rs#L1114)只在完整交付后清理。部分闭窗须至少关闭 256 项、关闭量至少为存活量的八倍、标记表足够密集、所有标记均为本轮创建且无待删除记录、总数与关闭及存活项之和相符。否则逐项处理，保留已持久化键的删除记录。
+4. [四路分片](https://github.com/wegamekinglc/calc-flow/blob/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f/crates/calc-flow/src/operator/window/partitioned.rs#L724)在适用的非空分组求和上使用与快照相同的有序归并迭代器。先确定输出块的行数和字节边界，再按同一顺序构建 Arrow 结果。每个分片保留自己的已关闭前缀，失败时还原，已成功交付的序号继续生效。成功时按每个分片中较小的一侧计算用量，省去重新路由。分片仍须显式启用，归并过程保持有序。
 
 ## 计时方法
 
-按[预先记录的计划](plan.md)，对比主干 [e7e5af65](https://github.com/wegamekinglc/calc-flow/commit/e7e5af6572ac3aaab55c40f2b6ab0e6e97ada382) 和[候选源码 ff9597a5](https://github.com/wegamekinglc/calc-flow/commit/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f)。复用 EngineCase 及[源就绪到拼完 Arrow 表的处理时钟](../../../../benchmarks/engine_stream.py#L568)。计时包含数据推送、算子、水位线及结果传递，排除启动、独立校验、EOF 和关闭。托管检查点间隔为 24 小时，计时停止时没有已完成的检查点。未测落盘速度。
+按[预先记录的计划](plan.md)，对比主干 [e7e5af65](https://github.com/wegamekinglc/calc-flow/commit/e7e5af6572ac3aaab55c40f2b6ab0e6e97ada382) 和[候选源码 ff9597a5](https://github.com/wegamekinglc/calc-flow/commit/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f)。复用 EngineCase 及[源就绪到拼完 Arrow 表的处理时钟](https://github.com/wegamekinglc/calc-flow/blob/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f/benchmarks/engine_stream.py#L568)。计时包含数据推送、算子、水位线及结果传递，排除启动、独立校验、EOF 和关闭。托管检查点间隔为 24 小时，计时停止时没有已完成的检查点。未测落盘速度。
 
 - 每秒 64 个键，十秒一窗，百万行一批。默认 4T、默认 2T 和显式分片均为一千万行。4T 和 2T 是运行时工作线程设置。显式分片对比两侧均传入 `window_key_sharding=True`，未在计时代码中插入分片计数器。
 - `group_by` 和末块变化用例各一百万行。前者只有一个长窗口。后者保留 64 行尾部，交换最后一个完整块中相同时间戳的第 999,935 和 999,936 行（从 1 开始）。键和值一起换位，参考结果不变，候选要扫描到最后一个完整块才能发现键顺序不符。
@@ -83,7 +83,7 @@ Linux x86-64，WSL2，Intel Core i9-13900HX，Rust 1.95.0，CPython 3.13.18，Py
 
 ## 复现
 
-[原始样本](samples.csv)包含 200 个正式样本和 20 个预热样本，`pair=0` 为预热。[汇总](summary.csv)采用[仓库配对判定](../../../../scripts/benchmark_suite/report.py#L62)。[日志](measurement.txt)包含两个扩展的 SHA-256 和测量时间。[环境记录](load.csv)保留了 CPU 压力采样。
+[原始样本](samples.csv)包含 200 个正式样本和 20 个预热样本，`pair=0` 为预热。[汇总](summary.csv)采用[仓库配对判定](https://github.com/wegamekinglc/calc-flow/blob/ff9597a5b6d8ad0d2a8125e59a1e35ca6cce232f/scripts/benchmark_suite/report.py#L62)。[日志](measurement.txt)包含两个扩展的 SHA-256 和测量时间。[环境记录](load.csv)保留了 CPU 压力采样。
 
 从仓库根目录复算本次结果。
 

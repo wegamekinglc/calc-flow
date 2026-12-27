@@ -90,7 +90,10 @@ per-batch callback and is never serialized. Async functions are rejected.
 `input`. It returns a table declaration, so column expressions and reusable
 functions can follow it without collecting intermediate tables.
 
-Run [32_sql_expression_pipeline.py](../../examples/32_sql_expression_pipeline.py):
+The following calculation uses the same pipeline functions as
+[32_sql_expression_pipeline.py](../../examples/32_sql_expression_pipeline.py).
+Here `compute` returns the discounted orders directly. The runnable example
+collects them as a named `Program` output and checks the streaming result.
 
 ```python
 """Reuse table and column pipelines around a native SQL stage."""
@@ -180,9 +183,10 @@ there is exactly one table root. Multiple roots require a mapping.
 `Program.collect` always requires a mapping. The same methods accept table
 `Batch` and Arrow `RecordBatch` inputs.
 
-Each convenience call compiles a fresh batch plan, even with a shared explicit
-`Runtime`. Repeated calls do not retain rolling history and do not reset or
-reuse an explicitly cached plan. For owned plan state, snapshot/restore/reset,
+Repeated calls on the same `Runtime` can reuse a
+[compiled graph](python-api.md#reusable-programs-and-collection).
+Each call uses its own inputs and starts with empty rolling history. It leaves
+explicitly compiled plans untouched. For owned plan state, snapshot/restore/reset,
 node timings, or DataFusion metrics, use `program.compile_batch(runtime)` and
 the explicit execution APIs in the [Python reference](../python-api.md).
 

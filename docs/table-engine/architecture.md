@@ -16,8 +16,8 @@ guides explain how to choose execution and state semantics for a query.
 
 ```text
 compute / collect -> supported Arrow schema + expression declaration
-    -> strict project-v3 lowering and deterministic native graph compile
-    -> fresh batch plan for convenience execution
+    -> fork a cached stateless plan or compile a project-v3 graph
+    -> bind the current inputs
     -> native node execution
     -> Arrow tables with logical output names
 
@@ -27,11 +27,11 @@ explicit builder/project/compile -> owned plan
 
 Each batch execution receives a fresh run context. It can carry copied JSON
 settings, a cooperative cancellation token, and an absolute UTC deadline.
-Ordinary DataFusion queries share a lazily initialized session per run. A query
-that preserves input order creates a dedicated serial session using the run's
-memory pool. Native nodes, including eligible column-only Arrow projections,
-execute without a DataFusion session. Each node shares the run's cancellation,
-rollback, and timing boundaries. See
+Ordinary DataFusion queries share a lazily initialized session per run. Queries
+that preserve input order use a dedicated serial runtime with the run's memory
+pool. Eligible query templates can bypass session creation. Native nodes,
+including column-only Arrow projections, execute without a DataFusion session.
+Each node shares the run's cancellation, rollback and timing boundaries. See
 [SQL and DataFusion performance controls](sql-datafusion-performance.md).
 
 ## Streaming path
@@ -278,8 +278,9 @@ objects and `Batch.metadata`, and share Arrow buffers. Callers keep underlying
 storage read-only during execution. Async preparation copies mappings and captures
 Batch references at call time; it does not snapshot table contents.
 
-Convenience batch calls create independent plans even on a shared runtime;
-explicit cached plan state and snapshot/restore/reset behavior remain unchanged.
+Convenience batch calls can share an immutable compiled graph through the
+[runtime's plan cache](../symbolic-design.md#compile-cache-and-inspection).
+Each run is independent of explicitly compiled plans and their state.
 `Program.to_project` exports graph and input placeholders as data, without Python
 aliases, builders, or payloads. Reloaded projects use physical binding names.
 

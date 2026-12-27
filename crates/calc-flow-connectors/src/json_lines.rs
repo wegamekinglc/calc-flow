@@ -19,6 +19,8 @@ use calc_flow::{
 use serde_json::Deserializer;
 
 use crate::arrow_schema::{bounded_table_batch, codec_error, schema_from_spec};
+#[cfg(feature = "fixed-json")]
+use crate::fixed_json::FastNdjsonDecoder;
 
 /// The newline JSON codec identity.
 pub const IDENTITY: &str = "json";
@@ -137,7 +139,7 @@ impl FormatDecoder for JsonLinesCodec {
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
-        #[cfg(feature = "file")]
+        #[cfg(feature = "fixed-json")]
         if !schema.is_empty()
             && let Some(batch) = self.try_decode_explicit_fast(bytes, bounds, schema)?
         {
@@ -148,7 +150,7 @@ impl FormatDecoder for JsonLinesCodec {
     }
 }
 
-#[cfg(feature = "file")]
+#[cfg(feature = "fixed-json")]
 impl JsonLinesCodec {
     fn try_decode_explicit_fast(
         &self,
@@ -161,7 +163,7 @@ impl JsonLinesCodec {
             return Ok(None);
         }
         let max_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
-        let Some(mut fast) = build_explicit_fast_decoder(&expected, max_rows) else {
+        let Some(mut fast) = FastNdjsonDecoder::new(&expected, max_rows) else {
             return Ok(None);
         };
         let Some(batches) = decode_fast_lines(&mut fast, bytes, max_rows) else {
@@ -177,28 +179,14 @@ impl JsonLinesCodec {
     }
 }
 
-#[cfg(feature = "file")]
-fn build_explicit_fast_decoder(
-    expected: &SchemaRef,
-    max_rows: usize,
-) -> Option<crate::fixed_json::FastNdjsonDecoder> {
-    let indices: Vec<usize> = (0..expected.fields().len()).collect();
-    crate::fixed_json::FastNdjsonDecoder::new_projected(
-        expected,
-        expected,
-        &indices,
-        max_rows.clamp(1, 65_536),
-    )
-}
-
-#[cfg(feature = "file")]
+#[cfg(feature = "fixed-json")]
 fn is_blank_json_line(line: &[u8]) -> bool {
     line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
-#[cfg(feature = "file")]
+#[cfg(feature = "fixed-json")]
 fn decode_fast_lines(
-    fast: &mut crate::fixed_json::FastNdjsonDecoder,
+    fast: &mut FastNdjsonDecoder,
     bytes: &[u8],
     max_rows: usize,
 ) -> Option<Vec<arrow::record_batch::RecordBatch>> {
@@ -288,7 +276,7 @@ impl JsonLinesCodec {
     }
 }
 
-#[cfg(all(test, feature = "file"))]
+#[cfg(all(test, feature = "fixed-json"))]
 mod tests {
     use super::*;
 
@@ -305,6 +293,26 @@ mod tests {
                 nullable,
             },
         ]
+    }
+
+    #[test]
+    fn explicit_fast_path_preserves_declared_columns_for_reordered_keys() {
+        let codec = JsonLinesCodec::new("1").unwrap();
+        let bounds = DecodeBounds::new(2, 65_536).unwrap();
+        let schema = explicit_specs(false);
+        let payload = br#"{"sym":"A","id":7}
+{"id":8,"sym":"B"}"#;
+        let fast = codec
+            .try_decode_explicit_fast(payload, &bounds, &schema)
+            .unwrap()
+            .expect("flat non-nullable fields should use the fast decoder");
+        let arrow = codec
+            .decode_with_schema(payload, &bounds, schema_from_spec(&schema).unwrap())
+            .unwrap();
+        assert_eq!(
+            fast.table_payload().unwrap().batches(),
+            arrow.table_payload().unwrap().batches()
+        );
     }
 
     #[test]
