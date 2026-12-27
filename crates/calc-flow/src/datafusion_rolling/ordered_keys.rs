@@ -7,9 +7,10 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, Float64Array, StringArray, TimestampMicrosecondArray, UInt64Array,
+            Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+            UInt64Array,
         },
-        datatypes::{ArrowNativeType, SchemaRef},
+        datatypes::{ArrowNativeType, DataType, SchemaRef},
         record_batch::RecordBatch,
     },
     common::Result as DataFusionResult,
@@ -49,6 +50,12 @@ pub(crate) enum OutputCol {
     Computed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MultiOutputCol {
+    Input(usize),
+    Computed(usize),
+}
+
 #[derive(Debug)]
 pub(crate) enum EntityLayout {
     Periodic {
@@ -74,6 +81,7 @@ pub(crate) struct PreparedInput {
 pub(crate) enum ParallelExactKind {
     Bounded { max_window: usize },
     Cumulative,
+    OrderOnly,
 }
 
 pub(crate) fn unalias(expr: &Expr) -> &Expr {
@@ -135,6 +143,13 @@ pub(crate) fn chunk_lanes(batch_count: usize, total_rows: usize, partitions: usi
         .max(1)
 }
 
+pub(crate) fn entity_lanes(entities: usize, total_rows: usize, partitions: usize) -> usize {
+    if total_rows < TILE_ROWS * 2 || entities < 2 || partitions <= 1 {
+        return 1;
+    }
+    partitions.clamp(1, MAX_PARALLELISM).min(entities)
+}
+
 pub(crate) fn split_ranges(total: usize, parts: usize) -> Vec<Range<usize>> {
     let parts = parts.clamp(1, total.max(1));
     let base = total / parts;
@@ -167,6 +182,37 @@ pub(crate) fn build_super_chunks(batches: &[RecordBatch], lanes: usize) -> Vec<R
     chunks
 }
 
+pub(crate) fn tick_offsets(batches: &[RecordBatch], width: usize) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(batches.len());
+    let mut ticks = 0_usize;
+    for batch in batches {
+        offsets.push(ticks);
+        ticks += batch.num_rows() / width;
+    }
+    offsets
+}
+
+pub(crate) fn collect_tail_slices(
+    batches: &[RecordBatch],
+    start_batch: usize,
+    width: usize,
+    need: usize,
+) -> Vec<(usize, Range<usize>)> {
+    let mut slices = Vec::new();
+    let mut remaining = need;
+    for b_idx in (0..start_batch).rev() {
+        if remaining == 0 {
+            break;
+        }
+        let full = batches[b_idx].num_rows() / width;
+        let take = full.min(remaining);
+        slices.push((b_idx, (full - take)..full));
+        remaining -= take;
+    }
+    slices.reverse();
+    slices
+}
+
 pub(crate) fn project_slice(
     batch: &RecordBatch,
     output_cols: &[OutputCol],
@@ -185,83 +231,223 @@ pub(crate) fn project_slice(
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
-struct OrderedArrays<'a> {
-    times: &'a TimestampMicrosecondArray,
-    seqs: &'a UInt64Array,
-    keys: &'a StringArray,
-    values: &'a Float64Array,
+pub(crate) fn project_multi_slice(
+    batch: &RecordBatch,
+    output_cols: &[MultiOutputCol],
+    computed: &[ArrayRef],
+    start: usize,
+    len: usize,
+    schema: &SchemaRef,
+) -> DataFusionResult<RecordBatch> {
+    let mut columns = Vec::with_capacity(output_cols.len());
+    for &col in output_cols {
+        match col {
+            MultiOutputCol::Input(index) => columns.push(batch.column(index).slice(start, len)),
+            MultiOutputCol::Computed(idx) => columns.push(computed[idx].slice(start, len)),
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
-fn extract_arrays(batch: &RecordBatch, columns: OrderedColumns) -> Option<OrderedArrays<'_>> {
+#[derive(Clone, Copy)]
+enum OrderedSeqs<'a> {
+    Unsigned(&'a [u64]),
+    Signed(&'a [i64]),
+}
+
+impl<'a> OrderedSeqs<'a> {
+    fn from_array(array: &'a dyn Array) -> Option<Self> {
+        if array.null_count() != 0 {
+            return None;
+        }
+        match array.data_type() {
+            DataType::UInt64 => array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(|a| Self::Unsigned(a.values())),
+            DataType::Int64 => array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|a| Self::Signed(a.values())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn ord_key(self, row: usize) -> u64 {
+        match self {
+            Self::Unsigned(v) => v[row],
+            Self::Signed(v) => v[row].cast_unsigned() ^ (1_u64 << 63),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OrderedKeys<'a> {
+    Utf8(&'a StringArray),
+    Signed(&'a [i64]),
+    Unsigned(&'a [u64]),
+}
+
+impl<'a> OrderedKeys<'a> {
+    fn from_array(array: &'a dyn Array) -> Option<Self> {
+        if array.null_count() != 0 {
+            return None;
+        }
+        match array.data_type() {
+            DataType::Utf8 => array.as_any().downcast_ref::<StringArray>().map(Self::Utf8),
+            DataType::Int64 => array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|a| Self::Signed(a.values())),
+            DataType::UInt64 => array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(|a| Self::Unsigned(a.values())),
+            _ => None,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Utf8(arr) => arr.len(),
+            Self::Signed(vals) => vals.len(),
+            Self::Unsigned(vals) => vals.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ValueCheck<'a> {
+    Float64(&'a [f64]),
+    Integer,
+}
+
+struct OrderedArrays<'a> {
+    times: &'a [i64],
+    seqs: OrderedSeqs<'a>,
+    keys: OrderedKeys<'a>,
+    value: ValueCheck<'a>,
+    extra_floats: Vec<&'a [f64]>,
+}
+
+fn extract_value_check(array: &dyn Array, allow_integer: bool) -> Option<ValueCheck<'_>> {
+    if array.null_count() != 0 {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .map(|a| ValueCheck::Float64(a.values())),
+        DataType::Int64 | DataType::UInt64 if allow_integer => Some(ValueCheck::Integer),
+        _ => None,
+    }
+}
+
+fn extract_arrays<'a>(
+    batch: &'a RecordBatch,
+    columns: OrderedColumns,
+    extra_value_cols: &[usize],
+    allow_integer_value: bool,
+) -> Option<OrderedArrays<'a>> {
     let times = batch
         .column(columns.time)
         .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()?;
-    let seqs = batch
-        .column(columns.sequence)
-        .as_any()
-        .downcast_ref::<UInt64Array>()?;
-    let keys = batch
-        .column(columns.key)
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let values = batch
-        .column(columns.value)
-        .as_any()
-        .downcast_ref::<Float64Array>()?;
-    let nulls = times.null_count() + seqs.null_count() + keys.null_count() + values.null_count();
-    (nulls == 0).then_some(OrderedArrays {
-        times,
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .filter(|a| a.null_count() == 0)?;
+    let seqs = OrderedSeqs::from_array(batch.column(columns.sequence).as_ref())?;
+    let keys = OrderedKeys::from_array(batch.column(columns.key).as_ref())?;
+    let value = extract_value_check(batch.column(columns.value).as_ref(), allow_integer_value)?;
+    let mut extra_floats = Vec::with_capacity(extra_value_cols.len());
+    for &col_idx in extra_value_cols {
+        let arr = batch
+            .column(col_idx)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .filter(|a| a.null_count() == 0)?;
+        extra_floats.push(arr.values().as_ref());
+    }
+    Some(OrderedArrays {
+        times: times.values(),
         seqs,
         keys,
-        values,
+        value,
+        extra_floats,
     })
 }
 
-struct KeyPattern<'a> {
-    bytes: &'a [u8],
-    offsets: Vec<i32>,
+enum KeyPattern<'a> {
+    Utf8 { bytes: &'a [u8], offsets: Vec<i32> },
+    Signed(&'a [i64]),
+    Unsigned(&'a [u64]),
 }
 
 impl<'a> KeyPattern<'a> {
-    fn from_prefix(keys: &'a StringArray, width: usize) -> Self {
-        let raw = &keys.value_offsets()[0..=width];
-        let base = raw[0];
-        let bytes = &keys.value_data()[base.as_usize()..raw[width].as_usize()];
-        let offsets = raw.iter().map(|&offset| offset - base).collect();
-        Self { bytes, offsets }
+    fn from_prefix(col: &'a dyn Array, width: usize) -> Option<Self> {
+        match OrderedKeys::from_array(col)? {
+            OrderedKeys::Utf8(keys) => {
+                let raw = &keys.value_offsets()[0..=width];
+                let base = raw[0];
+                let bytes = &keys.value_data()[base.as_usize()..raw[width].as_usize()];
+                let offsets = raw.iter().map(|&offset| offset - base).collect();
+                Some(Self::Utf8 { bytes, offsets })
+            }
+            OrderedKeys::Signed(vals) => Some(Self::Signed(&vals[..width])),
+            OrderedKeys::Unsigned(vals) => Some(Self::Unsigned(&vals[..width])),
+        }
     }
 
-    fn matches(&self, keys: &StringArray, row: usize, count: usize) -> bool {
-        let raw = &keys.value_offsets()[row..=row + count];
-        let base = raw[0];
-        let data = &keys.value_data()[base.as_usize()..raw[count].as_usize()];
-        let expected_bytes = &self.bytes[..self.offsets[count].as_usize()];
-        data == expected_bytes
-            && raw
-                .iter()
-                .zip(&self.offsets[..=count])
-                .all(|(&actual, &expected)| actual - base == expected)
+    fn matches(&self, keys: OrderedKeys<'_>, row: usize, count: usize) -> bool {
+        match (self, keys) {
+            (Self::Utf8 { bytes, offsets }, OrderedKeys::Utf8(arr)) => {
+                let raw = &arr.value_offsets()[row..=row + count];
+                let base = raw[0];
+                let data = &arr.value_data()[base.as_usize()..raw[count].as_usize()];
+                let expected_bytes = &bytes[..offsets[count].as_usize()];
+                data == expected_bytes
+                    && raw
+                        .iter()
+                        .zip(&offsets[..=count])
+                        .all(|(&actual, &expected)| actual - base == expected)
+            }
+            (Self::Signed(prefix), OrderedKeys::Signed(vals)) => {
+                vals[row..row + count] == prefix[..count]
+            }
+            (Self::Unsigned(prefix), OrderedKeys::Unsigned(vals)) => {
+                vals[row..row + count] == prefix[..count]
+            }
+            _ => false,
+        }
     }
 }
 
-fn detect_period(first: &RecordBatch, key_col: usize) -> Option<usize> {
-    let keys = first
-        .column(key_col)
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    if keys.null_count() != 0 || keys.is_empty() {
+fn detect_period_iter<K: Copy + Eq + std::hash::Hash>(
+    len: usize,
+    mut key_at: impl FnMut(usize) -> K,
+) -> Option<usize> {
+    if len == 0 {
         return None;
     }
-    let limit = keys.len().min(MAX_ENTITIES);
-    let mut seen: HashSet<&str, RandomState> = HashSet::with_hasher(RandomState::new());
-    for index in 0..limit {
-        let key = keys.value(index);
+    let limit = len.min(MAX_ENTITIES);
+    let first = key_at(0);
+    let mut seen: HashSet<K, RandomState> = HashSet::with_hasher(RandomState::new());
+    seen.insert(first);
+    for index in 1..limit {
+        let key = key_at(index);
         if !seen.insert(key) {
-            return (key == keys.value(0)).then_some(index);
+            return (key == first).then_some(index);
         }
     }
-    (keys.len() <= MAX_ENTITIES).then_some(keys.len())
+    (len <= MAX_ENTITIES).then_some(len)
+}
+
+fn detect_period(first: &RecordBatch, key_col: usize) -> Option<usize> {
+    match OrderedKeys::from_array(first.column(key_col).as_ref())? {
+        OrderedKeys::Utf8(keys) => detect_period_iter(keys.len(), |i| keys.value(i)),
+        OrderedKeys::Signed(vals) => detect_period_iter(vals.len(), |i| vals[i]),
+        OrderedKeys::Unsigned(vals) => detect_period_iter(vals.len(), |i| vals[i]),
+    }
 }
 
 struct BatchMeta {
@@ -285,6 +471,8 @@ enum BatchCheck {
 
 struct PeriodicSpec<'a> {
     columns: OrderedColumns,
+    extra_value_cols: &'a [usize],
+    allow_integer_value: bool,
     pattern: &'a KeyPattern<'a>,
     width: usize,
     total_batches: usize,
@@ -301,13 +489,10 @@ fn is_exact_value(value: f64, max_abs: f64) -> bool {
     scaled.trunc().to_bits() == scaled.to_bits()
 }
 
-fn chunk_strict_and_finite(times: &[i64], seqs: &[u64], values: &[f64]) -> bool {
-    if !values.iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    for i in 1..times.len() {
-        let prev = (times[i - 1], seqs[i - 1]);
-        let curr = (times[i], seqs[i]);
+fn chunk_strict_order(times: &[i64], seqs: OrderedSeqs<'_>, start: usize, end: usize) -> bool {
+    for i in (start + 1)..end {
+        let prev = (times[i - 1], seqs.ord_key(i - 1));
+        let curr = (times[i], seqs.ord_key(i));
         if prev >= curr {
             return false;
         }
@@ -315,29 +500,65 @@ fn chunk_strict_and_finite(times: &[i64], seqs: &[u64], values: &[f64]) -> bool 
     true
 }
 
+fn chunk_floats_finite(value: ValueCheck<'_>, extra: &[&[f64]], start: usize, end: usize) -> bool {
+    if let ValueCheck::Float64(vals) = value
+        && !vals[start..end].iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    extra
+        .iter()
+        .all(|col| col[start..end].iter().all(|v| v.is_finite()))
+}
+
+fn chunk_floats_exact(
+    value: ValueCheck<'_>,
+    extra: &[&[f64]],
+    start: usize,
+    end: usize,
+    max_abs: f64,
+) -> bool {
+    if let ValueCheck::Float64(vals) = value
+        && !vals[start..end].iter().all(|&v| is_exact_value(v, max_abs))
+    {
+        return false;
+    }
+    extra
+        .iter()
+        .all(|col| col[start..end].iter().all(|&v| is_exact_value(v, max_abs)))
+}
+
 fn validate_strict_and_finite(
-    times: &[i64],
-    seqs: &[u64],
-    values: &[f64],
+    arrays: &OrderedArrays<'_>,
     max_exact_abs: f64,
     stop: &CancellationToken,
 ) -> Option<bool> {
     let mut exact = max_exact_abs > 0.0;
-    for start in (0..times.len()).step_by(4096) {
+    let len = arrays.times.len();
+    for start in (0..len).step_by(4096) {
         if stop.is_cancelled() {
             return None;
         }
-        let end = (start + 4096).min(times.len());
-        if start > 0 && (times[start - 1], seqs[start - 1]) >= (times[start], seqs[start]) {
+        let end = (start + 4096).min(len);
+        if start > 0
+            && (arrays.times[start - 1], arrays.seqs.ord_key(start - 1))
+                >= (arrays.times[start], arrays.seqs.ord_key(start))
+        {
             return None;
         }
-        if !chunk_strict_and_finite(&times[start..end], &seqs[start..end], &values[start..end]) {
+        if !chunk_strict_order(arrays.times, arrays.seqs, start, end)
+            || !chunk_floats_finite(arrays.value, &arrays.extra_floats, start, end)
+        {
             return None;
         }
         if exact {
-            exact = values[start..end]
-                .iter()
-                .all(|&v| is_exact_value(v, max_exact_abs));
+            exact = chunk_floats_exact(
+                arrays.value,
+                &arrays.extra_floats,
+                start,
+                end,
+                max_exact_abs,
+            );
         }
     }
     Some(exact)
@@ -362,7 +583,7 @@ fn sum_periodic_entities(values: &[f64], width: usize) -> Vec<f64> {
     sums
 }
 
-fn pattern_matches_batch(keys: &StringArray, pattern: &KeyPattern<'_>, width: usize) -> bool {
+fn pattern_matches_batch(keys: OrderedKeys<'_>, pattern: &KeyPattern<'_>, width: usize) -> bool {
     let rows = keys.len();
     let full = rows / width;
     for tick in 0..full {
@@ -381,16 +602,15 @@ fn validate_periodic_batch(
     stop: &CancellationToken,
 ) -> BatchCheck {
     let rows = batch.num_rows();
-    let Some(arrays) = extract_arrays(batch, spec.columns) else {
+    let Some(arrays) = extract_arrays(
+        batch,
+        spec.columns,
+        spec.extra_value_cols,
+        spec.allow_integer_value,
+    ) else {
         return BatchCheck::Invalid;
     };
-    let Some(exact) = validate_strict_and_finite(
-        arrays.times.values(),
-        arrays.seqs.values(),
-        arrays.values.values(),
-        spec.max_exact_abs,
-        stop,
-    ) else {
+    let Some(exact) = validate_strict_and_finite(&arrays, spec.max_exact_abs, stop) else {
         return BatchCheck::Invalid;
     };
     if (!is_last && !rows.is_multiple_of(spec.width))
@@ -398,11 +618,15 @@ fn validate_periodic_batch(
     {
         return BatchCheck::NonPeriodic;
     }
-    let entity_sums = (spec.collect_sums && exact)
-        .then(|| sum_periodic_entities(arrays.values.values(), spec.width));
+    let entity_sums = match arrays.value {
+        ValueCheck::Float64(vals) if spec.collect_sums && exact => {
+            Some(sum_periodic_entities(vals, spec.width))
+        }
+        _ => None,
+    };
     BatchCheck::Ok(BatchMeta {
-        first: (arrays.times.value(0), arrays.seqs.value(0)),
-        last: (arrays.times.value(rows - 1), arrays.seqs.value(rows - 1)),
+        first: (arrays.times[0], arrays.seqs.ord_key(0)),
+        last: (arrays.times[rows - 1], arrays.seqs.ord_key(rows - 1)),
         exact,
         entity_sums,
     })
@@ -474,12 +698,23 @@ fn validate_periodic_all(
     reason = "conservative upper bound for exact binary64 summation"
 )]
 fn exact_abs_limit(kind: ParallelExactKind, total_rows: usize, width: usize) -> (f64, bool) {
-    let max_terms = match kind {
-        ParallelExactKind::Bounded { max_window } => max_window.saturating_add(1),
-        ParallelExactKind::Cumulative => total_rows.div_ceil(width.max(1)).max(1),
-    };
-    let limit = (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64;
-    (limit, matches!(kind, ParallelExactKind::Cumulative))
+    match kind {
+        ParallelExactKind::OrderOnly => (0.0, false),
+        ParallelExactKind::Bounded { max_window } => {
+            let max_terms = max_window.saturating_add(1);
+            (
+                (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64,
+                false,
+            )
+        }
+        ParallelExactKind::Cumulative => {
+            let max_terms = total_rows.div_ceil(width.max(1)).max(1);
+            (
+                (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64,
+                true,
+            )
+        }
+    }
 }
 
 fn build_prefix_sums(meta: &[BatchMeta], width: usize) -> Option<Arc<[Vec<f64>]>> {
@@ -498,6 +733,8 @@ fn build_prefix_sums(meta: &[BatchMeta], width: usize) -> Option<Arc<[Vec<f64>]>
 fn try_prepare_periodic(
     input: &Batch,
     columns: OrderedColumns,
+    extra_value_cols: &[usize],
+    allow_integer_value: bool,
     kind: ParallelExactKind,
     partitions: usize,
     stop: &CancellationToken,
@@ -515,60 +752,84 @@ fn try_prepare_periodic(
     let Some(batches) = slice_batches(input, chunk_rows) else {
         return PeriodicStatus::Invalid;
     };
-    finish_periodic(batches, columns, width, kind, partitions, stop)
+    finish_periodic(
+        batches,
+        PeriodicPrep {
+            columns,
+            extra_value_cols,
+            allow_integer_value,
+            width,
+            kind,
+            partitions,
+        },
+        stop,
+    )
 }
 
-fn finish_periodic_layout(
-    batches: Vec<RecordBatch>,
+#[derive(Clone, Copy)]
+struct PeriodicPrep<'a> {
+    columns: OrderedColumns,
+    extra_value_cols: &'a [usize],
+    allow_integer_value: bool,
+    width: usize,
+    kind: ParallelExactKind,
+    partitions: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LayoutParams {
     columns: OrderedColumns,
     width: usize,
     total_rows: usize,
     lanes: usize,
     collect_sums: bool,
+    order_only: bool,
+}
+
+fn finish_periodic_layout(
+    batches: Vec<RecordBatch>,
+    params: LayoutParams,
     meta: &[BatchMeta],
 ) -> PeriodicStatus {
     if !meta.windows(2).all(|pair| pair[0].last < pair[1].first) {
         return PeriodicStatus::Invalid;
     }
-    let exact_parallel = lanes > 1 && meta.iter().all(|item| item.exact);
-    let batch_prefix_sums = (exact_parallel && collect_sums)
-        .then(|| build_prefix_sums(meta, width))
+    let exact_parallel =
+        params.lanes > 1 && (params.order_only || meta.iter().all(|item| item.exact));
+    let batch_prefix_sums = (exact_parallel && params.collect_sums)
+        .then(|| build_prefix_sums(meta, params.width))
         .flatten();
     PeriodicStatus::Ready(PreparedInput {
         batches: batches.into(),
-        columns,
+        columns: params.columns,
         layout: EntityLayout::Periodic {
-            width,
+            width: params.width,
             exact_parallel,
             batch_prefix_sums,
         },
-        total_rows,
+        total_rows: params.total_rows,
     })
 }
 
 fn finish_periodic(
     batches: Vec<RecordBatch>,
-    columns: OrderedColumns,
-    width: usize,
-    kind: ParallelExactKind,
-    partitions: usize,
+    prep: PeriodicPrep<'_>,
     stop: &CancellationToken,
 ) -> PeriodicStatus {
-    let Some(first_keys) = batches[0]
-        .column(columns.key)
-        .as_any()
-        .downcast_ref::<StringArray>()
+    let Some(pattern) =
+        KeyPattern::from_prefix(batches[0].column(prep.columns.key).as_ref(), prep.width)
     else {
         return PeriodicStatus::Invalid;
     };
-    let pattern = KeyPattern::from_prefix(first_keys, width);
     let total_rows = batches.iter().map(RecordBatch::num_rows).sum();
-    let lanes = chunk_lanes(batches.len(), total_rows, partitions);
-    let (max_exact_abs, collect_sums) = exact_abs_limit(kind, total_rows, width);
+    let lanes = chunk_lanes(batches.len(), total_rows, prep.partitions);
+    let (max_exact_abs, collect_sums) = exact_abs_limit(prep.kind, total_rows, prep.width);
     let spec = PeriodicSpec {
-        columns,
+        columns: prep.columns,
+        extra_value_cols: prep.extra_value_cols,
+        allow_integer_value: prep.allow_integer_value,
         pattern: &pattern,
-        width,
+        width: prep.width,
         total_batches: batches.len(),
         max_exact_abs: if lanes > 1 { max_exact_abs } else { 0.0 },
         collect_sums: collect_sums && lanes > 1,
@@ -576,11 +837,14 @@ fn finish_periodic(
     match validate_periodic_all(&batches, &spec, lanes, stop) {
         Ok(meta) => finish_periodic_layout(
             batches,
-            columns,
-            width,
-            total_rows,
-            lanes,
-            collect_sums,
+            LayoutParams {
+                columns: prep.columns,
+                width: prep.width,
+                total_rows,
+                lanes,
+                collect_sums,
+                order_only: matches!(prep.kind, ParallelExactKind::OrderOnly),
+            },
             &meta,
         ),
         Err(true) => PeriodicStatus::Invalid,
@@ -588,71 +852,142 @@ fn finish_periodic(
     }
 }
 
-#[derive(Default)]
+enum IndexedDict<'a> {
+    Uninit,
+    Utf8(HashMap<&'a str, u16, RandomState>),
+    Signed(HashMap<i64, u16, RandomState>),
+    Unsigned(HashMap<u64, u16, RandomState>),
+}
+
+impl<'a> IndexedDict<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Uninit => 0,
+            Self::Utf8(m) => m.len(),
+            Self::Signed(m) => m.len(),
+            Self::Unsigned(m) => m.len(),
+        }
+    }
+
+    fn entity_utf8(&mut self, key: &'a str) -> Option<u16> {
+        if matches!(self, Self::Uninit) {
+            *self = Self::Utf8(HashMap::with_hasher(RandomState::new()));
+        }
+        let Self::Utf8(map) = self else { return None };
+        let next = u16::try_from(map.len()).ok()?;
+        let id = *map.entry(key).or_insert(next);
+        (usize::from(id) < MAX_ENTITIES).then_some(id)
+    }
+
+    fn entity_signed(&mut self, key: i64) -> Option<u16> {
+        if matches!(self, Self::Uninit) {
+            *self = Self::Signed(HashMap::with_hasher(RandomState::new()));
+        }
+        let Self::Signed(map) = self else {
+            return None;
+        };
+        let next = u16::try_from(map.len()).ok()?;
+        let id = *map.entry(key).or_insert(next);
+        (usize::from(id) < MAX_ENTITIES).then_some(id)
+    }
+
+    fn entity_unsigned(&mut self, key: u64) -> Option<u16> {
+        if matches!(self, Self::Uninit) {
+            *self = Self::Unsigned(HashMap::with_hasher(RandomState::new()));
+        }
+        let Self::Unsigned(map) = self else {
+            return None;
+        };
+        let next = u16::try_from(map.len()).ok()?;
+        let id = *map.entry(key).or_insert(next);
+        (usize::from(id) < MAX_ENTITIES).then_some(id)
+    }
+}
+
 struct IndexedEncoder<'a> {
     last: Option<(i64, u64)>,
-    dictionary: HashMap<&'a str, u16, RandomState>,
+    dict: IndexedDict<'a>,
 }
 
 impl<'a> IndexedEncoder<'a> {
-    fn entity(&mut self, key: &'a str) -> Option<u16> {
-        let next = u16::try_from(self.dictionary.len()).ok()?;
-        let id = *self.dictionary.entry(key).or_insert(next);
-        (usize::from(id) < MAX_ENTITIES).then_some(id)
+    fn new() -> Self {
+        Self {
+            last: None,
+            dict: IndexedDict::Uninit,
+        }
     }
 
     fn encode_batch(
         &mut self,
         batch: &'a RecordBatch,
         columns: OrderedColumns,
+        extra_value_cols: &[usize],
+        allow_integer_value: bool,
         stop: &CancellationToken,
     ) -> Option<Vec<u16>> {
-        let arrays = extract_arrays(batch, columns)?;
-        self.encode_rows(
-            arrays.times.values(),
-            arrays.seqs.values(),
-            arrays.keys,
-            arrays.values.values(),
-            stop,
-        )
+        let arrays = extract_arrays(batch, columns, extra_value_cols, allow_integer_value)?;
+        self.encode_rows(&arrays, stop)
+    }
+
+    fn encode_key(&mut self, keys: OrderedKeys<'a>, row: usize) -> Option<u16> {
+        match keys {
+            OrderedKeys::Utf8(arr) => self.dict.entity_utf8(arr.value(row)),
+            OrderedKeys::Signed(vals) => self.dict.entity_signed(vals[row]),
+            OrderedKeys::Unsigned(vals) => self.dict.entity_unsigned(vals[row]),
+        }
     }
 
     fn encode_rows(
         &mut self,
-        times: &[i64],
-        seqs: &[u64],
-        keys: &'a StringArray,
-        values: &[f64],
+        arrays: &OrderedArrays<'a>,
         stop: &CancellationToken,
     ) -> Option<Vec<u16>> {
-        let mut out = Vec::with_capacity(times.len());
-        for row in 0..times.len() {
-            let current = (times[row], seqs[row]);
-            if self.last.is_some_and(|prev| prev >= current) || !values[row].is_finite() {
+        let len = arrays.times.len();
+        let mut out = Vec::with_capacity(len);
+        for row in 0..len {
+            let current = (arrays.times[row], arrays.seqs.ord_key(row));
+            if self.last.is_some_and(|prev| prev >= current) || !row_floats_finite(arrays, row) {
                 return None;
             }
             if row.is_multiple_of(4096) && stop.is_cancelled() {
                 return None;
             }
             self.last = Some(current);
-            out.push(self.entity(keys.value(row))?);
+            out.push(self.encode_key(arrays.keys, row)?);
         }
         Some(out)
     }
 }
 
+fn row_floats_finite(arrays: &OrderedArrays<'_>, row: usize) -> bool {
+    if let ValueCheck::Float64(vals) = arrays.value
+        && !vals[row].is_finite()
+    {
+        return false;
+    }
+    arrays.extra_floats.iter().all(|col| col[row].is_finite())
+}
+
 fn prepare_indexed(
     input: &Batch,
     columns: OrderedColumns,
+    extra_value_cols: &[usize],
+    allow_integer_value: bool,
     stop: &CancellationToken,
 ) -> Option<PreparedInput> {
     let batches = slice_batches(input, CHUNK_ROWS)?;
-    let mut encoder = IndexedEncoder::default();
+    let mut encoder = IndexedEncoder::new();
     let mut blocks = Vec::with_capacity(batches.len());
     for batch in &batches {
-        blocks.push(encoder.encode_batch(batch, columns, stop)?);
+        blocks.push(encoder.encode_batch(
+            batch,
+            columns,
+            extra_value_cols,
+            allow_integer_value,
+            stop,
+        )?);
     }
-    let entities = encoder.dictionary.len();
+    let entities = encoder.dict.len();
     drop(encoder);
     let total_rows = batches.iter().map(RecordBatch::num_rows).sum();
     Some(PreparedInput {
@@ -670,9 +1005,31 @@ pub(crate) fn prepare_ordered_input(
     partitions: usize,
     stop: &CancellationToken,
 ) -> Option<PreparedInput> {
-    match try_prepare_periodic(input, columns, kind, partitions, stop) {
+    prepare_ordered_input_ext(input, columns, &[], false, kind, partitions, stop)
+}
+
+pub(crate) fn prepare_ordered_input_ext(
+    input: &Batch,
+    columns: OrderedColumns,
+    extra_value_cols: &[usize],
+    allow_integer_value: bool,
+    kind: ParallelExactKind,
+    partitions: usize,
+    stop: &CancellationToken,
+) -> Option<PreparedInput> {
+    match try_prepare_periodic(
+        input,
+        columns,
+        extra_value_cols,
+        allow_integer_value,
+        kind,
+        partitions,
+        stop,
+    ) {
         PeriodicStatus::Ready(prepared) => Some(prepared),
         PeriodicStatus::Invalid => None,
-        PeriodicStatus::NonPeriodic => prepare_indexed(input, columns, stop),
+        PeriodicStatus::NonPeriodic => {
+            prepare_indexed(input, columns, extra_value_cols, allow_integer_value, stop)
+        }
     }
 }

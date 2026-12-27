@@ -437,7 +437,9 @@ impl RollingKernelPlan {
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<InPlaceRouting<'a>> {
         let _stage = observer.map(|recorder| recorder.stage(RollingStage::EntityResolution));
-        if let Some(entities) = super::direct_entity_column(self, input) {
+        if let Some(super::DirectEntities::Utf8(entities)) =
+            super::direct_entity_column(self, input)
+        {
             return route_direct_entities(state, entities, node_id);
         }
         let routing = self.encoded_entity_routing(input, state.states.len().max(16), node_id)?;

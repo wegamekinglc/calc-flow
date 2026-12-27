@@ -27,7 +27,7 @@ use datafusion::{
 use datafusion_functions_nested::position::ArrayPosition;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum SqlExtremum {
+pub(super) enum SqlExtremum {
     #[default]
     Maximum,
     Minimum,
@@ -198,6 +198,36 @@ struct ArgmaxShape {
     parameters: WindowFunctionParams,
     extremum: SqlExtremum,
     sources: [Expr; 3],
+}
+
+pub(super) struct MatchedArgmax<'a> {
+    pub(super) projection: &'a Projection,
+    pub(super) window: &'a Window,
+    pub(super) output_index: usize,
+    pub(super) input: datafusion::common::Column,
+    pub(super) parameters: WindowFunctionParams,
+    pub(super) extremum: SqlExtremum,
+}
+
+pub(super) fn match_logical_argmax(node: &LogicalPlan) -> Option<MatchedArgmax<'_>> {
+    let LogicalPlan::Projection(projection) = node else {
+        return None;
+    };
+    let LogicalPlan::Window(window) = projection.input.as_ref() else {
+        return None;
+    };
+    let (output_index, shape) = single_argmax(projection, window)?;
+    if !float_input(window, &shape.input) {
+        return None;
+    }
+    Some(MatchedArgmax {
+        projection,
+        window,
+        output_index,
+        input: shape.input,
+        parameters: shape.parameters,
+        extremum: shape.extremum,
+    })
 }
 
 pub(super) fn rewrite(plan: &LogicalPlan) -> datafusion::common::Result<(LogicalPlan, usize)> {

@@ -4,10 +4,10 @@
 
 use std::{cmp::Ordering, collections::VecDeque, ops::Range};
 
-use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{array::ArrayRef, record_batch::RecordBatch};
 
 use super::{
-    append_column, append_u64_column, batch_values, build_nulls, mean_parallel_lanes, split_ranges,
+    batch_values, build_nulls, make_f64_array, make_u64_array, mean_parallel_lanes, split_ranges,
     tick_offsets,
 };
 use crate::Result;
@@ -67,8 +67,6 @@ pub(super) struct WindowRunCtx<'a> {
     pub(super) input_index: usize,
     pub(super) width: usize,
     pub(super) op: WindowOp,
-    pub(super) output_schema: &'a SchemaRef,
-    pub(super) node_id: &'a str,
 }
 
 pub(super) fn collect_tail_slices(
@@ -111,18 +109,18 @@ fn arg_dominated(back: f64, incoming: f64, descending: bool) -> bool {
     }
 }
 
-struct MonoDeque {
+pub(crate) struct MonoDeque {
     buf: VecDeque<(usize, f64)>,
 }
 
 impl MonoDeque {
-    fn new(window: usize) -> Self {
+    pub(crate) fn new(window: usize) -> Self {
         Self {
             buf: VecDeque::with_capacity(window),
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.buf.clear();
     }
 
@@ -138,7 +136,13 @@ impl MonoDeque {
     }
 
     #[inline]
-    fn push_extrema(&mut self, tick: usize, value: f64, window: usize, descending: bool) -> f64 {
+    pub(crate) fn push_extrema(
+        &mut self,
+        tick: usize,
+        value: f64,
+        window: usize,
+        descending: bool,
+    ) -> f64 {
         self.expire(tick, window);
         while self
             .buf
@@ -164,6 +168,36 @@ impl MonoDeque {
         self.buf.push_back((tick, value));
         let front_tick = self.buf.front().expect("non-empty monotonic deque").0;
         u64::try_from(tick - front_tick).expect("tick age fits u64")
+    }
+
+    /// Monotonic arg-extremum matching `SqlExtremumAgeAccumulator`: strictly
+    /// greater/less under `f64::total_cmp` (oldest tie wins, `+0.0 > -0.0`).
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "SQL argmax age returns Float64 matching SqlExtremumAgeAccumulator"
+    )]
+    #[inline]
+    pub(crate) fn push_arg_total_cmp(
+        &mut self,
+        tick: usize,
+        value: f64,
+        window: usize,
+        maximum: bool,
+    ) -> f64 {
+        self.expire(tick, window);
+        while self.buf.back().is_some_and(|&(_, prev)| {
+            let ord = value.total_cmp(&prev);
+            if maximum {
+                ord == Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            }
+        }) {
+            self.buf.pop_back();
+        }
+        self.buf.push_back((tick, value));
+        let front_tick = self.buf.front().expect("non-empty monotonic deque").0;
+        (tick - front_tick) as f64
     }
 }
 
@@ -301,7 +335,7 @@ fn run_extrema_chunk(
     base_tick: usize,
     window: usize,
     descending: bool,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = (window - 1).min(base_tick);
     let tail = collect_tail_slices(ctx.batches, range.start, ctx.width, need);
     let mut outs: Vec<Vec<f64>> = range
@@ -375,7 +409,7 @@ fn run_arg_chunk(
     base_tick: usize,
     window: usize,
     descending: bool,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = (window - 1).min(base_tick);
     let tail = collect_tail_slices(ctx.batches, range.start, ctx.width, need);
     let mut outs: Vec<Vec<u64>> = range
@@ -509,7 +543,7 @@ fn run_rank_u64_chunk(
     range: Range<usize>,
     base_tick: usize,
     window: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = (window - 1).min(base_tick);
     let tail = collect_tail_slices(ctx.batches, range.start, ctx.width, need);
     let mut outs: Vec<Vec<u64>> = range
@@ -543,7 +577,7 @@ fn run_quantile_f64_chunk(
     range: Range<usize>,
     base_tick: usize,
     window: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = (window - 1).min(base_tick);
     let tail = collect_tail_slices(ctx.batches, range.start, ctx.width, need);
     let mut outs: Vec<Vec<f64>> = range
@@ -577,23 +611,17 @@ fn finish_f64_chunk(
     range: Range<usize>,
     base_tick: usize,
     outs: Vec<Vec<f64>>,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
     let min_periods = ctx.op.effective_min_periods();
     for (b_idx, vals) in range.zip(outs) {
         let batch = &ctx.batches[b_idx];
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 fn finish_u64_chunk(
@@ -601,30 +629,20 @@ fn finish_u64_chunk(
     range: Range<usize>,
     base_tick: usize,
     outs: Vec<Vec<u64>>,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
     let min_periods = ctx.op.effective_min_periods();
     for (b_idx, vals) in range.zip(outs) {
         let batch = &ctx.batches[b_idx];
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_u64_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_u64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
-fn run_window_chunk(
-    ctx: WindowRunCtx<'_>,
-    range: Range<usize>,
-    base_tick: usize,
-) -> Result<Vec<RecordBatch>> {
+fn run_window_chunk(ctx: WindowRunCtx<'_>, range: Range<usize>, base_tick: usize) -> Vec<ArrayRef> {
     match ctx.op {
         WindowOp::Extrema {
             window, descending, ..
@@ -648,10 +666,10 @@ fn run_window_chunk(
 pub(super) fn execute_window_parallel(
     ctx: WindowRunCtx<'_>,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = mean_parallel_lanes(ctx.batches, workers);
     if lanes <= 1 {
-        return run_window_chunk(ctx, 0..ctx.batches.len(), 0);
+        return Ok(run_window_chunk(ctx, 0..ctx.batches.len(), 0));
     }
     let offsets = tick_offsets(ctx.batches, ctx.width);
     let ranges = split_ranges(ctx.batches.len(), lanes);
@@ -666,10 +684,8 @@ pub(super) fn execute_window_parallel(
         handles
             .into_iter()
             .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(super::super::internal_error(
-                        "batch periodic window lane panicked",
-                    ))
+                handle.join().map_err(|_| {
+                    super::super::internal_error("batch periodic window lane panicked")
                 })
             })
             .collect::<Result<Vec<_>>>()
