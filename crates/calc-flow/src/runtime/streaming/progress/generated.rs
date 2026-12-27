@@ -146,6 +146,19 @@ impl GeneratedWatermarkState {
     pub(crate) const fn last_emitted(&self) -> Option<EventTime> {
         self.last_emitted
     }
+
+    pub(super) const fn snapshot_progress(&self) -> (Option<i128>, Option<EventTime>) {
+        (self.max_observed_nanos, self.last_emitted)
+    }
+
+    pub(super) fn restore_progress(
+        &mut self,
+        max_observed_nanos: Option<i128>,
+        last_emitted: Option<EventTime>,
+    ) {
+        self.max_observed_nanos = max_observed_nanos;
+        self.last_emitted = last_emitted;
+    }
 }
 
 fn event_time_column_path(binding: &str) -> String {

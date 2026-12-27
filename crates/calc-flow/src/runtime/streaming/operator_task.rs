@@ -8,12 +8,14 @@ use std::{
 use async_trait::async_trait;
 use futures::{Future, FutureExt, future::select_all};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
 use super::entity_work::TaskEntityWorkClient;
 use super::{
     EnvelopeCost, StreamMessage, StreamMessageKind,
+    channel::{TryRecvOutcome, TrySendOutcome},
     context::{StreamTaskContext, wait_for_task_gate},
     failure::{indicator_diagnostic::SafeIndicatorDiagnostic, panic_message},
     local_edge::{LocalEdgeOwner, OperatorEdgeReceiver, OperatorEdgeSender},
@@ -118,6 +120,7 @@ pub(crate) struct OperatorIngress {
     receiver: Option<OperatorEdgeReceiver>,
     admission: Option<ingress_admission::Receiver>,
     saw_explicit_eof: bool,
+    sync_ingress_index: usize,
 }
 
 impl OperatorIngress {
@@ -132,6 +135,18 @@ impl OperatorIngress {
             receiver: Some(receiver.into()),
             admission: None,
             saw_explicit_eof: false,
+            sync_ingress_index: 0,
+        }
+    }
+
+    fn try_recv_nonblocking(&mut self) -> Result<TryRecvOutcome> {
+        match &mut self.admission {
+            Some(admission) => admission.try_recv_nonblocking(),
+            None => self
+                .receiver
+                .as_mut()
+                .expect("unprepared ingress")
+                .try_recv_nonblocking(),
         }
     }
 
@@ -1490,17 +1505,51 @@ async fn receive_operator_message_observing_pending(
     .await
 }
 
-async fn receive_operator_message(
-    inputs: &mut OperatorTaskInputs,
+fn try_receive_pass<'a>(
+    ingresses: impl Iterator<Item = (&'a String, &'a mut OperatorIngress)>,
+    barrier_alignment: &OperatorBarrierAlignment,
+) -> Result<Option<(Arc<str>, Option<StreamMessage>)>> {
+    for (name, ingress) in ingresses {
+        if !ingress_active(name, ingress, barrier_alignment) {
+            continue;
+        }
+        match ingress.try_recv_nonblocking()? {
+            TryRecvOutcome::Message(message) => {
+                return Ok(Some((ingress_key(name, ingress), Some(message))));
+            }
+            TryRecvOutcome::Closed => {
+                return Ok(Some((ingress_key(name, ingress), None)));
+            }
+            TryRecvOutcome::Empty => {}
+        }
+    }
+    Ok(None)
+}
+
+fn try_receive_ready(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
     barrier_alignment: &OperatorBarrierAlignment,
     last_ingress: Option<&str>,
+) -> Result<Option<(Arc<str>, Option<StreamMessage>)>> {
+    if let Some(last) = last_ingress {
+        let after = ingresses
+            .iter_mut()
+            .filter(|(name, _)| name.as_str() > last);
+        if let Some(found) = try_receive_pass(after, barrier_alignment)? {
+            return Ok(Some(found));
+        }
+        let up_to = ingresses
+            .iter_mut()
+            .filter(|(name, _)| name.as_str() <= last);
+        return try_receive_pass(up_to, barrier_alignment);
+    }
+    try_receive_pass(ingresses.iter_mut(), barrier_alignment)
+}
+
+fn finalize_received_message(
+    inputs: &OperatorTaskInputs,
+    (ingress_name, message): (Arc<str>, Option<StreamMessage>),
 ) -> Result<Option<(Arc<str>, StreamMessage)>> {
-    let received = tokio::select! {
-        biased;
-        () = inputs.context.job().cancellation().cancelled() => return Ok(None),
-        received = receive_ready(&mut inputs.ingresses, barrier_alignment, last_ingress) => received?,
-    };
-    let (ingress_name, message) = received;
     match message {
         Some(message) => Ok(Some((ingress_name, message))),
         None if inputs.context.job().cancellation().is_cancelled() => Ok(None),
@@ -1508,6 +1557,29 @@ async fn receive_operator_message(
             edge: inputs.ingresses[ingress_name.as_ref()].edge_id.clone(),
         }),
     }
+}
+
+async fn receive_operator_message(
+    inputs: &mut OperatorTaskInputs,
+    barrier_alignment: &OperatorBarrierAlignment,
+    last_ingress: Option<&str>,
+) -> Result<Option<(Arc<str>, StreamMessage)>> {
+    let cancellation = inputs.context.job().cancellation();
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    let received = if let Some(received) =
+        try_receive_ready(&mut inputs.ingresses, barrier_alignment, last_ingress)?
+    {
+        received
+    } else {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(None),
+            received = receive_ready(&mut inputs.ingresses, barrier_alignment, last_ingress) => received?,
+        }
+    };
+    finalize_received_message(inputs, received)
 }
 
 async fn dispatch_or_cancel(
@@ -2374,70 +2446,28 @@ fn operator_barrier_mismatch(
     }
 }
 
-async fn dispatch_data(
+fn take_data_ingress(
     inputs: &mut OperatorTaskInputs,
     ingress_name: &str,
-    message: StreamMessage,
-    input_watermark: Option<EventTime>,
-    ingress_progress: &IngressProgressSnapshot,
-) -> Result<()> {
-    let preparation = inputs
-        .ingresses
-        .get_mut(ingress_name)
-        .and_then(|ingress| ingress.admission.as_mut())
-        .and_then(ingress_admission::Receiver::take_preparation);
-    let batch = message
-        .as_data()
-        .expect("data kind always carries a batch")
-        .clone();
-    let cost = EnvelopeCost::of_message(&message)?;
-    inputs.metrics.record_input(cost)?;
-    inputs.progress.record_input()?;
-    let processing_timer = inputs.metrics.timer();
-    let callback = inputs
-        .progress
-        .begin_rolling(RollingCallback::Data, inputs.context.job().cancellation());
-    if let Some(callback) = &callback {
-        callback
-            .recorder()
-            .add(RollingWork::InputRows, batch.num_rows());
+) -> (usize, Option<crate::operator::ingress::Preparation>) {
+    match inputs.ingresses.get_mut(ingress_name) {
+        Some(ingress) => (
+            ingress.sync_ingress_index,
+            ingress
+                .admission
+                .as_mut()
+                .and_then(ingress_admission::Receiver::take_preparation),
+        ),
+        None => (0, None),
     }
-    let result = if sync_adapter::is_sync(&inputs.operator) {
-        let rolling = callback
-            .as_ref()
-            .map(|callback| callback.recorder().clone());
-        sync_adapter::data(inputs, batch, input_watermark, rolling).await
-    } else {
-        let output_budget = inputs.progress.output_budget(&inputs.outputs);
-        let late_metrics: Arc<dyn LateMetricSink> = Arc::new(inputs.progress.clone());
-        let context = StreamOperatorContext::for_task(
-            inputs.context.job(),
-            &inputs.node_id,
-            input_watermark,
-            ingress_progress.clone(),
-            output_budget,
-            late_metrics,
-        )
-        .with_task_id(inputs.context.task_id());
-        let context = attach_rolling_context(context, callback.as_ref());
-        let context = context.with_ingress_preparation(preparation.as_ref());
-        #[cfg(test)]
-        let context = attach_entity_context(context, inputs.entity_work.as_ref());
-        let mut collector = ChannelStreamCollector::new(
-            &inputs.node_id,
-            inputs.context.job().job_id(),
-            &inputs.output_ports,
-            &mut inputs.outputs,
-            inputs.context.job().cancellation(),
-            &inputs.progress,
-            &inputs.metrics,
-        )
-        .with_rolling_metrics(context.rolling_metrics());
-        inputs
-            .operator
-            .process_data(ingress_name, batch, &context, &mut collector)
-            .await
-    };
+}
+
+fn complete_data_dispatch(
+    inputs: &OperatorTaskInputs,
+    callback: Option<RollingCallbackGuard>,
+    result: Result<()>,
+    processing_timer: &super::metrics::MetricsTimer,
+) -> Result<()> {
     if let Some(callback) = callback {
         callback.complete(&result);
     }
@@ -2455,7 +2485,90 @@ async fn dispatch_data(
     }
     inputs
         .metrics
-        .record_data_completion(&processing_timer, &inputs.progress.snapshot())
+        .record_data_completion(processing_timer, &inputs.progress.snapshot())
+}
+
+async fn dispatch_data(
+    inputs: &mut OperatorTaskInputs,
+    ingress_name: &str,
+    message: StreamMessage,
+    input_watermark: Option<EventTime>,
+    ingress_progress: &IngressProgressSnapshot,
+) -> Result<()> {
+    let (ingress_index, preparation) = take_data_ingress(inputs, ingress_name);
+    let cost = EnvelopeCost::of_message(&message)?;
+    let batch = message
+        .into_data()
+        .expect("data kind always carries a batch");
+    inputs.metrics.record_input(cost)?;
+    inputs.progress.record_input()?;
+    let processing_timer = inputs.metrics.timer();
+    let callback = inputs
+        .progress
+        .begin_rolling(RollingCallback::Data, inputs.context.job().cancellation());
+    if let Some(callback) = &callback {
+        callback
+            .recorder()
+            .add(RollingWork::InputRows, batch.num_rows());
+    }
+    let result = if sync_adapter::is_sync(&inputs.operator) {
+        let rolling = callback
+            .as_ref()
+            .map(|callback| callback.recorder().clone());
+        sync_adapter::data(inputs, ingress_index, batch, input_watermark, rolling).await
+    } else {
+        dispatch_async_data(
+            inputs,
+            ingress_name,
+            batch,
+            input_watermark,
+            ingress_progress,
+            preparation.as_ref(),
+            callback.as_ref(),
+        )
+        .await
+    };
+    complete_data_dispatch(inputs, callback, result, &processing_timer)
+}
+
+async fn dispatch_async_data(
+    inputs: &mut OperatorTaskInputs,
+    ingress_name: &str,
+    batch: Batch,
+    input_watermark: Option<EventTime>,
+    ingress_progress: &IngressProgressSnapshot,
+    preparation: Option<&crate::operator::ingress::Preparation>,
+    callback: Option<&RollingCallbackGuard>,
+) -> Result<()> {
+    let output_budget = inputs.progress.output_budget(&inputs.outputs);
+    let late_metrics: Arc<dyn LateMetricSink> = Arc::new(inputs.progress.clone());
+    let context = StreamOperatorContext::for_task(
+        inputs.context.job(),
+        &inputs.node_id,
+        input_watermark,
+        ingress_progress.clone(),
+        output_budget,
+        late_metrics,
+    )
+    .with_task_id(inputs.context.task_id());
+    let context = attach_rolling_context(context, callback);
+    let context = context.with_ingress_preparation(preparation);
+    #[cfg(test)]
+    let context = attach_entity_context(context, inputs.entity_work.as_ref());
+    let mut collector = ChannelStreamCollector::new(
+        &inputs.node_id,
+        inputs.context.job().job_id(),
+        &inputs.output_ports,
+        &mut inputs.outputs,
+        inputs.context.job().cancellation(),
+        &inputs.progress,
+        &inputs.metrics,
+    )
+    .with_rolling_metrics(context.rolling_metrics());
+    inputs
+        .operator
+        .process_data(ingress_name, batch, &context, &mut collector)
+        .await
 }
 
 async fn dispatch_watermark_handler(
@@ -2563,7 +2676,7 @@ async fn dispatch_idle(
 async fn dispatch_progress_transition(
     inputs: &mut OperatorTaskInputs,
     ingress_name: &str,
-    emissions: Vec<ProgressEmissionKind>,
+    emissions: SmallVec<[ProgressEmissionKind; 2]>,
     mut previous_watermark: Option<EventTime>,
     ingress_progress: IngressProgressSnapshot,
     aggregate_input_frontier: Option<EventTime>,
@@ -2641,7 +2754,7 @@ async fn dispatch_progress_transition(
 async fn apply_progress_emissions(
     inputs: &mut OperatorTaskInputs,
     ingress_name: &str,
-    emissions: Vec<ProgressEmissionKind>,
+    emissions: SmallVec<[ProgressEmissionKind; 2]>,
     previous_watermark: &mut Option<EventTime>,
     ingress_progress: &IngressProgressSnapshot,
 ) -> Result<bool> {
@@ -2812,7 +2925,7 @@ impl OperatorInputProgress {
         &mut self,
         ingress: &str,
         input: AggregateInput,
-    ) -> Result<Vec<ProgressEmissionKind>> {
+    ) -> Result<SmallVec<[ProgressEmissionKind; 2]>> {
         let ordinal =
             *self
                 .ordinal_by_ingress
@@ -2828,7 +2941,7 @@ impl OperatorInputProgress {
                 emissions
                     .into_iter()
                     .map(|emission| emission.kind)
-                    .collect::<Vec<_>>()
+                    .collect::<SmallVec<[ProgressEmissionKind; 2]>>()
             })
             .map_err(super::progress::types::ProgressFailure::into_existing_error)?;
         let activity = self
@@ -2901,21 +3014,14 @@ async fn forward_control(
     message: StreamMessage,
     context: &super::StreamJobContext,
 ) -> Result<()> {
+    let cost = EnvelopeCost::of_message(&message)?;
+    let cancellation = context.cancellation();
+    let job_id = context.job_id();
     for (port, senders) in outputs {
         if !control::forwards_control(late_output_ports.contains(port), &message) {
             continue;
         }
-        for sender in senders {
-            tokio::select! {
-                biased;
-                () = context.cancellation().cancelled() => {
-                    return Err(CalcFlowError::Cancelled {
-                        run_id: context.job_id().to_string(),
-                    });
-                }
-                result = sender.send(message.clone()) => result?,
-            }
-        }
+        send_emission_with_cost(senders, message.clone(), cost, cancellation, job_id, None).await?;
     }
     Ok(())
 }
@@ -3063,6 +3169,15 @@ async fn send_observed_edge(
     job_id: u64,
     observation: Option<&RollingMetricsRecorder>,
 ) -> Result<()> {
+    if cancellation.is_cancelled() {
+        return Err(CalcFlowError::Cancelled {
+            run_id: job_id.to_string(),
+        });
+    }
+    let message = match sender.try_send_with_cost(message, cost)? {
+        TrySendOutcome::Sent => return Ok(()),
+        TrySendOutcome::Full(message) => message,
+    };
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(CalcFlowError::Cancelled {

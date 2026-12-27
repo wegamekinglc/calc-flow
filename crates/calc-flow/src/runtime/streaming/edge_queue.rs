@@ -17,11 +17,18 @@ struct QueuedMessage {
 }
 
 #[derive(Default)]
+struct WaiterFlags {
+    producer: bool,
+    consumer: bool,
+}
+
+#[derive(Default)]
 struct ChannelState {
     queue: VecDeque<QueuedMessage>,
     charged: EnvelopeCost,
     receiver_closed: bool,
     sender_closed: bool,
+    waiters: WaiterFlags,
     high_water: EnvelopeCost,
     blocked_sends: u64,
     blocked_duration: Duration,
@@ -34,8 +41,16 @@ pub(super) struct EdgeQueueCore {
     state: Mutex<ChannelState>,
 }
 
-pub(super) enum Dequeue {
-    Message(StreamMessage),
+pub(super) struct EnqueueOutcome {
+    pub(super) admitted: bool,
+    pub(super) wake_consumer: bool,
+}
+
+pub(super) enum DequeueOutcome {
+    Message {
+        message: StreamMessage,
+        wake_producer: bool,
+    },
     Empty,
     Closed,
 }
@@ -170,13 +185,56 @@ impl EdgeQueueCore {
         })
     }
 
-    pub(super) fn try_enqueue(
+    fn handle_full_queue(
+        &self,
+        state: &mut ChannelState,
+        blocked_since: &mut Option<tokio::time::Instant>,
+        metrics_blocked_since: &mut Option<MetricsTimer>,
+        arm_wait: bool,
+        record_wait: bool,
+    ) -> Result<EnqueueOutcome> {
+        if record_wait {
+            self.begin_wait(state, blocked_since, metrics_blocked_since)?;
+        }
+        if arm_wait {
+            state.waiters.producer = true;
+        }
+        Ok(EnqueueOutcome {
+            admitted: false,
+            wake_consumer: false,
+        })
+    }
+
+    fn dequeue_front(&self, state: &mut ChannelState) -> Result<DequeueOutcome> {
+        let entry = state.queue.front().expect("non-empty queue owns its front");
+        let cost = EnvelopeCost::new(1, entry.rows, entry.bytes);
+        if self.metrics.is_recording() {
+            self.metrics
+                .record_dequeue(EdgeTraffic::of_message(&entry.message, cost)?)?;
+        }
+        let charged = state.charged.checked_sub(&cost)?;
+        let QueuedMessage { message, .. } = state
+            .queue
+            .pop_front()
+            .expect("locked queue still owns its front");
+        state.charged = charged;
+        state.waiters.consumer = false;
+        let wake_producer = std::mem::take(&mut state.waiters.producer);
+        Ok(DequeueOutcome::Message {
+            message,
+            wake_producer,
+        })
+    }
+
+    pub(super) fn try_enqueue_inner(
         &self,
         message: &mut Option<StreamMessage>,
         cost: EnvelopeCost,
         blocked_since: &mut Option<tokio::time::Instant>,
         metrics_blocked_since: &mut Option<MetricsTimer>,
-    ) -> Result<bool> {
+        arm_wait: bool,
+        record_wait: bool,
+    ) -> Result<EnqueueOutcome> {
         let mut state = self.state.lock();
         if state.receiver_closed {
             return Err(CalcFlowError::EdgeClosed {
@@ -184,8 +242,13 @@ impl EdgeQueueCore {
             });
         }
         let Some(next) = admitted_charge(state.charged, cost, self.budget) else {
-            self.begin_wait(&mut state, blocked_since, metrics_blocked_since)?;
-            return Ok(false);
+            return self.handle_full_queue(
+                &mut state,
+                blocked_since,
+                metrics_blocked_since,
+                arm_wait,
+                record_wait,
+            );
         };
         self.prepare_enqueue(
             &mut state,
@@ -195,6 +258,8 @@ impl EdgeQueueCore {
             *blocked_since,
             metrics_blocked_since.as_ref(),
         )?;
+        state.waiters.producer = false;
+        let wake_consumer = std::mem::take(&mut state.waiters.consumer);
         state.queue.push_back(QueuedMessage {
             message: message
                 .take()
@@ -202,30 +267,25 @@ impl EdgeQueueCore {
             rows: cost.rows(),
             bytes: cost.bytes(),
         });
-        Ok(true)
+        Ok(EnqueueOutcome {
+            admitted: true,
+            wake_consumer,
+        })
     }
 
-    pub(super) fn try_dequeue(&self) -> Result<Dequeue> {
+    pub(super) fn try_dequeue_inner(&self, arm_wait: bool) -> Result<DequeueOutcome> {
         let mut state = self.state.lock();
-        if let Some(entry) = state.queue.front() {
-            let cost = EnvelopeCost::new(1, entry.rows, entry.bytes);
-            if self.metrics.is_recording() {
-                self.metrics
-                    .record_dequeue(EdgeTraffic::of_message(&entry.message, cost)?)?;
-            }
-            let charged = state.charged.checked_sub(&cost)?;
-            let QueuedMessage { message, .. } = state
-                .queue
-                .pop_front()
-                .expect("locked queue still owns its front");
-            state.charged = charged;
-            return Ok(Dequeue::Message(message));
+        if !state.queue.is_empty() {
+            return self.dequeue_front(&mut state);
         }
-        Ok(if state.receiver_closed || state.sender_closed {
-            Dequeue::Closed
-        } else {
-            Dequeue::Empty
-        })
+        if state.receiver_closed || state.sender_closed {
+            state.waiters.consumer = false;
+            return Ok(DequeueOutcome::Closed);
+        }
+        if arm_wait {
+            state.waiters.consumer = true;
+        }
+        Ok(DequeueOutcome::Empty)
     }
 
     #[cfg(test)]
@@ -238,12 +298,15 @@ impl EdgeQueueCore {
     }
 
     pub(super) fn close_receiver(&self) {
-        self.state.lock().receiver_closed = true;
+        let mut state = self.state.lock();
+        state.receiver_closed = true;
+        state.waiters.producer = false;
     }
 
     pub(super) fn drop_receiver(&self) {
         let mut state = self.state.lock();
         state.receiver_closed = true;
+        state.waiters.producer = false;
         self.metrics.record_drop(state.charged);
         let backlog = std::mem::take(&mut state.queue);
         state.charged = EnvelopeCost::ZERO;
@@ -254,7 +317,9 @@ impl EdgeQueueCore {
     }
 
     pub(super) fn close_sender(&self) {
-        self.state.lock().sender_closed = true;
+        let mut state = self.state.lock();
+        state.sender_closed = true;
+        state.waiters.consumer = false;
     }
 }
 
@@ -274,8 +339,9 @@ mod tests {
             let cost = queue.message_cost(message.as_ref().unwrap()).unwrap();
             assert!(
                 queue
-                    .try_enqueue(&mut message, cost, &mut None, &mut None)
+                    .try_enqueue_inner(&mut message, cost, &mut None, &mut None, false, false)
                     .unwrap()
+                    .admitted
             );
         }
         queue
@@ -294,10 +360,68 @@ mod tests {
         let queue = backlog();
         queue.close_receiver();
         assert_eq!(queue.metrics().queue_depth, 4096);
-        assert!(matches!(queue.try_dequeue().unwrap(), Dequeue::Message(_)));
+        assert!(matches!(
+            queue.try_dequeue_inner(false).unwrap(),
+            DequeueOutcome::Message { .. }
+        ));
         queue.drop_receiver();
         assert_eq!(queue.state.lock().queue.capacity(), 0);
         assert_eq!(queue.metrics().queue_depth, 0);
         assert_eq!(queue.metrics().high_water_depth, 4096);
+    }
+
+    #[test]
+    fn nonblocking_full_enqueue_preserves_wait_metrics_and_waiter_flags() {
+        let queue = EdgeQueueCore::new(
+            "unit".into(),
+            EdgeBudget::new(1, 1024).unwrap(),
+            &MetricsRecorder::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            queue.try_dequeue_inner(false).unwrap(),
+            DequeueOutcome::Empty
+        ));
+        assert!(!queue.state.lock().waiters.consumer);
+        assert!(matches!(
+            queue.try_dequeue_inner(true).unwrap(),
+            DequeueOutcome::Empty
+        ));
+        assert!(queue.state.lock().waiters.consumer);
+
+        let mut first = Some(StreamMessage::idle());
+        let cost = queue.message_cost(first.as_ref().unwrap()).unwrap();
+        let outcome = queue
+            .try_enqueue_inner(&mut first, cost, &mut None, &mut None, false, false)
+            .unwrap();
+        assert!(outcome.admitted);
+        assert!(outcome.wake_consumer);
+        assert!(!queue.state.lock().waiters.consumer);
+
+        let mut second = Some(StreamMessage::idle());
+        let full = queue
+            .try_enqueue_inner(&mut second, cost, &mut None, &mut None, false, false)
+            .unwrap();
+        assert!(!full.admitted);
+        assert!(!full.wake_consumer);
+        assert!(second.is_some());
+        assert_eq!(queue.metrics().blocked_sends, 0);
+        assert!(!queue.state.lock().waiters.producer);
+
+        let armed = queue
+            .try_enqueue_inner(&mut second, cost, &mut None, &mut None, true, true)
+            .unwrap();
+        assert!(!armed.admitted);
+        assert_eq!(queue.metrics().blocked_sends, 1);
+        assert!(queue.state.lock().waiters.producer);
+
+        assert!(matches!(
+            queue.try_dequeue_inner(false).unwrap(),
+            DequeueOutcome::Message {
+                wake_producer: true,
+                ..
+            }
+        ));
+        assert!(!queue.state.lock().waiters.producer);
     }
 }

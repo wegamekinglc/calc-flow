@@ -8,7 +8,8 @@ use super::{
     AssertUnwindSafe, BTreeMap, Batch, CalcFlowError, CancellationToken, CompiledStreamOperator,
     EventTime, FutureExt, IngressProgress, OperatorCooperation, OperatorEdgeReceiver,
     OperatorIngress, OperatorInputProgress, OperatorTaskInputs, Result, StreamMessage,
-    StreamMessageKind, TaskFailureSignal, TaskId, contain_task_panic, mpsc, run_operator_loop,
+    StreamMessageKind, TaskFailureSignal, TaskId, TryRecvOutcome, contain_task_panic, mpsc,
+    run_operator_loop,
 };
 use crate::operator::{
     AsofIngressPlan, JoinIngressPlan,
@@ -64,6 +65,19 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    pub(super) fn try_recv_nonblocking(&mut self) -> Result<TryRecvOutcome> {
+        match self.ready.try_recv() {
+            Ok(envelope) => {
+                let envelope = envelope?;
+                self.preparation = envelope.preparation;
+                self.consumed = Some(envelope.consumed);
+                Ok(TryRecvOutcome::Message(envelope.message))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(TryRecvOutcome::Empty),
+            Err(mpsc::error::TryRecvError::Disconnected) => Ok(TryRecvOutcome::Closed),
+        }
+    }
+
     pub(super) async fn recv(&mut self) -> Result<Option<StreamMessage>> {
         let Some(envelope) = self.ready.recv().await else {
             return Ok(None);

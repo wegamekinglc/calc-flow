@@ -444,7 +444,7 @@ impl Invocation<'_> {
         state: &mut ReplayNode,
         previous: Option<EventTime>,
         snapshot: IngressProgressSnapshot,
-        emissions: Vec<ProgressEmissionKind>,
+        emissions: smallvec::SmallVec<[ProgressEmissionKind; 2]>,
         collector: &mut EdgeCollector,
         pending: &mut Vec<StreamMessage>,
     ) -> Result<Vec<EventKind>> {
@@ -478,7 +478,7 @@ impl Invocation<'_> {
         state: &mut ReplayNode,
         previous: Option<EventTime>,
         snapshot: &IngressProgressSnapshot,
-        emissions: Vec<ProgressEmissionKind>,
+        emissions: smallvec::SmallVec<[ProgressEmissionKind; 2]>,
         collector: &mut EdgeCollector,
         pending: &mut Vec<StreamMessage>,
     ) -> Result<(bool, bool)> {

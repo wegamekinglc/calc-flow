@@ -977,6 +977,8 @@ fn node_rejection(operator: &CompiledStreamOperator) -> Option<String> {
         | CompiledStreamOperator::SyncArraySequence(_)
         | CompiledStreamOperator::SyncExpression(_)
         | CompiledStreamOperator::SyncRolling(_)
+        | CompiledStreamOperator::SyncUnion(_)
+        | CompiledStreamOperator::SyncCrossSection(_)
         | CompiledStreamOperator::Rolling(_)
         | CompiledStreamOperator::CrossSection(_)
         | CompiledStreamOperator::Union(_) => return None,
