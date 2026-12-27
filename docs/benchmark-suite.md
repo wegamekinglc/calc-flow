@@ -847,8 +847,10 @@ removed case still fails.
 The Join and SQL/DataFusion targets each compile a common harness against
 both product revisions. Each requires its own exact migration declaration
 when the baseline benchmark source differs. Join retains its five cases.
-The seven SQL cases use the same queries on both sides, including a table
-alias that keeps the arithmetic projection on matching DataFusion plans.
+The seven SQL cases use the same queries on both sides. The arithmetic
+projection and the `price > 105.0` filter alias the input table to keep both
+engines on matching DataFusion plans. Their self-tests check plan hashes
+and output partition row counts at one and four partitions.
 The SQL binary reads its product's lock at build time so the dependency
 fingerprint survives cleanup of the temporary build directory.
 Two pinned DataFusion 55 baselines retain their six-case SQL harness after

@@ -585,13 +585,6 @@ fn compile_field(field: &Field) -> Option<FastField> {
 }
 
 pub(super) struct FastSchema {
-    #[cfg(any(
-        feature = "kafka",
-        feature = "http",
-        feature = "websocket",
-        feature = "jetstream"
-    ))]
-    schema: SchemaRef,
     fields: Box<[FastField]>,
     required_mask: u64,
     all_mask: u64,
@@ -618,13 +611,6 @@ impl FastSchema {
             (1_u64 << len) - 1
         };
         Some(Self {
-            #[cfg(any(
-                feature = "kafka",
-                feature = "http",
-                feature = "websocket",
-                feature = "jetstream"
-            ))]
-            schema: Arc::clone(schema),
             fields: fields.into_boxed_slice(),
             required_mask,
             all_mask,
@@ -656,18 +642,12 @@ pub(crate) struct FastGroupDecoder {
 }
 
 impl FastGroupDecoder {
-    #[cfg(any(
-        feature = "kafka",
-        feature = "http",
-        feature = "websocket",
-        feature = "jetstream"
-    ))]
     pub(super) fn new(schema: &SchemaRef, capacity: usize) -> Option<Self> {
         let fast_schema = FastSchema::compile(schema)?;
         let cap = capacity.clamp(1, 16_384);
         let builders = fast_schema.fields.iter().map(|f| (f.ctor)(cap)).collect();
         Some(Self {
-            output_schema: Arc::clone(&fast_schema.schema),
+            output_schema: Arc::clone(schema),
             schema: fast_schema,
             projection: None,
             builders,
@@ -739,7 +719,6 @@ impl FastGroupDecoder {
         self.needs_reset = true;
     }
 
-    #[cfg(feature = "file")]
     pub(super) fn push_single_object(&mut self, line: &[u8]) -> Result<(), FastError> {
         if self.needs_reset {
             for builder in &mut self.builders {

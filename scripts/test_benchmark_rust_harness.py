@@ -125,10 +125,15 @@ class CommonSqlHarnessTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "common.*harness"):
                     _stamp_fingerprints(pair, {})
 
-    def test_projection_migration_is_pinned_to_the_published_harness(self):
-        original = "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f"
+    def test_sql_migrations_are_pinned_to_the_published_harnesses(self):
+        before_projection = (
+            "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f"
+        )
+        before_filter = (
+            "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba"
+        )
         measured = digest((rust_harness.ROOT / SQL_BENCH).read_bytes())
-        for source in (original, *rust_harness.PRE_ASOF_SQL):
+        for source in (before_filter, before_projection, *rust_harness.PRE_ASOF_SQL):
             with self.subTest(source=source):
                 migration = rust_harness._declaration(SQL, source, measured)
                 self.assertIsNotNone(migration)

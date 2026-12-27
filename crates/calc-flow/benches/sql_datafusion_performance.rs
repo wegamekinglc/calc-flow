@@ -473,10 +473,8 @@ fn workloads() -> [Workload; 7] {
                 average(20)
             ),
         },
-        // Keep both engines on the same DataFusion physical plan. A table
-        // alias keeps the affine projection off Calc Flow's bare-scan native
-        // path without changing the arithmetic. A float predicate likewise
-        // avoids the native UInt64 modulo specialization in the filter.
+        // Table aliases keep the projection and filter off Calc Flow's native
+        // bare-scan path so both engines run matching DataFusion plans.
         Workload {
             name: "projection",
             window: 0,
@@ -493,8 +491,8 @@ fn workloads() -> [Workload; 7] {
             output_column: "value",
             identity: RowIdentity::Row,
             dimension: false,
-            sql: "SELECT event_time, sequence, symbol, price AS value FROM input \
-                  WHERE price > 105.0"
+            sql: "SELECT event_time, sequence, symbol, prices.price AS value \
+                  FROM input AS prices WHERE prices.price > 105.0"
                 .to_owned(),
         },
         Workload {
@@ -2222,7 +2220,7 @@ async fn run_operator_workload_tests() -> BenchResult<()> {
         operator_workload_case_is_valid(&args, workload, &batch).await?;
     }
 
-    // Exercise all four partitions at the scheduled projection boundary.
+    // Both row-local queries must stay comparable with four active partitions.
     let args = Args {
         profile: Profile::MatchedAdaptive,
         partitions: 4,
@@ -2232,11 +2230,13 @@ async fn run_operator_workload_tests() -> BenchResult<()> {
     };
     let records = input_batches(args.rows, args.entities, args.batch_size)?;
     let batch = benchmark_batch(records, args.entities)?;
-    let projection = workloads()
-        .into_iter()
-        .find(|workload| workload.name == "projection")
-        .ok_or("missing projection workload")?;
-    operator_workload_case_is_valid(&args, &projection, &batch).await
+    for workload in workloads()
+        .iter()
+        .filter(|workload| matches!(workload.name, "projection" | "filter"))
+    {
+        operator_workload_case_is_valid(&args, workload, &batch).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

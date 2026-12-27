@@ -129,6 +129,34 @@
     },
     {
       "target": "sql_datafusion_performance",
+      "baseline_sha256": "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba",
+      "candidate_sha256": "ba73188a78ededebcdcda251336a9a89d4046a22b7072597df16cf395148f3a0",
+      "reason": "Both products run the same seven queries. Aliasing the filter input keeps price > 105.0 on matching DataFusion plans. The four-partition self-test now covers the filter. Fixtures, outputs, samples and timing boundaries are unchanged.",
+      "reference": "DAL-685 / Complete benchmark suite 52014955867"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
+      "candidate_sha256": "ba73188a78ededebcdcda251336a9a89d4046a22b7072597df16cf395148f3a0",
+      "reason": "The common harness captures each product lock and aliases the inputs for price * 2 + 1 and price > 105.0 to keep both engines on matching DataFusion plans. All seven fixtures, outputs, samples and timing boundaries are unchanged.",
+      "reference": "DAL-663 / DAL-685"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "edeac3050279be916529bcddb23e039afba1be2afd3bfaf005cc1b973c86083b",
+      "candidate_sha256": "ba73188a78ededebcdcda251336a9a89d4046a22b7072597df16cf395148f3a0",
+      "reason": "The DataFusion 55 baseline keeps its six-case harness. The candidate retains the declared 1T/4T profiles, auto_rows and auto_plan metadata, separate ASOF case and build lock capture. Aliases preserve projection arithmetic and the price > 105.0 filter on DataFusion. Dependency checks remain independent.",
+      "reference": "DAL-607 / 07dc169e to 55017044 / DAL-663 / DAL-685"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "0e0a25159e20e4a1a28d5851fe15e8221c26c1e83140cc528e2bcfc7ec486579",
+      "candidate_sha256": "ba73188a78ededebcdcda251336a9a89d4046a22b7072597df16cf395148f3a0",
+      "reason": "The DataFusion 55 baseline keeps its six-case harness. The candidate retains the separate ASOF case and build lock capture. Aliases preserve projection arithmetic and the price > 105.0 filter on DataFusion. The original six fixtures and sampling boundaries are unchanged. Dependency checks remain independent.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 55017044 / DAL-663 / DAL-685"
+    },
+    {
+      "target": "sql_datafusion_performance",
       "baseline_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
       "candidate_sha256": "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba",
       "reason": "Both products run the same SQL harness. The projection aliases its input to keep price * 2 + 1 on matching DataFusion physical plans. The build captures the product lock before mirror cleanup. All seven workloads retain their fixtures, sample counts, timing boundaries and evidence checks.",

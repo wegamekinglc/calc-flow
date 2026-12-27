@@ -349,11 +349,14 @@ impl FixedGroupDecoder {
     }
 }
 
-#[cfg(feature = "file")]
 pub(crate) struct FastNdjsonDecoder(fast::FastGroupDecoder);
 
-#[cfg(feature = "file")]
 impl FastNdjsonDecoder {
+    pub(crate) fn new(schema: &SchemaRef, batch_rows: usize) -> Option<Self> {
+        fast::FastGroupDecoder::new(schema, batch_rows).map(Self)
+    }
+
+    #[cfg(feature = "file")]
     pub(crate) fn new_projected(
         schema: &SchemaRef,
         projected: &SchemaRef,
@@ -372,6 +375,7 @@ impl FastNdjsonDecoder {
         self.0.push_single_object(line).is_ok()
     }
 
+    #[cfg(feature = "file")]
     pub(crate) fn discard_partial(&mut self) {
         self.0.discard_partial();
     }
