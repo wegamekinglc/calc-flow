@@ -493,13 +493,262 @@ fn eval_f64_infallible_if_else(
     Ok((else_v, nulls))
 }
 
+fn match_nan_to_null_col(expr: &FloatExpr) -> Option<usize> {
+    let FloatExpr::Case {
+        branches,
+        else_expr: Some(else_e),
+    } = expr
+    else {
+        return None;
+    };
+    let [(BoolExpr::IsNan(arg), FloatExpr::Null)] = branches.as_slice() else {
+        return None;
+    };
+    let (FloatExpr::Col(a), FloatExpr::Col(b)) = (arg.as_ref(), else_e.as_ref()) else {
+        return None;
+    };
+    (a == b).then_some(*a)
+}
+
+fn try_fused_f64_nan_to_null(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let [(BoolExpr::IsNan(arg), FloatExpr::Null)] = branches else {
+        return None;
+    };
+    let (FloatExpr::Col(idx), Some(FloatExpr::Col(else_idx))) = (arg.as_ref(), else_expr) else {
+        return None;
+    };
+    if idx != else_idx {
+        return None;
+    }
+    let col = f64_col(batch, *idx);
+    let src = &col.values()[range.clone()];
+    let src_nulls = col.nulls().map(|n| n.slice(range.start, range.len()));
+    let has_nan = src.iter().any(|v| v.is_nan());
+    if !has_nan {
+        return Some((src.to_vec(), src_nulls));
+    }
+    let mut builder = BooleanBufferBuilder::new(src.len());
+    for (i, &v) in src.iter().enumerate() {
+        builder.append(src_nulls.as_ref().is_none_or(|m| m.is_valid(i)) && !v.is_nan());
+    }
+    Some((src.to_vec(), Some(NullBuffer::new(builder.finish()))))
+}
+
+fn match_sign_valid_cond(cond: &BoolExpr) -> Option<usize> {
+    let BoolExpr::And(lhs, rhs) = cond else {
+        return None;
+    };
+    let BoolExpr::CmpFloat {
+        op: CmpOp::Eq,
+        left,
+        right,
+    } = lhs.as_ref()
+    else {
+        return None;
+    };
+    let BoolExpr::Not(not_inner) = rhs.as_ref() else {
+        return None;
+    };
+    let BoolExpr::IsNan(nan_arg) = not_inner.as_ref() else {
+        return None;
+    };
+    let (FloatExpr::Col(a), FloatExpr::Col(b), FloatExpr::Col(c)) =
+        (left.as_ref(), right.as_ref(), nan_arg.as_ref())
+    else {
+        return None;
+    };
+    (a == b && b == c).then_some(*a)
+}
+
+fn match_sign_body(expr: &FloatExpr, idx: usize) -> bool {
+    let FloatExpr::Case {
+        branches: outer,
+        else_expr: Some(outer_else),
+    } = expr
+    else {
+        return false;
+    };
+    let [(gt_cond, FloatExpr::Lit(pos))] = outer.as_slice() else {
+        return false;
+    };
+    let FloatExpr::Case {
+        branches: inner,
+        else_expr: Some(inner_else),
+    } = outer_else.as_ref()
+    else {
+        return false;
+    };
+    let [(lt_cond, FloatExpr::Lit(neg))] = inner.as_slice() else {
+        return false;
+    };
+    pos.to_bits() == 1.0_f64.to_bits()
+        && neg.to_bits() == (-1.0_f64).to_bits()
+        && matches!(inner_else.as_ref(), FloatExpr::Lit(z) if z.to_bits() == 0.0_f64.to_bits())
+        && is_col_lit_bound(gt_cond, CmpOp::Gt, idx, 0.0)
+        && is_col_lit_bound(lt_cond, CmpOp::Lt, idx, 0.0)
+}
+
+#[inline]
+fn f64_sign_value(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+fn build_sign_validity(src: &[f64], src_nulls: Option<&NullBuffer>) -> NullBuffer {
+    let mut builder = BooleanBufferBuilder::new(src.len());
+    for (i, &v) in src.iter().enumerate() {
+        builder.append(src_nulls.is_none_or(|m| m.is_valid(i)) && !v.is_nan());
+    }
+    NullBuffer::new(builder.finish())
+}
+
+fn try_fused_f64_sign(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let idx = match_sign_valid_cond(cond)?;
+    if !matches!(else_expr, Some(FloatExpr::Null)) || !match_sign_body(then_expr, idx) {
+        return None;
+    }
+    let col = f64_col(batch, idx);
+    let src = &col.values()[range.clone()];
+    let src_nulls = col.nulls().map(|n| n.slice(range.start, range.len()));
+    let mut out = Vec::with_capacity(src.len());
+    let mut any_nan = false;
+    for &v in src {
+        any_nan |= v.is_nan();
+        out.push(f64_sign_value(v));
+    }
+    let nulls = if any_nan {
+        Some(build_sign_validity(src, src_nulls.as_ref()))
+    } else {
+        src_nulls
+    };
+    Some((out, nulls))
+}
+
+fn match_extremum_pair(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+) -> Option<(CmpOp, usize, usize)> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let BoolExpr::CmpFloat { op, left, right } = cond else {
+        return None;
+    };
+    if !matches!(op, CmpOp::GtEq | CmpOp::LtEq) {
+        return None;
+    }
+    let a = match_nan_to_null_col(left)?;
+    let b = match_nan_to_null_col(right)?;
+    if match_nan_to_null_col(then_expr) != Some(a) {
+        return None;
+    }
+    let Some(FloatExpr::Coalesce(args)) = else_expr else {
+        return None;
+    };
+    let [first, second] = args.as_slice() else {
+        return None;
+    };
+    (match_nan_to_null_col(first) == Some(b) && match_nan_to_null_col(second) == Some(a))
+        .then_some((*op, a, b))
+}
+
+#[inline]
+fn extremum_scalar(op: CmpOp, a: f64, b: f64, any_null: &mut bool) -> f64 {
+    match (!a.is_nan(), !b.is_nan()) {
+        (true, true) => {
+            if super::filter::cmp_f64_total(op, a, b) {
+                a
+            } else {
+                b
+            }
+        }
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => {
+            *any_null = true;
+            0.0
+        }
+    }
+}
+
+fn build_extremum_validity(xs: &[f64], ys: &[f64]) -> NullBuffer {
+    let mut builder = BooleanBufferBuilder::new(xs.len());
+    for (&a, &b) in xs.iter().zip(ys) {
+        builder.append(!(a.is_nan() && b.is_nan()));
+    }
+    NullBuffer::new(builder.finish())
+}
+
+fn eval_extremum_nonnull(op: CmpOp, xs: &[f64], ys: &[f64]) -> (Vec<f64>, Option<NullBuffer>) {
+    let mut out = Vec::with_capacity(xs.len());
+    let mut any_null = false;
+    for (&a, &b) in xs.iter().zip(ys) {
+        out.push(extremum_scalar(op, a, b, &mut any_null));
+    }
+    let nulls = any_null.then(|| build_extremum_validity(xs, ys));
+    (out, nulls)
+}
+
+fn try_fused_f64_extremum(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let (op, a_idx, b_idx) = match_extremum_pair(branches, else_expr)?;
+    let col_a = f64_col(batch, a_idx);
+    let col_b = f64_col(batch, b_idx);
+    if col_a.null_count() != 0 || col_b.null_count() != 0 {
+        return None;
+    }
+    let xs = &col_a.values()[range.clone()];
+    let ys = &col_b.values()[range.clone()];
+    Some(eval_extremum_nonnull(op, xs, ys))
+}
+
+fn try_fused_f64_special_case(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    if let Some(hit) = try_fused_f64_clip(branches, else_expr, batch, range) {
+        return Some(hit);
+    }
+    if let Some(hit) = try_fused_f64_nan_to_null(branches, else_expr, batch, range) {
+        return Some(hit);
+    }
+    if let Some(hit) = try_fused_f64_sign(branches, else_expr, batch, range) {
+        return Some(hit);
+    }
+    try_fused_f64_extremum(branches, else_expr, batch, range)
+}
+
 pub(super) fn eval_f64_case_slice(
     branches: &[(BoolExpr, FloatExpr)],
     else_expr: Option<&FloatExpr>,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
-    if let Some(hit) = try_fused_f64_clip(branches, else_expr, batch, range) {
+    if let Some(hit) = try_fused_f64_special_case(branches, else_expr, batch, range) {
         return Ok(hit);
     }
     if let Some(res) = try_fused_f64_where_lit_col(branches, else_expr, batch, range) {

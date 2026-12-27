@@ -359,20 +359,40 @@ def _bind_collect_template(
     return forked, physical, template.output_names
 
 
+def _collect_array_template_key(
+    program: Program, limits: ArrayExecutionOptions
+) -> tuple[object, ...]:
+    return (
+        "collect_array_template",
+        program.fingerprint,
+        tuple(value._node.digest for value in program.inputs),
+        limits.max_elements,
+        limits.max_allocation_bytes,
+    )
+
+
+def _try_warm_collect_key(
+    key: tuple[object, ...],
+    batches: Mapping[str, Batch],
+    selected: Runtime,
+) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]] | None:
+    if not _can_use_plan_template_cache(selected):
+        return None
+    cached = selected._collect_plan_cache.get(key)
+    if not isinstance(cached, _CompiledCollectTemplate):
+        return None
+    return _bind_collect_template(cached, batches)
+
+
 def _try_warm_collect(
     program: Program,
     batches: Mapping[str, Batch],
     selected: Runtime,
     datafusion: DataFusionConfig | None,
 ) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]] | None:
-    if not _can_use_plan_template_cache(selected):
-        return None
-    cached = selected._collect_plan_cache.get(
-        _collect_template_key(program, datafusion)
+    return _try_warm_collect_key(
+        _collect_template_key(program, datafusion), batches, selected
     )
-    if not isinstance(cached, _CompiledCollectTemplate):
-        return None
-    return _bind_collect_template(cached, batches)
 
 
 def _store_collect_template(
@@ -476,13 +496,12 @@ def _tables(result: RunResult, outputs: dict[str, str]) -> dict[str, pa.Table]:
     return {name: batches[port].to_pyarrow() for name, port in outputs.items()}
 
 
-def _collect_array(
+def _validate_collect_array_args(
     expression: ArrayExpr,
-    inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime,
     options: ExecutionOptions | None,
     array_options: ArrayExecutionOptions | None,
-) -> NativeArray:
+) -> ArrayExecutionOptions:
     _require_blocking("collect_array")
     if not is_native_array(expression._node):
         raise TypeError("collect_array requires a native ArrayExpr")
@@ -493,9 +512,21 @@ def _collect_array(
         array_options, ArrayExecutionOptions
     ):
         raise TypeError("array_options must be ArrayExecutionOptions or None")
-    limits = ArrayExecutionOptions() if array_options is None else array_options
-    program = Program("collect_array", engine="sql", outputs={"output": expression})
-    batches = _collect_batches(program, inputs)
+    return ArrayExecutionOptions() if array_options is None else array_options
+
+
+def _compile_collect_array_locked(
+    program: Program,
+    batches: dict[str, Batch],
+    runtime: Runtime,
+    limits: ArrayExecutionOptions,
+    template_key: tuple[object, ...],
+) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]]:
+    warm = _try_warm_collect_key(template_key, batches, runtime)
+    if warm is not None:
+        return warm
+    use_cache = _can_use_plan_template_cache(runtime)
+    generation = runtime._symbolic_cache_generation
     key = (
         "collect_array",
         program.fingerprint,
@@ -503,16 +534,49 @@ def _collect_array(
         limits.max_elements,
         limits.max_allocation_bytes,
     )
-    with runtime._registration_lock:
-        lowered = cast(
-            _LoweredCollect,
-            runtime._cached_symbolic_compile(
-                key, lambda: _lower_collect(program, runtime, limits)
-            ),
+    lowered = cast(
+        _LoweredCollect,
+        runtime._cached_symbolic_compile(
+            key, lambda: _lower_collect(program, runtime, limits)
+        ),
+    )
+    plan, input_names, outputs = _compile_collect_locked(
+        program, batches, runtime, lowered, None
+    )
+    if use_cache and isinstance(plan, BatchExecutionPlan):
+        plan = _maybe_cache_collect_template(
+            runtime,
+            template_key,
+            generation,
+            _CompiledCollectTemplate(input_names, outputs, plan),
         )
-        plan, bound, outputs = _prepare_collect_batches(
-            program, batches, runtime, lowered
-        )
+    bound = {
+        endpoint: batches[name]
+        for name, endpoints in input_names.items()
+        for endpoint in endpoints
+    }
+    return plan, bound, outputs
+
+
+def _collect_array(
+    expression: ArrayExpr,
+    inputs: Mapping[str, TableData | NativeArray],
+    runtime: Runtime,
+    options: ExecutionOptions | None,
+    array_options: ArrayExecutionOptions | None,
+) -> NativeArray:
+    limits = _validate_collect_array_args(expression, runtime, options, array_options)
+    program = Program("collect_array", engine="sql", outputs={"output": expression})
+    batches = _collect_batches(program, inputs)
+    template_key = _collect_array_template_key(program, limits)
+    warm = _try_warm_collect_key(template_key, batches, runtime)
+    if warm is None:
+        with runtime._registration_lock:
+            plan, bound, outputs = _compile_collect_array_locked(
+                program, batches, runtime, limits, template_key
+            )
+    else:
+        plan, bound, outputs = warm
     return _native_output(
         plan.execute(bound, options=options).outputs[outputs["output"]]
     )

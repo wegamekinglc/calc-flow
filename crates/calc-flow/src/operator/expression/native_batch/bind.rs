@@ -5,17 +5,17 @@ use std::{collections::BTreeSet, sync::Arc};
 use datafusion::{
     arrow::datatypes::{DataType, Field, Schema, SchemaRef},
     sql::sqlparser::ast::{
-        BinaryOperator, CaseWhen, DataType as SqlDataType, Expr, Function, FunctionArg,
-        FunctionArgExpr, FunctionArguments, Ident, SelectItem, UnaryOperator, Value,
-        WildcardAdditionalOptions,
+        BinaryOperator, CaseWhen, CeilFloorKind, DataType as SqlDataType, DateTimeField, Expr,
+        Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, SelectItem,
+        UnaryOperator, Value, WildcardAdditionalOptions,
     },
 };
 
 use super::{
     AstSelectItem, NativeExprTemplate,
     ir::{
-        BinArith, BoolExpr, BoundNativeExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr,
-        IntArith, IntExpr, NullCheckTarget, OutputCol, Utf8Expr,
+        BinArith, BoolExpr, BoundNativeExpr, CmpOp, Float32Expr, FloatExpr, FloatMathUnary,
+        InListKind, Int32Expr, IntArith, IntExpr, NullCheckTarget, OutputCol, Utf8Expr,
     },
     multi_output::MultiOutput,
 };
@@ -374,6 +374,15 @@ fn single_func_arg(func: &Function) -> Option<(&str, &Expr)> {
     Some((name, *arg))
 }
 
+fn two_func_args(func: &Function) -> Option<(&str, &Expr, &Expr)> {
+    let name = plain_func_name(func)?;
+    let args = unnamed_func_args(&func.args)?;
+    let [first, second] = args.as_slice() else {
+        return None;
+    };
+    Some((name, *first, *second))
+}
+
 fn coalesce_args(func: &Function) -> Option<Vec<&Expr>> {
     let name = plain_func_name(func)?;
     if !name.eq_ignore_ascii_case("coalesce") {
@@ -516,6 +525,47 @@ fn bind_float(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool)> {
     bind_float_compound(expr, input)
 }
 
+fn bind_float_ceil_floor(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool)> {
+    let (op, inner_ast) = match expr {
+        Expr::Ceil {
+            expr,
+            field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+        } => (FloatMathUnary::Ceil, expr.as_ref()),
+        Expr::Floor {
+            expr,
+            field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+        } => (FloatMathUnary::Floor, expr.as_ref()),
+        _ => return None,
+    };
+    let (inner, n) = bind_float(inner_ast, input)?;
+    Some((
+        FloatExpr::MathUnary {
+            op,
+            arg: Box::new(inner),
+        },
+        n,
+    ))
+}
+
+fn bind_float_case(
+    operand: Option<&Expr>,
+    conditions: &[CaseWhen],
+    else_result: Option<&Expr>,
+    input: &Schema,
+) -> Option<(FloatExpr, bool)> {
+    let (branches, else_expr, n) =
+        bind_typed_case(operand, conditions, else_result, input, bind_float, || {
+            FloatExpr::Null
+        })?;
+    Some((
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        },
+        n,
+    ))
+}
+
 fn bind_float_compound(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool)> {
     match expr {
         Expr::Cast {
@@ -524,28 +574,18 @@ fn bind_float_compound(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool)>
         Expr::UnaryOp { op, expr } => bind_float_unary(*op, expr, input),
         Expr::BinaryOp { left, op, right } => bind_float_binary(left, op, right, input),
         Expr::Function(func) => bind_float_func(func, input),
+        Expr::Ceil { .. } | Expr::Floor { .. } => bind_float_ceil_floor(expr, input),
         Expr::Case {
             operand,
             conditions,
             else_result,
             ..
-        } => {
-            let (branches, else_expr, n) = bind_typed_case(
-                operand.as_deref(),
-                conditions,
-                else_result.as_deref(),
-                input,
-                bind_float,
-                || FloatExpr::Null,
-            )?;
-            Some((
-                FloatExpr::Case {
-                    branches,
-                    else_expr,
-                },
-                n,
-            ))
-        }
+        } => bind_float_case(
+            operand.as_deref(),
+            conditions,
+            else_result.as_deref(),
+            input,
+        ),
         _ => None,
     }
 }
@@ -675,14 +715,48 @@ fn match_guarded_sqrt_arg(arg: &Expr) -> Option<&Expr> {
         .then_some(else_expr.as_ref())
 }
 
+fn wrap_math_unary_float_func(name: &str, inner: FloatExpr) -> Option<FloatExpr> {
+    const TABLE: &[(&str, FloatMathUnary)] = &[
+        ("ceil", FloatMathUnary::Ceil),
+        ("floor", FloatMathUnary::Floor),
+        ("round", FloatMathUnary::Round),
+        ("acos", FloatMathUnary::Acos),
+        ("acosh", FloatMathUnary::Acosh),
+        ("asin", FloatMathUnary::Asin),
+        ("asinh", FloatMathUnary::Asinh),
+    ];
+    let &(_, op) = TABLE.iter().find(|&&(k, _)| k == name)?;
+    Some(FloatExpr::MathUnary {
+        op,
+        arg: Box::new(inner),
+    })
+}
+
 fn wrap_unary_float_func(name: &str, inner: FloatExpr) -> Option<FloatExpr> {
-    match name.to_ascii_lowercase().as_str() {
+    let lowered = name.to_ascii_lowercase();
+    match lowered.as_str() {
         "abs" => Some(FloatExpr::Abs(Box::new(inner))),
         "sqrt" => Some(FloatExpr::Sqrt(Box::new(inner))),
         "ln" => Some(FloatExpr::Ln(Box::new(inner))),
         "exp" => Some(FloatExpr::Exp(Box::new(inner))),
-        _ => None,
+        other => wrap_math_unary_float_func(other, inner),
     }
+}
+
+fn try_bind_power_func(func: &Function, input: &Schema) -> Option<(FloatExpr, bool)> {
+    let (name, base, exp) = two_func_args(func)?;
+    if !(name.eq_ignore_ascii_case("power") || name.eq_ignore_ascii_case("pow")) {
+        return None;
+    }
+    let (base_ir, bn) = bind_float_operand(base, input)?;
+    let (exp_ir, en) = bind_float_operand(exp, input)?;
+    Some((
+        FloatExpr::Power {
+            base: Box::new(base_ir),
+            exp: Box::new(exp_ir),
+        },
+        bn || en,
+    ))
 }
 
 fn try_bind_guarded_sqrt(name: &str, arg: &Expr, input: &Schema) -> Option<(FloatExpr, bool)> {
@@ -698,6 +772,9 @@ fn bind_float_func(func: &Function, input: &Schema) -> Option<(FloatExpr, bool)>
     if let Some(args) = coalesce_args(func) {
         let (bound, n) = bind_typed_coalesce(&args, input, bind_float, || FloatExpr::Null)?;
         return Some((FloatExpr::Coalesce(bound), n));
+    }
+    if let Some(power) = try_bind_power_func(func, input) {
+        return Some(power);
     }
     let (name, arg) = single_func_arg(func)?;
     if let Some(guarded) = try_bind_guarded_sqrt(name, arg, input) {
@@ -1185,13 +1262,22 @@ fn bind_bool_compound(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
     }
 }
 
+fn bind_bool_func(func: &Function, input: &Schema) -> Option<(BoolExpr, bool)> {
+    if let Some(args) = coalesce_args(func) {
+        let (bound, n) = bind_typed_coalesce(&args, input, bind_bool, || BoolExpr::Lit(None))?;
+        return Some((BoolExpr::Coalesce(bound), n));
+    }
+    let (name, arg) = single_func_arg(func)?;
+    if !name.eq_ignore_ascii_case("isnan") {
+        return None;
+    }
+    let (inner, n) = bind_float_operand(arg, input)?;
+    Some((BoolExpr::IsNan(Box::new(inner)), n))
+}
+
 fn bind_bool_case_or_coalesce(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
     match expr {
-        Expr::Function(func) => {
-            let args = coalesce_args(func)?;
-            let (bound, n) = bind_typed_coalesce(&args, input, bind_bool, || BoolExpr::Lit(None))?;
-            Some((BoolExpr::Coalesce(bound), n))
-        }
+        Expr::Function(func) => bind_bool_func(func, input),
         Expr::Case {
             operand,
             conditions,

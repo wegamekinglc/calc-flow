@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
-        UInt64Array,
+        Array, ArrayRef, Float64Array, Int32Array, Int64Array, StringArray,
+        TimestampMicrosecondArray, UInt64Array,
     },
     compute::concat_batches,
     datatypes::{DataType, Field, Schema, TimeUnit},
@@ -1273,5 +1273,239 @@ fn multi_output_limits_do_not_drop_other_columns() {
     for (i, col) in bound.cols.iter().enumerate() {
         let reference = super::eval_unfiltered_col(col, &batch, &(0..100), true).unwrap();
         assert_eq!(output.column(i).as_ref(), reference.as_ref());
+    }
+}
+
+fn make_row_math_batch() -> (Arc<Schema>, Batch) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Float64, true),
+        Field::new("y", DataType::Float64, true),
+        Field::new("u", DataType::Float64, true),
+        Field::new("g", DataType::Float64, true),
+    ]));
+    let x_vals = vec![
+        Some(-2.5),
+        Some(-0.0),
+        Some(0.0),
+        Some(0.5),
+        Some(2.5),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        None,
+    ];
+    let y_vals = vec![
+        Some(1.5),
+        Some(0.0),
+        Some(-0.0),
+        Some(2.0),
+        Some(f64::NAN),
+        Some(3.0),
+        None,
+        Some(f64::NAN),
+        None,
+    ];
+    let u_vals = vec![
+        Some(-1.0),
+        Some(-0.5),
+        Some(0.0),
+        Some(0.5),
+        Some(1.0),
+        Some(1.5),
+        Some(f64::NAN),
+        None,
+        Some(-2.0),
+    ];
+    let g_vals = vec![
+        Some(1.0),
+        Some(1.5),
+        Some(10.0),
+        Some(0.5),
+        Some(-1.0),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+        None,
+        Some(2.0),
+    ];
+    let batch = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Float64Array::from(x_vals)) as ArrayRef,
+                    Arc::new(Float64Array::from(y_vals)),
+                    Arc::new(Float64Array::from(u_vals)),
+                    Arc::new(Float64Array::from(g_vals)),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    (schema, batch)
+}
+
+#[tokio::test]
+async fn row_math_functions_and_isnan_match_datafusion_bit_for_bit() {
+    let (schema, batch) = make_row_math_batch();
+    let select = [
+        "power(y, 1.5) AS pwr_lit",
+        "pow(g, y) AS pwr_col",
+        "ceil(x) AS c",
+        "floor(x) AS f",
+        "round(x) AS r",
+        "acos(u) AS ac",
+        "asin(u) AS as_",
+        "acosh(g) AS ach",
+        "asinh(x) AS ash",
+        "isnan(x) AS is_nan_x",
+        "(CASE WHEN (x = x AND NOT isnan(x)) THEN (CASE WHEN x > 0.0 THEN 1.0 ELSE (CASE WHEN x < 0.0 THEN -1.0 ELSE 0.0 END) END) ELSE CAST(NULL AS DOUBLE) END) AS sgn",
+        "(CASE WHEN (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END) >= (CASE WHEN isnan(y) THEN CAST(NULL AS DOUBLE) ELSE y END) THEN (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END) ELSE COALESCE((CASE WHEN isnan(y) THEN CAST(NULL AS DOUBLE) ELSE y END), (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END)) END) AS mx",
+        "(CASE WHEN (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END) <= (CASE WHEN isnan(y) THEN CAST(NULL AS DOUBLE) ELSE y END) THEN (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END) ELSE COALESCE((CASE WHEN isnan(y) THEN CAST(NULL AS DOUBLE) ELSE y END), (CASE WHEN isnan(x) THEN CAST(NULL AS DOUBLE) ELSE x END)) END) AS mn",
+    ];
+    let sql = format!("SELECT {} FROM input", select.join(", "));
+    let tpl = super::NativeExprTemplate::from_query(&parse_select_query(&sql).unwrap()).unwrap();
+    assert!(
+        super::bind_template(&tpl, &schema, None).is_some(),
+        "all row math functions and isnan must bind natively"
+    );
+    let actual = run_expression(
+        select.iter().map(|s| (*s).to_owned()).collect(),
+        None,
+        batch.clone(),
+        1,
+    )
+    .await;
+    let expected = run_datafusion_reference(&sql, batch.clone()).await;
+    assert_records_bit_equal_nan_canonical(&actual, &expected);
+
+    let filtered_sql = format!("{sql} WHERE NOT isnan(x)");
+    let actual_filt = run_expression(
+        select.iter().map(|s| (*s).to_owned()).collect(),
+        Some("NOT isnan(x)".into()),
+        batch.clone(),
+        1,
+    )
+    .await;
+    let expected_filt = run_datafusion_reference(&filtered_sql, batch).await;
+    assert_records_bit_equal_nan_canonical(&actual_filt, &expected_filt);
+}
+
+#[tokio::test]
+async fn branchless_int64_and_int32_arithmetic_and_utf8_in_hash_match_datafusion() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sym", DataType::Utf8, true),
+        Field::new("a64", DataType::Int64, true),
+        Field::new("b64", DataType::Int64, true),
+        Field::new("a32", DataType::Int32, true),
+        Field::new("b32", DataType::Int32, true),
+    ]));
+    let syms = vec![
+        Some("S0"),
+        Some("S2"),
+        Some("S7"),
+        Some("S9"),
+        None,
+        Some("S5"),
+    ];
+    let batch = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(syms)) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![10, -20, 30, -40, 50, -60])),
+                    Arc::new(Int64Array::from(vec![3, 7, -5, 11, -13, 17])),
+                    Arc::new(Int32Array::from(vec![10, -20, 30, -40, 50, -60])),
+                    Arc::new(Int32Array::from(vec![3, 7, -5, 11, -13, 17])),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let select = [
+        "(a64 + b64) * 3 - b64 AS i64_calc",
+        "abs(a64 - b64) + (-a64) AS i64_unary",
+        "(a32 + b32) * CAST(3 AS INT) - b32 AS i32_calc",
+        "abs(a32 - b32) + (-a32) AS i32_unary",
+    ];
+    for filter in [
+        "sym IN ('S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6')",
+        "sym NOT IN ('S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6')",
+        "sym IN ('S0', 'S1', 'S2', 'S3', 'S4', 'S5', NULL)",
+    ] {
+        let sql = format!("SELECT {} FROM input WHERE {filter}", select.join(", "));
+        let actual = run_expression(
+            select.iter().map(|s| (*s).to_owned()).collect(),
+            Some(filter.into()),
+            batch.clone(),
+            1,
+        )
+        .await;
+        let expected = run_datafusion_reference(&sql, batch.clone()).await;
+        assert_records_bit_equal(&actual, &expected);
+    }
+}
+
+#[tokio::test]
+async fn branchless_int64_and_int32_overflow_falls_back_to_datafusion() {
+    let ov_schema = Arc::new(Schema::new(vec![
+        Field::new("x64", DataType::Int64, true),
+        Field::new("x32", DataType::Int32, true),
+    ]));
+    let ov_batch = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                ov_schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![i32::MIN, i32::MAX])),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let ov_record = concat_table(&ov_batch);
+    for expr in [
+        "x64 + 1 AS o",
+        "abs(x64) AS o",
+        "x32 + CAST(1 AS INT) AS o",
+        "abs(x32) AS o",
+    ] {
+        let sql = format!("SELECT {expr} FROM input");
+        let tpl =
+            super::NativeExprTemplate::from_query(&parse_select_query(&sql).unwrap()).unwrap();
+        let bound = super::bind_template(&tpl, &ov_record.schema(), None).unwrap();
+        assert!(
+            super::eval_unfiltered_chunk(&bound, &ov_record, &(0..ov_record.num_rows())).is_err(),
+            "{expr} native branchless path must detect overflow and fall back"
+        );
+        let op = ExpressionOperator::new("ov", "", vec![expr.into()], None, vec![]).unwrap();
+        let rt = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let run =
+            crate::RunContext::new(BTreeMap::new(), None, crate::CancellationToken::new()).unwrap();
+        let res = op
+            .process_validated_table(
+                &BTreeMap::from([("input".into(), ov_batch.clone())]),
+                &run,
+                &rt,
+            )
+            .await;
+        let df_res = rt
+            .sql_ordered(
+                &parse_select_query(&sql).unwrap(),
+                &BTreeMap::from([("input".into(), ov_batch.clone())]),
+                None,
+            )
+            .await;
+        assert_eq!(res.is_ok(), df_res.is_ok(), "{expr} status mismatch");
+        if let (Ok(actual), Ok(expected)) = (res, df_res) {
+            assert_records_bit_equal(&actual["output"], &expected);
+        }
     }
 }
