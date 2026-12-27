@@ -12,9 +12,11 @@ mod pages;
 pub(in crate::state) mod v4;
 
 pub(crate) use layout7::{decode_layout7, encode_layout7};
+#[cfg(test)]
+pub(crate) use v4::rolling::load_rolling_pages;
 pub(crate) use v4::rolling::{
     PublishedRollingPages, ROLLING_PARTITION_SEGMENT, RollingPageHandles, RollingPageSettlement,
-    RollingPagesCapture, load_rolling_pages, restore_rolling_pages,
+    RollingPagesCapture, load_rolling_pages_parallel, restore_rolling_pages,
 };
 
 #[cfg(test)]

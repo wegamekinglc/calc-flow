@@ -8,8 +8,8 @@ use std::sync::{
 };
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, FixedSizeBinaryBuilder, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, StringArray, StructArray,
+    ArrayRef, BinaryBuilder, BooleanArray, Date32Array, FixedSizeBinaryBuilder, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, StringArray, StringBuilder, StructArray,
     TimestampMicrosecondArray, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
@@ -48,6 +48,8 @@ use crate::postgresql::{
 };
 
 const POSTGRES_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+const POSTGRES_EPOCH_UNIX_DAYS: i32 = 10_957;
+const MIN_BINARY_PROTOCOL_VERSION: i32 = 140_000;
 const SNAPSHOT_OPERATION: &str = "snapshot";
 
 #[cfg(test)]
@@ -66,6 +68,7 @@ pub(crate) struct PostgresCdcSource {
     capabilities: SourceCapabilities,
     config: PostgresSourceConfig,
     endpoint_url: String,
+    binary_protocol: bool,
     client: Option<ReplicationClient>,
     relation_id: Option<u32>,
     relations: BTreeMap<u32, Arc<Relation>>,
@@ -113,10 +116,12 @@ impl PostgresCdcSource {
             config.slot_policy,
             Some(PgSlotPolicy::RequireExisting)
         )));
+        let binary_protocol = config.binary_protocol.unwrap_or(false);
         Ok(Self {
             capabilities,
             config,
             endpoint_url,
+            binary_protocol,
             client: None,
             relation_id: None,
             relations: BTreeMap::new(),
@@ -149,7 +154,7 @@ impl PostgresCdcSource {
         }
         self.ensure_slot_absent().await?;
         let snapshot_time_unix_micros = unix_time_micros()?;
-        let replication = replication_config(&self.endpoint_url, &self.config, 0)?;
+        let replication = replication_config(&self.endpoint_url, &self.config, 0, false)?;
         let export = match create_exported_slot(&replication).await {
             Ok(export) => export,
             Err(failure) if failure.cleanup_needed => {
@@ -402,7 +407,12 @@ impl PostgresCdcSource {
 
     async fn connect(&mut self, start_lsn: u64) -> Result<()> {
         self.preflight_slot(start_lsn).await?;
-        let config = replication_config(&self.endpoint_url, &self.config, start_lsn)?;
+        let config = replication_config(
+            &self.endpoint_url,
+            &self.config,
+            start_lsn,
+            self.binary_protocol,
+        )?;
         let client = ReplicationClient::connect(config)
             .await
             .map_err(|error| cdc_error("open", safe_replication_error(&error.to_string())))?;
@@ -430,7 +440,8 @@ impl PostgresCdcSource {
                     "SELECT plugin::text, slot_type, database::text, active, \
                      COALESCE(wal_status::text, ''), \
                      COALESCE(confirmed_flush_lsn::text, '0/0'), \
-                     COALESCE(restart_lsn::text, '0/0') \
+                     COALESCE(restart_lsn::text, '0/0'), \
+                     current_setting('server_version_num')::int \
                      FROM pg_replication_slots \
                      WHERE slot_name = $1 AND database = current_database()",
                     &[&self.slot()],
@@ -451,6 +462,7 @@ impl PostgresCdcSource {
             let restart = Lsn::parse(row.get::<_, String>(6).as_str())
                 .map_err(|_| cdc_error("preflight", "slot restart_lsn is invalid"))?
                 .as_u64();
+            let server_version: i32 = row.get(7);
             if plugin != "pgoutput" || slot_type != "logical" || database.is_none() {
                 return Err(cdc_error(
                     "preflight",
@@ -478,7 +490,8 @@ impl PostgresCdcSource {
                     "required WAL was recycled after the durable Calc-Flow cursor",
                 ));
             }
-            validate_cdc_relation(&client, &self.config).await
+            let relation_id = validate_cdc_relation(&client, &self.config).await?;
+            Ok((relation_id, server_version))
         }
         .await;
         drop(client);
@@ -486,7 +499,9 @@ impl PostgresCdcSource {
             driver.abort();
         }
         let _ = driver.await;
-        self.relation_id = Some(result?);
+        let (relation_id, server_version) = result?;
+        self.relation_id = Some(relation_id);
+        self.binary_protocol = resolve_binary_protocol(self.config.binary_protocol, server_version);
         Ok(())
     }
 
@@ -564,60 +579,29 @@ impl PostgresCdcSource {
             xid,
             final_lsn: final_lsn.as_u64(),
             commit_time_micros,
+            slab: Vec::new(),
+            cells: Vec::new(),
             changes: Vec::new(),
             buffered_bytes: 0,
         });
         Ok(())
     }
 
+    fn active_transaction_mut(&mut self) -> Result<&mut Transaction> {
+        self.transaction.as_mut().ok_or_else(|| {
+            cdc_error(
+                "decode",
+                "row change arrived outside a transaction boundary",
+            )
+        })
+    }
+
     fn decode_change(&mut self, data: &[u8]) -> Result<()> {
         let mut decoder = Decoder::new(data);
         let tag = decoder.byte()?;
         match tag {
-            b'R' => {
-                let relation = Arc::new(decoder.relation()?);
-                decoder.finish()?;
-                if self.relation_id != Some(relation.id) || relation.name != self.config.table {
-                    return Err(cdc_error(
-                        "schema",
-                        format!(
-                            "publication emitted unexpected relation {:?}.{:?}",
-                            relation.namespace, relation.name
-                        ),
-                    ));
-                }
-                validate_relation_schema(&self.config, &relation)?;
-                if self.config.require_before && relation.replica_identity != b'f' {
-                    return Err(cdc_error(
-                        "replica_identity",
-                        "require_before needs REPLICA IDENTITY FULL",
-                    ));
-                }
-                if let Some(previous) = self.relations.get(&relation.id)
-                    && previous.as_ref() != relation.as_ref()
-                {
-                    return Err(cdc_error(
-                        "schema",
-                        "relation schema changed while the CDC source was running",
-                    ));
-                }
-                self.relations.insert(relation.id, relation);
-            }
-            b'I' => {
-                let relation = self.relation(decoder.u32()?)?;
-                decoder.expect(b'N', "insert new tuple")?;
-                let new = decoder.tuple(relation.columns.len())?;
-                decoder.finish()?;
-                let after = resolve_tuple(&new, None)?;
-                let key = relation.key_from(&after);
-                self.push_change(Change {
-                    operation: Operation::Insert,
-                    relation,
-                    key,
-                    before: None,
-                    after: Some(after),
-                })?;
-            }
+            b'R' => self.decode_relation(decoder)?,
+            b'I' => self.decode_insert(decoder)?,
             b'U' => self.decode_update(decoder)?,
             b'D' => self.decode_delete(decoder)?,
             b'T' => {
@@ -626,10 +610,7 @@ impl PostgresCdcSource {
                     "TRUNCATE is outside the append-only CDC contract",
                 ));
             }
-            b'Y' | b'O' => {
-                // Type and origin messages do not carry row changes. Relation
-                // OIDs are still validated against the reviewed type matrix.
-            }
+            b'Y' | b'O' => {}
             other => {
                 return Err(cdc_error(
                     "decode",
@@ -640,14 +621,64 @@ impl PostgresCdcSource {
         Ok(())
     }
 
-    fn decode_update(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
+    fn decode_relation(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
+        let relation = Arc::new(decoder.relation()?);
+        decoder.finish()?;
+        if self.relation_id != Some(relation.id) || relation.name != self.config.table {
+            return Err(cdc_error(
+                "schema",
+                format!(
+                    "publication emitted unexpected relation {:?}.{:?}",
+                    relation.namespace, relation.name
+                ),
+            ));
+        }
+        validate_relation_schema(&self.config, &relation)?;
+        if self.config.require_before && relation.replica_identity != b'f' {
+            return Err(cdc_error(
+                "replica_identity",
+                "require_before needs REPLICA IDENTITY FULL",
+            ));
+        }
+        if let Some(previous) = self.relations.get(&relation.id)
+            && previous.as_ref() != relation.as_ref()
+        {
+            return Err(cdc_error(
+                "schema",
+                "relation schema changed while the CDC source was running",
+            ));
+        }
+        self.relations.insert(relation.id, relation);
+        Ok(())
+    }
+
+    fn decode_insert(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
         let relation = self.relation(decoder.u32()?)?;
+        decoder.expect(b'N', "insert new tuple")?;
+        let new = decoder.tuple(relation.columns.len())?;
+        decoder.finish()?;
+        let (after, key) = {
+            let tx = self.active_transaction_mut()?;
+            let after = tx.append_tuple(&new, None)?;
+            let key = tx.append_key_from(&relation, after);
+            (after, key)
+        };
+        self.push_change(Change {
+            operation: Operation::Insert,
+            relation,
+            key,
+            before: None,
+            after: Some(after),
+        })
+    }
+
+    fn parse_update_tuples<'a>(
+        decoder: &mut Decoder<'a>,
+        width: usize,
+    ) -> Result<UpdateTuples<'a>> {
         let old_kind = decoder.byte()?;
         let (old, new_tag) = match old_kind {
-            b'K' | b'O' => (
-                Some((old_kind, decoder.tuple(relation.columns.len())?)),
-                decoder.byte()?,
-            ),
+            b'K' | b'O' => (Some((old_kind, decoder.tuple(width)?)), decoder.byte()?),
             b'N' => (None, b'N'),
             other => {
                 return Err(cdc_error(
@@ -659,58 +690,82 @@ impl PostgresCdcSource {
         if new_tag != b'N' {
             return Err(cdc_error("decode", "update is missing its new tuple"));
         }
-        let new = decoder.tuple(relation.columns.len())?;
+        let new = decoder.tuple(width)?;
         decoder.finish()?;
+        Ok(UpdateTuples { old, new })
+    }
+
+    fn decode_update(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
+        let relation = self.relation(decoder.u32()?)?;
+        let UpdateTuples { old, new } =
+            Self::parse_update_tuples(&mut decoder, relation.columns.len())?;
         if self.config.require_before && !matches!(old.as_ref(), Some((b'O', _))) {
             return Err(cdc_error(
                 "replica_identity",
                 "UPDATE did not include the required complete old row",
             ));
         }
-        let old_full = old
-            .as_ref()
-            .filter(|(kind, _)| *kind == b'O')
-            .map(|(_, tuple)| resolve_tuple(tuple, None))
+        let change = self.stage_update_change(relation, old.as_ref(), &new)?;
+        self.push_change(change)
+    }
+
+    fn stage_update_change(
+        &mut self,
+        relation: Arc<Relation>,
+        old: Option<&(u8, Vec<RawTupleValue<'_>>)>,
+        new: &[RawTupleValue<'_>],
+    ) -> Result<Change> {
+        let tx = self.active_transaction_mut()?;
+        let old_slice = old
+            .map(|(_, tuple)| tx.append_tuple(tuple, None))
             .transpose()?;
-        let after = resolve_tuple(&new, old_full.as_deref())?;
-        let key = old
-            .as_ref()
-            .map(|(_, tuple)| resolve_tuple(tuple, None))
-            .transpose()?
-            .map_or_else(
-                || relation.key_from(&after),
-                |values| relation.key_from(&values),
-            );
-        self.push_change(Change {
+        let before = matches!(old, Some((b'O', _)))
+            .then_some(old_slice)
+            .flatten();
+        let after = tx.append_tuple(new, before)?;
+        let key = tx.append_key_from(&relation, old_slice.unwrap_or(after));
+        Ok(Change {
             operation: Operation::Update,
             relation,
             key,
-            before: old_full,
+            before,
             after: Some(after),
         })
     }
 
-    fn decode_delete(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
-        let relation = self.relation(decoder.u32()?)?;
+    fn parse_delete_tuple<'a>(
+        decoder: &mut Decoder<'a>,
+        width: usize,
+    ) -> Result<(u8, Vec<RawTupleValue<'a>>)> {
         let kind = decoder.byte()?;
         if !matches!(kind, b'K' | b'O') {
             return Err(cdc_error("decode", "delete is missing its old/key tuple"));
         }
-        let old = decoder.tuple(relation.columns.len())?;
+        let old = decoder.tuple(width)?;
         decoder.finish()?;
+        Ok((kind, old))
+    }
+
+    fn decode_delete(&mut self, mut decoder: Decoder<'_>) -> Result<()> {
+        let relation = self.relation(decoder.u32()?)?;
+        let (kind, old) = Self::parse_delete_tuple(&mut decoder, relation.columns.len())?;
         if self.config.require_before && kind != b'O' {
             return Err(cdc_error(
                 "replica_identity",
                 "DELETE did not include the required complete old row",
             ));
         }
-        let values = resolve_tuple(&old, None)?;
-        let key = relation.key_from(&values);
+        let (before, key) = {
+            let tx = self.active_transaction_mut()?;
+            let values = tx.append_tuple(&old, None)?;
+            let key = tx.append_key_from(&relation, values);
+            ((kind == b'O').then_some(values), key)
+        };
         self.push_change(Change {
             operation: Operation::Delete,
             relation,
             key,
-            before: (kind == b'O').then_some(values),
+            before,
             after: None,
         })
     }
@@ -723,29 +778,22 @@ impl PostgresCdcSource {
     }
 
     fn push_change(&mut self, change: Change) -> Result<()> {
-        let transaction = self.transaction.as_mut().ok_or_else(|| {
-            cdc_error(
-                "decode",
-                "row change arrived outside a transaction boundary",
-            )
-        })?;
-        let change_bytes = change.encoded_bytes()?;
+        let max_rows = usize::try_from(self.config.max_transaction_rows).unwrap_or(usize::MAX);
+        let max_bytes = self.config.max_transaction_bytes;
+        let transaction = self.active_transaction_mut()?;
+        let change_bytes = change.encoded_bytes(&transaction.cells)?;
         transaction.buffered_bytes = transaction
             .buffered_bytes
             .checked_add(change_bytes)
             .ok_or_else(|| cdc_error("bounds", "transaction byte count exhausted usize"))?;
         transaction.changes.push(change);
-        if transaction.changes.len()
-            > usize::try_from(self.config.max_transaction_rows).unwrap_or(usize::MAX)
-        {
+        if transaction.changes.len() > max_rows {
             return Err(cdc_error(
                 "bounds",
                 "one database transaction exceeds max_transaction_rows",
             ));
         }
-        if u64::try_from(transaction.buffered_bytes).unwrap_or(u64::MAX)
-            > self.config.max_transaction_bytes
-        {
+        if u64::try_from(transaction.buffered_bytes).unwrap_or(u64::MAX) > max_bytes {
             return Err(cdc_error(
                 "bounds",
                 "one database transaction exceeds max_transaction_bytes",
@@ -1040,10 +1088,18 @@ fn cdc_cursor(
     )
 }
 
+const fn resolve_binary_protocol(configured: Option<bool>, server_version_num: i32) -> bool {
+    match configured {
+        Some(false) => false,
+        Some(true) | None => server_version_num >= MIN_BINARY_PROTOCOL_VERSION,
+    }
+}
+
 fn replication_config(
     endpoint_url: &str,
     source: &PostgresSourceConfig,
     start_lsn: u64,
+    binary: bool,
 ) -> Result<ReplicationConfig> {
     let ssl_mode = crate::postgresql::postgres_ssl_mode(endpoint_url)
         .map_err(|message| cdc_error("open", message))?;
@@ -1098,7 +1154,8 @@ fn replication_config(
     )
     .with_start_lsn(Lsn::from_u64(start_lsn))
     .with_tls(tls)
-    .with_buffer_size(1);
+    .with_buffer_size(1)
+    .with_binary(binary);
     config.port = parsed.get_ports().first().copied().unwrap_or(5432);
     Ok(config)
 }
@@ -1649,16 +1706,9 @@ fn validate_relation_schema(config: &PostgresSourceConfig, relation: &Relation) 
     Ok(())
 }
 
-impl Relation {
-    fn key_from(&self, values: &[Option<Vec<u8>>]) -> Option<Vec<Option<Vec<u8>>>> {
-        self.columns.iter().any(|column| column.key).then(|| {
-            self.columns
-                .iter()
-                .zip(values)
-                .map(|(column, value)| column.key.then(|| value.clone()).flatten())
-                .collect()
-        })
-    }
+struct UpdateTuples<'a> {
+    old: Option<(u8, Vec<RawTupleValue<'a>>)>,
+    new: Vec<RawTupleValue<'a>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1668,41 +1718,134 @@ struct RelationColumn {
     pg_type: PgType,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SlabCell {
+    Null,
+    Text { start: usize, len: usize },
+    Binary { start: usize, len: usize },
+}
+
+impl SlabCell {
+    fn as_ref(self, slab: &[u8]) -> Option<CellRef<'_>> {
+        match self {
+            Self::Null => None,
+            Self::Text { start, len } => Some(CellRef::Text(&slab[start..start + len])),
+            Self::Binary { start, len } => Some(CellRef::Binary(&slab[start..start + len])),
+        }
+    }
+
+    const fn encoded_bytes(self) -> usize {
+        match self {
+            Self::Null => 1,
+            Self::Text { len, .. } | Self::Binary { len, .. } => len.saturating_add(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CellRef<'a> {
+    Text(&'a [u8]),
+    Binary(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TupleSlice {
+    start: usize,
+    len: usize,
+}
+
 struct Transaction {
     xid: u32,
     final_lsn: u64,
     commit_time_micros: i64,
+    slab: Vec<u8>,
+    cells: Vec<SlabCell>,
     changes: Vec<Change>,
     buffered_bytes: usize,
+}
+
+impl Transaction {
+    fn append_tuple(
+        &mut self,
+        raw: &[RawTupleValue<'_>],
+        previous: Option<TupleSlice>,
+    ) -> Result<TupleSlice> {
+        let start = self.cells.len();
+        self.cells.reserve(raw.len());
+        for (index, value) in raw.iter().enumerate() {
+            let cell = match *value {
+                RawTupleValue::Null => SlabCell::Null,
+                RawTupleValue::Text(bytes) => {
+                    let offset = self.slab.len();
+                    self.slab.extend_from_slice(bytes);
+                    SlabCell::Text {
+                        start: offset,
+                        len: bytes.len(),
+                    }
+                }
+                RawTupleValue::Binary(bytes) => {
+                    let offset = self.slab.len();
+                    self.slab.extend_from_slice(bytes);
+                    SlabCell::Binary {
+                        start: offset,
+                        len: bytes.len(),
+                    }
+                }
+                RawTupleValue::Unchanged => previous
+                    .and_then(|prev| self.cells.get(prev.start + index).copied())
+                    .ok_or_else(|| {
+                        cdc_error(
+                            "decode",
+                            "unchanged TOAST value cannot be reconstructed without a complete old row",
+                        )
+                    })?,
+            };
+            self.cells.push(cell);
+        }
+        Ok(TupleSlice {
+            start,
+            len: raw.len(),
+        })
+    }
+
+    fn append_key_from(&mut self, relation: &Relation, source: TupleSlice) -> Option<TupleSlice> {
+        if !relation.columns.iter().any(|column| column.key) {
+            return None;
+        }
+        let start = self.cells.len();
+        self.cells.reserve(relation.columns.len());
+        for (index, column) in relation.columns.iter().enumerate() {
+            let cell = if column.key {
+                self.cells
+                    .get(source.start + index)
+                    .copied()
+                    .unwrap_or(SlabCell::Null)
+            } else {
+                SlabCell::Null
+            };
+            self.cells.push(cell);
+        }
+        Some(TupleSlice {
+            start,
+            len: relation.columns.len(),
+        })
+    }
 }
 
 struct Change {
     operation: Operation,
     relation: Arc<Relation>,
-    key: Option<Vec<Option<Vec<u8>>>>,
-    before: Option<Vec<Option<Vec<u8>>>>,
-    after: Option<Vec<Option<Vec<u8>>>>,
+    key: Option<TupleSlice>,
+    before: Option<TupleSlice>,
+    after: Option<TupleSlice>,
 }
 
 impl Change {
-    fn encoded_bytes(&self) -> Result<usize> {
-        let tuple_bytes = |tuple: &Option<Vec<Option<Vec<u8>>>>| -> Result<usize> {
-            tuple.as_ref().map_or(Ok(0), |values| {
-                values.iter().try_fold(0_usize, |total, value| {
-                    total
-                        .checked_add(
-                            value
-                                .as_ref()
-                                .map_or(1, |bytes| bytes.len().saturating_add(1)),
-                        )
-                        .ok_or_else(|| cdc_error("bounds", "tuple byte count exhausted usize"))
-                })
-            })
-        };
+    fn encoded_bytes(&self, cells: &[SlabCell]) -> Result<usize> {
         [
-            tuple_bytes(&self.key)?,
-            tuple_bytes(&self.before)?,
-            tuple_bytes(&self.after)?,
+            tuple_encoded_bytes(cells, self.key)?,
+            tuple_encoded_bytes(cells, self.before)?,
+            tuple_encoded_bytes(cells, self.after)?,
             self.relation.name.len(),
             self.operation.as_str().len(),
         ]
@@ -1713,6 +1856,19 @@ impl Change {
                 .ok_or_else(|| cdc_error("bounds", "change byte count exhausted usize"))
         })
     }
+}
+
+fn tuple_encoded_bytes(cells: &[SlabCell], slice: Option<TupleSlice>) -> Result<usize> {
+    let Some(slice) = slice else {
+        return Ok(0);
+    };
+    cells[slice.start..slice.start + slice.len]
+        .iter()
+        .try_fold(0_usize, |total, cell| {
+            total
+                .checked_add(cell.encoded_bytes())
+                .ok_or_else(|| cdc_error("bounds", "tuple byte count exhausted usize"))
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -1732,34 +1888,12 @@ impl Operation {
     }
 }
 
-#[derive(Clone)]
-enum TupleValue {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RawTupleValue<'a> {
     Null,
     Unchanged,
-    Text(Vec<u8>),
-}
-
-fn resolve_tuple(
-    tuple: &[TupleValue],
-    previous: Option<&[Option<Vec<u8>>]>,
-) -> Result<Vec<Option<Vec<u8>>>> {
-    tuple
-        .iter()
-        .enumerate()
-        .map(|(index, value)| match value {
-            TupleValue::Null => Ok(None),
-            TupleValue::Text(value) => Ok(Some(value.clone())),
-            TupleValue::Unchanged => previous
-                .and_then(|values| values.get(index))
-                .cloned()
-                .ok_or_else(|| {
-                    cdc_error(
-                        "decode",
-                        "unchanged TOAST value cannot be reconstructed without a complete old row",
-                    )
-                }),
-        })
-        .collect()
+    Text(&'a [u8]),
+    Binary(&'a [u8]),
 }
 
 struct Decoder<'a> {
@@ -1877,7 +2011,26 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn tuple(&mut self, width: usize) -> Result<Vec<TupleValue>> {
+    fn tuple_bytes(&mut self) -> Result<&'a [u8]> {
+        let len = usize::try_from(self.i32()?)
+            .map_err(|_| cdc_error("decode", "negative tuple value length"))?;
+        self.take(len)
+    }
+
+    fn tuple_value(&mut self) -> Result<RawTupleValue<'a>> {
+        match self.byte()? {
+            b'n' => Ok(RawTupleValue::Null),
+            b'u' => Ok(RawTupleValue::Unchanged),
+            b't' => Ok(RawTupleValue::Text(self.tuple_bytes()?)),
+            b'b' => Ok(RawTupleValue::Binary(self.tuple_bytes()?)),
+            other => Err(cdc_error(
+                "decode",
+                format!("unknown tuple value tag {other:#x}"),
+            )),
+        }
+    }
+
+    fn tuple(&mut self, width: usize) -> Result<Vec<RawTupleValue<'a>>> {
         let count = usize::from(self.u16()?);
         if count != width {
             return Err(cdc_error(
@@ -1885,25 +2038,7 @@ impl<'a> Decoder<'a> {
                 "tuple width disagrees with its relation schema",
             ));
         }
-        (0..count)
-            .map(|_| match self.byte()? {
-                b'n' => Ok(TupleValue::Null),
-                b'u' => Ok(TupleValue::Unchanged),
-                b't' => {
-                    let len = usize::try_from(self.i32()?)
-                        .map_err(|_| cdc_error("decode", "negative tuple value length"))?;
-                    Ok(TupleValue::Text(self.take(len)?.to_vec()))
-                }
-                b'b' => Err(cdc_error(
-                    "decode",
-                    "binary pgoutput tuples are not enabled",
-                )),
-                other => Err(cdc_error(
-                    "decode",
-                    format!("unknown tuple value tag {other:#x}"),
-                )),
-            })
-            .collect()
+        (0..count).map(|_| self.tuple_value()).collect()
     }
 
     fn finish(&self) -> Result<()> {
@@ -1993,17 +2128,23 @@ fn transaction_record_batch(
     let key = change_struct_array(
         &relation,
         &nested_fields,
-        changes.iter().map(|change| change.key.as_ref()),
+        &transaction.slab,
+        &transaction.cells,
+        changes.iter().map(|change| change.key),
     )?;
     let before = change_struct_array(
         &relation,
         &nested_fields,
-        changes.iter().map(|change| change.before.as_ref()),
+        &transaction.slab,
+        &transaction.cells,
+        changes.iter().map(|change| change.before),
     )?;
     let after = change_struct_array(
         &relation,
         &nested_fields,
-        changes.iter().map(|change| change.after.as_ref()),
+        &transaction.slab,
+        &transaction.cells,
+        changes.iter().map(|change| change.after),
     )?;
     let schema = cdc_event_schema(nested_fields);
     RecordBatch::try_new(
@@ -2022,171 +2163,445 @@ fn transaction_record_batch(
     .map_err(|error| cdc_error("batch", error.to_string()))
 }
 
-fn change_struct_array<'a>(
+fn change_struct_array(
     relation: &Relation,
     fields: &Fields,
-    rows: impl Iterator<Item = Option<&'a Vec<Option<Vec<u8>>>>>,
+    slab: &[u8],
+    cells: &[SlabCell],
+    rows: impl Iterator<Item = Option<TupleSlice>>,
 ) -> Result<StructArray> {
     let rows = rows.collect::<Vec<_>>();
     let validity = NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>());
-    let arrays = relation
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(index, column)| {
-            let values = rows
-                .iter()
-                .map(|row| {
-                    row.and_then(|values| values.get(index))
-                        .and_then(Option::as_deref)
-                })
-                .collect::<Vec<_>>();
-            cdc_column_array(column, &values)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut values = Vec::with_capacity(rows.len());
+    let mut arrays = Vec::with_capacity(relation.columns.len());
+    for (index, column) in relation.columns.iter().enumerate() {
+        values.clear();
+        for row in &rows {
+            let cell = row
+                .and_then(|slice| (index < slice.len).then(|| cells[slice.start + index]))
+                .and_then(|cell| cell.as_ref(slab));
+            values.push(cell);
+        }
+        arrays.push(cdc_column_array(column, &values)?);
+    }
     StructArray::try_new(fields.clone(), arrays, Some(validity))
         .map_err(|error| cdc_error("batch", error.to_string()))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one exhaustive pgoutput-text-to-Arrow type matrix stays reviewable as a single dispatch"
-)]
-// The exhaustive type matrix is a single dispatch contract shared by every CDC
-// column; splitting it would duplicate null and parse-error semantics.
-// #lizard forgives
-fn cdc_column_array(column: &RelationColumn, values: &[Option<&[u8]>]) -> Result<ArrayRef> {
-    let text = values
-        .iter()
-        .map(|value| {
-            value
-                .map(|bytes| {
-                    std::str::from_utf8(bytes)
-                        .map(str::to_string)
-                        .map_err(|_| cdc_error("decode", "text tuple value is not UTF-8"))
-                })
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    macro_rules! parsed {
-        ($array:ty, $type:ty) => {{
-            let values = text
-                .iter()
-                .map(|value| {
-                    value
-                        .as_deref()
-                        .map(str::parse::<$type>)
-                        .transpose()
-                        .map_err(|_| {
-                            cdc_error(
-                                "decode",
-                                format!("column {:?} has an invalid value", column.name),
-                            )
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(<$array>::from(values)) as ArrayRef)
-        }};
-    }
-    match column.pg_type.clone() {
-        PgType::BOOL => {
-            let values = text
-                .iter()
-                .map(|value| match value.as_deref() {
-                    None => Ok(None),
-                    Some("t" | "true") => Ok(Some(true)),
-                    Some("f" | "false") => Ok(Some(false)),
-                    Some(_) => Err(cdc_error("decode", "invalid boolean tuple value")),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(BooleanArray::from(values)))
-        }
-        PgType::INT2 => parsed!(Int16Array, i16),
-        PgType::INT4 => parsed!(Int32Array, i32),
-        PgType::INT8 => parsed!(Int64Array, i64),
-        PgType::FLOAT4 => parsed!(Float32Array, f32),
-        PgType::FLOAT8 => parsed!(Float64Array, f64),
+fn cdc_column_array(column: &RelationColumn, values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    match column.pg_type {
+        PgType::BOOL
+        | PgType::INT2
+        | PgType::INT4
+        | PgType::INT8
+        | PgType::FLOAT4
+        | PgType::FLOAT8 => cdc_scalar_array(column, values),
         PgType::TEXT
         | PgType::VARCHAR
         | PgType::BPCHAR
         | PgType::NAME
-        | PgType::NUMERIC
         | PgType::JSON
-        | PgType::JSONB => Ok(Arc::new(StringArray::from(text))),
-        PgType::BYTEA => {
-            let decoded = text
-                .iter()
-                .map(|value| {
-                    value
-                        .as_deref()
-                        .map(|value| {
-                            value
-                                .strip_prefix("\\x")
-                                .ok_or_else(|| cdc_error("decode", "bytea value is not hex"))
-                                .and_then(|value| {
-                                    hex::decode(value)
-                                        .map_err(|_| cdc_error("decode", "invalid bytea hex"))
-                                })
-                        })
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let values = decoded.iter().map(Option::as_deref).collect::<Vec<_>>();
-            Ok(Arc::new(BinaryArray::from_opt_vec(values)))
+        | PgType::JSONB
+        | PgType::NUMERIC
+        | PgType::BYTEA => cdc_text_or_bytes_array(column, values),
+        PgType::DATE | PgType::TIMESTAMP | PgType::TIMESTAMPTZ | PgType::UUID => {
+            cdc_temporal_or_uuid_array(column, values)
         }
-        PgType::DATE => {
-            let values = text
-                .iter()
-                .map(|value| {
-                    value
-                        .as_deref()
-                        .map(|value| {
-                            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                                .map(epoch_days)
-                                .map_err(|_| cdc_error("decode", "invalid date tuple value"))
-                        })
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(Date32Array::from(values)))
-        }
-        PgType::TIMESTAMP => {
-            let values = text
-                .iter()
-                .map(|value| value.as_deref().map(parse_timestamp_text).transpose())
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(TimestampMicrosecondArray::from(values)))
-        }
-        PgType::TIMESTAMPTZ => {
-            let values = text
-                .iter()
-                .map(|value| value.as_deref().map(parse_timestamptz_text).transpose())
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(
-                TimestampMicrosecondArray::from(values).with_timezone("UTC"),
-            ))
-        }
-        PgType::UUID => {
-            let mut builder = FixedSizeBinaryBuilder::with_capacity(values.len(), 16);
-            for value in text {
-                match value {
-                    Some(value) => {
-                        let uuid = uuid::Uuid::parse_str(&value)
-                            .map_err(|_| cdc_error("decode", "invalid UUID tuple value"))?;
-                        builder
-                            .append_value(uuid.as_bytes())
-                            .map_err(|error| cdc_error("batch", error.to_string()))?;
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        other => Err(cdc_error(
+        ref other => Err(cdc_error(
             "schema",
             format!("unsupported PostgreSQL type {}", other.name()),
         )),
     }
+}
+
+fn cdc_scalar_array(column: &RelationColumn, values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let name = &column.name;
+    match column.pg_type {
+        PgType::BOOL => cdc_bool_array(values),
+        PgType::INT2 => cdc_prim_array::<Int16Array, i16, 2>(name, values, i16::from_be_bytes),
+        PgType::INT4 => cdc_prim_array::<Int32Array, i32, 4>(name, values, i32::from_be_bytes),
+        PgType::INT8 => cdc_prim_array::<Int64Array, i64, 8>(name, values, i64::from_be_bytes),
+        PgType::FLOAT4 => cdc_prim_array::<Float32Array, f32, 4>(name, values, f32::from_be_bytes),
+        _ => cdc_prim_array::<Float64Array, f64, 8>(name, values, f64::from_be_bytes),
+    }
+}
+
+fn cdc_text_or_bytes_array(
+    column: &RelationColumn,
+    values: &[Option<CellRef<'_>>],
+) -> Result<ArrayRef> {
+    match column.pg_type {
+        PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::JSON => {
+            cdc_text_array(values)
+        }
+        PgType::JSONB => cdc_jsonb_array(values),
+        PgType::NUMERIC => cdc_numeric_array(values),
+        _ => cdc_bytea_array(values),
+    }
+}
+
+fn cdc_temporal_or_uuid_array(
+    column: &RelationColumn,
+    values: &[Option<CellRef<'_>>],
+) -> Result<ArrayRef> {
+    match column.pg_type {
+        PgType::DATE => cdc_date_array(values),
+        PgType::TIMESTAMP => cdc_timestamp_array(values, false),
+        PgType::TIMESTAMPTZ => cdc_timestamp_array(values, true),
+        _ => cdc_uuid_array(values),
+    }
+}
+
+fn borrow_utf8(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| cdc_error("decode", "text tuple value is not UTF-8"))
+}
+
+fn fixed_be<const N: usize>(bytes: &[u8], kind: &str) -> Result<[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| cdc_error("decode", format!("invalid binary {kind} tuple length")))
+}
+
+fn cdc_bool_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(values.len());
+    for cell in values {
+        let parsed = match cell {
+            None => None,
+            Some(CellRef::Text(bytes)) => Some(parse_bool_text(borrow_utf8(bytes)?)?),
+            Some(CellRef::Binary([0])) => Some(false),
+            Some(CellRef::Binary([1])) => Some(true),
+            Some(CellRef::Binary(_)) => {
+                return Err(cdc_error("decode", "invalid binary boolean tuple value"));
+            }
+        };
+        out.push(parsed);
+    }
+    Ok(Arc::new(BooleanArray::from(out)))
+}
+
+fn parse_bool_text(value: &str) -> Result<bool> {
+    match value {
+        "t" | "true" => Ok(true),
+        "f" | "false" => Ok(false),
+        _ => Err(cdc_error("decode", "invalid boolean tuple value")),
+    }
+}
+
+fn cdc_prim_array<A, T, const N: usize>(
+    name: &str,
+    values: &[Option<CellRef<'_>>],
+    from_be: fn([u8; N]) -> T,
+) -> Result<ArrayRef>
+where
+    A: From<Vec<Option<T>>> + arrow::array::Array + 'static,
+    T: std::str::FromStr,
+{
+    let mut out = Vec::with_capacity(values.len());
+    for cell in values {
+        let parsed = match cell {
+            None => None,
+            Some(CellRef::Text(bytes)) => {
+                let value = borrow_utf8(bytes)?.parse::<T>().map_err(|_| {
+                    cdc_error("decode", format!("column {name:?} has an invalid value"))
+                })?;
+                Some(value)
+            }
+            Some(CellRef::Binary(bytes)) => Some(from_be(fixed_be(bytes, name)?)),
+        };
+        out.push(parsed);
+    }
+    Ok(Arc::new(A::from(out)))
+}
+
+fn cdc_text_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(values.len(), values.len().saturating_mul(16));
+    for cell in values {
+        match cell {
+            None => builder.append_null(),
+            Some(CellRef::Text(bytes) | CellRef::Binary(bytes)) => {
+                builder.append_value(borrow_utf8(bytes)?);
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn cdc_jsonb_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(values.len(), values.len().saturating_mul(32));
+    for cell in values {
+        match cell {
+            None => builder.append_null(),
+            Some(CellRef::Text(bytes)) => builder.append_value(borrow_utf8(bytes)?),
+            Some(CellRef::Binary([1, rest @ ..])) => builder.append_value(borrow_utf8(rest)?),
+            Some(CellRef::Binary(_)) => {
+                return Err(cdc_error(
+                    "decode",
+                    "unsupported binary jsonb version in pgoutput tuple",
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn cdc_numeric_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(values.len(), values.len().saturating_mul(16));
+    let mut scratch = String::with_capacity(32);
+    for cell in values {
+        match cell {
+            None => builder.append_null(),
+            Some(CellRef::Text(bytes)) => builder.append_value(borrow_utf8(bytes)?),
+            Some(CellRef::Binary(bytes)) => {
+                scratch.clear();
+                format_pg_binary_numeric(bytes, &mut scratch)?;
+                builder.append_value(&scratch);
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn special_pg_numeric_literal(sign: u16, ndigits: usize) -> Option<&'static str> {
+    if ndigits != 0 {
+        return None;
+    }
+    match sign {
+        0xC000 => Some("NaN"),
+        0xD000 => Some("Infinity"),
+        0xF000 => Some("-Infinity"),
+        _ => None,
+    }
+}
+
+fn format_pg_binary_numeric(bytes: &[u8], out: &mut String) -> Result<()> {
+    if bytes.len() < 8 {
+        return Err(cdc_error("decode", "truncated binary numeric header"));
+    }
+    let ndigits = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+    if bytes.len() != 8 + ndigits.saturating_mul(2) || dscale > 0x3FFF {
+        return Err(cdc_error("decode", "invalid binary numeric payload"));
+    }
+    if let Some(literal) = special_pg_numeric_literal(sign, ndigits) {
+        out.push_str(literal);
+        return Ok(());
+    }
+    if sign == 0x0000 || sign == 0x4000 {
+        return format_finite_pg_numeric(&bytes[8..], ndigits, weight, sign == 0x4000, dscale, out);
+    }
+    Err(cdc_error("decode", "invalid binary numeric sign"))
+}
+
+fn read_numeric_digit(digit_bytes: &[u8], index: usize) -> Result<u16> {
+    let offset = index * 2;
+    let digit = u16::from_be_bytes([digit_bytes[offset], digit_bytes[offset + 1]]);
+    if digit >= 10_000 {
+        return Err(cdc_error("decode", "binary numeric digit out of range"));
+    }
+    Ok(digit)
+}
+
+fn format_finite_pg_numeric(
+    digit_bytes: &[u8],
+    ndigits: usize,
+    weight: i16,
+    negative: bool,
+    dscale: usize,
+    out: &mut String,
+) -> Result<()> {
+    if negative {
+        out.push('-');
+    }
+    for idx in 0..ndigits {
+        read_numeric_digit(digit_bytes, idx)?;
+    }
+    format_pg_numeric_integer(digit_bytes, ndigits, weight, out)?;
+    if dscale > 0 {
+        format_pg_numeric_fraction(digit_bytes, ndigits, weight, dscale, out)?;
+    }
+    Ok(())
+}
+
+fn checked_numeric_int_groups(weight: i16) -> Result<usize> {
+    usize::try_from(weight)
+        .ok()
+        .and_then(|w| w.checked_add(1))
+        .filter(|&g| g <= 32_769)
+        .ok_or_else(|| cdc_error("decode", "binary numeric weight out of range"))
+}
+
+fn format_pg_numeric_integer(
+    digit_bytes: &[u8],
+    ndigits: usize,
+    weight: i16,
+    out: &mut String,
+) -> Result<()> {
+    use std::fmt::Write as _;
+    if weight < 0 || ndigits == 0 {
+        out.push('0');
+        return Ok(());
+    }
+    let int_groups = checked_numeric_int_groups(weight)?;
+    let _ = write!(out, "{}", read_numeric_digit(digit_bytes, 0)?);
+    for idx in 1..int_groups {
+        let digit = if idx < ndigits {
+            read_numeric_digit(digit_bytes, idx)?
+        } else {
+            0
+        };
+        let _ = write!(out, "{digit:04}");
+    }
+    Ok(())
+}
+
+fn push_ascii_zeros(out: &mut String, count: usize) {
+    out.extend(std::iter::repeat_n('0', count));
+}
+
+fn push_numeric_fraction_group(digit: u16, take: usize, out: &mut String) {
+    let chars = [
+        b'0' + (digit / 1000) as u8,
+        b'0' + ((digit / 100) % 10) as u8,
+        b'0' + ((digit / 10) % 10) as u8,
+        b'0' + (digit % 10) as u8,
+    ];
+    for &ch in &chars[..take] {
+        out.push(char::from(ch));
+    }
+}
+
+fn format_pg_numeric_fraction(
+    digit_bytes: &[u8],
+    ndigits: usize,
+    weight: i16,
+    dscale: usize,
+    out: &mut String,
+) -> Result<()> {
+    out.push('.');
+    let leading_zeros = usize::try_from(-i32::from(weight) - 1)
+        .unwrap_or(0)
+        .saturating_mul(4)
+        .min(dscale);
+    push_ascii_zeros(out, leading_zeros);
+    let mut remaining = dscale - leading_zeros;
+    let start_idx = usize::try_from(weight).map_or(0, |w| w.saturating_add(1));
+    for idx in start_idx..ndigits {
+        if remaining == 0 {
+            break;
+        }
+        let digit = read_numeric_digit(digit_bytes, idx)?;
+        let take = remaining.min(4);
+        push_numeric_fraction_group(digit, take, out);
+        remaining -= take;
+    }
+    push_ascii_zeros(out, remaining);
+    Ok(())
+}
+
+fn cdc_bytea_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut builder = BinaryBuilder::with_capacity(values.len(), values.len().saturating_mul(16));
+    for cell in values {
+        match cell {
+            None => builder.append_null(),
+            Some(CellRef::Binary(bytes)) => builder.append_value(bytes),
+            Some(CellRef::Text(bytes)) => {
+                let hex_str = borrow_utf8(bytes)?
+                    .strip_prefix("\\x")
+                    .ok_or_else(|| cdc_error("decode", "bytea value is not hex"))?;
+                let decoded =
+                    hex::decode(hex_str).map_err(|_| cdc_error("decode", "invalid bytea hex"))?;
+                builder.append_value(&decoded);
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn cdc_date_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(values.len());
+    for cell in values {
+        let parsed = match cell {
+            None => None,
+            Some(CellRef::Text(bytes)) => {
+                let date = chrono::NaiveDate::parse_from_str(borrow_utf8(bytes)?, "%Y-%m-%d")
+                    .map_err(|_| cdc_error("decode", "invalid date tuple value"))?;
+                Some(epoch_days(date))
+            }
+            Some(CellRef::Binary(bytes)) => {
+                let pg_days = i32::from_be_bytes(fixed_be(bytes, "date")?);
+                let unix_days = pg_days
+                    .checked_add(POSTGRES_EPOCH_UNIX_DAYS)
+                    .ok_or_else(|| cdc_error("decode", "binary date out of supported range"))?;
+                Some(unix_days)
+            }
+        };
+        out.push(parsed);
+    }
+    Ok(Arc::new(Date32Array::from(out)))
+}
+
+fn decode_binary_timestamp(bytes: &[u8]) -> Result<i64> {
+    let pg_micros = i64::from_be_bytes(fixed_be(bytes, "timestamp")?);
+    if pg_micros == i64::MIN || pg_micros == i64::MAX {
+        return Err(cdc_error("decode", "infinite binary timestamp unsupported"));
+    }
+    pg_micros
+        .checked_add(POSTGRES_EPOCH_UNIX_MICROS)
+        .ok_or_else(|| cdc_error("decode", "binary timestamp out of range"))
+}
+
+fn decode_cdc_timestamp_cell(cell: Option<CellRef<'_>>, with_tz: bool) -> Result<Option<i64>> {
+    match cell {
+        None => Ok(None),
+        Some(CellRef::Text(bytes)) => {
+            let text = borrow_utf8(bytes)?;
+            let micros = if with_tz {
+                parse_timestamptz_text(text)?
+            } else {
+                parse_timestamp_text(text)?
+            };
+            Ok(Some(micros))
+        }
+        Some(CellRef::Binary(bytes)) => decode_binary_timestamp(bytes).map(Some),
+    }
+}
+
+fn cdc_timestamp_array(values: &[Option<CellRef<'_>>], with_tz: bool) -> Result<ArrayRef> {
+    let out: Vec<Option<i64>> = values
+        .iter()
+        .map(|&cell| decode_cdc_timestamp_cell(cell, with_tz))
+        .collect::<Result<_>>()?;
+    let array = TimestampMicrosecondArray::from(out);
+    if with_tz {
+        Ok(Arc::new(array.with_timezone("UTC")))
+    } else {
+        Ok(Arc::new(array))
+    }
+}
+
+fn cdc_uuid_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
+    let mut builder = FixedSizeBinaryBuilder::with_capacity(values.len(), 16);
+    for cell in values {
+        match cell {
+            None => builder.append_null(),
+            Some(CellRef::Text(bytes)) => {
+                let uuid = uuid::Uuid::parse_str(borrow_utf8(bytes)?)
+                    .map_err(|_| cdc_error("decode", "invalid UUID tuple value"))?;
+                builder
+                    .append_value(uuid.as_bytes())
+                    .map_err(|error| cdc_error("batch", error.to_string()))?;
+            }
+            Some(CellRef::Binary(bytes)) => {
+                let raw = fixed_be::<16>(bytes, "uuid")?;
+                builder
+                    .append_value(raw)
+                    .map_err(|error| cdc_error("batch", error.to_string()))?;
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 #[cfg(test)]
@@ -2201,20 +2616,25 @@ mod tests {
             "postgresql://user:password@localhost:5432/db?sslmode=verify-full",
             &source,
             0,
+            true,
         )
         .unwrap();
         assert_eq!(full.tls.mode, SslMode::VerifyFull);
+        assert!(full.binary);
         let required = replication_config(
             "postgresql://user:password@localhost:5432/db?sslmode=require",
             &source,
             0,
+            false,
         )
         .unwrap();
         assert_eq!(required.tls.mode, SslMode::VerifyFull);
+        assert!(!required.binary);
         let chain = replication_config(
             "postgresql://user:password@localhost:5432/db?sslmode=verify-ca",
             &source,
             0,
+            false,
         )
         .unwrap();
         assert_eq!(chain.tls.mode, SslMode::VerifyCa);
@@ -2222,17 +2642,30 @@ mod tests {
             "postgresql://user:password@localhost:5432/db?sslmode=disable",
             &source,
             0,
+            true,
         )
         .unwrap();
         assert_eq!(disabled.tls.mode, SslMode::Disable);
+        assert!(disabled.binary);
         assert!(
             replication_config(
                 "postgresql://user:password@localhost:5432/db?sslmode=prefer",
                 &source,
                 0,
+                false,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn binary_protocol_auto_enables_on_pg14_and_falls_back_cleanly() {
+        assert!(resolve_binary_protocol(None, 140_000));
+        assert!(resolve_binary_protocol(None, 170_002));
+        assert!(!resolve_binary_protocol(None, 130_014));
+        assert!(resolve_binary_protocol(Some(true), 140_000));
+        assert!(!resolve_binary_protocol(Some(true), 130_014));
+        assert!(!resolve_binary_protocol(Some(false), 160_000));
     }
 
     fn cdc_config() -> PostgresSourceConfig {
@@ -2305,7 +2738,12 @@ mod tests {
                 key: false,
                 pg_type,
             };
-            assert_eq!(cdc_column_array(&column, &[Some(value)]).unwrap().len(), 1);
+            assert_eq!(
+                cdc_column_array(&column, &[Some(CellRef::Text(value))])
+                    .unwrap()
+                    .len(),
+                1
+            );
             assert_eq!(cdc_column_array(&column, &[None]).unwrap().null_count(), 1);
         }
 
@@ -2314,7 +2752,120 @@ mod tests {
             key: false,
             pg_type: PgType::BOOL,
         };
-        assert!(cdc_column_array(&boolean, &[Some(b"maybe")]).is_err());
+        assert!(cdc_column_array(&boolean, &[Some(CellRef::Text(b"maybe"))]).is_err());
+    }
+
+    #[test]
+    fn cdc_binary_values_and_mixed_cells_decode_all_pg_types() {
+        let uuid_bytes = [
+            0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34,
+            0x56, 0x78,
+        ];
+        let mut jsonb_bin = vec![1_u8];
+        jsonb_bin.extend_from_slice(br#"{"ok":true}"#);
+        let date_bin = (epoch_days(chrono::NaiveDate::from_ymd_opt(2026, 8, 20).unwrap())
+            - POSTGRES_EPOCH_UNIX_DAYS)
+            .to_be_bytes();
+        let ts_unix = parse_timestamp_text("2026-08-20 12:34:56.123").unwrap();
+        let ts_bin = (ts_unix - POSTGRES_EPOCH_UNIX_MICROS).to_be_bytes();
+        let tstz_unix = parse_timestamptz_text("2026-08-20 12:34:56+00").unwrap();
+        let tstz_bin = (tstz_unix - POSTGRES_EPOCH_UNIX_MICROS).to_be_bytes();
+
+        let cases: [(PgType, &[u8], &[u8]); 14] = [
+            (PgType::BOOL, b"t", &[1]),
+            (PgType::INT2, b"-2", &(-2_i16).to_be_bytes()),
+            (PgType::INT4, b"-3", &(-3_i32).to_be_bytes()),
+            (PgType::INT8, b"-4", &(-4_i64).to_be_bytes()),
+            (PgType::FLOAT4, b"1.25", &1.25_f32.to_be_bytes()),
+            (PgType::FLOAT8, b"2.5", &2.5_f64.to_be_bytes()),
+            (PgType::TEXT, b"text", b"text"),
+            (PgType::VARCHAR, b"varchar", b"varchar"),
+            (PgType::JSON, br#"{"a":1}"#, br#"{"a":1}"#),
+            (PgType::JSONB, br#"{"ok":true}"#, &jsonb_bin),
+            (PgType::BYTEA, b"\\x00ff", &[0x00, 0xff]),
+            (PgType::DATE, b"2026-08-20", &date_bin),
+            (PgType::TIMESTAMP, b"2026-08-20 12:34:56.123", &ts_bin),
+            (PgType::TIMESTAMPTZ, b"2026-08-20 12:34:56+00", &tstz_bin),
+        ];
+        for (pg_type, text, bin) in cases {
+            let column = RelationColumn {
+                name: "v".into(),
+                key: false,
+                pg_type,
+            };
+            let mixed = cdc_column_array(
+                &column,
+                &[Some(CellRef::Text(text)), Some(CellRef::Binary(bin)), None],
+            )
+            .unwrap();
+            assert_eq!(mixed.len(), 3);
+            assert_eq!(mixed.null_count(), 1);
+            assert_eq!(mixed.slice(0, 1).to_data(), mixed.slice(1, 1).to_data());
+        }
+
+        let uuid_col = RelationColumn {
+            name: "u".into(),
+            key: false,
+            pg_type: PgType::UUID,
+        };
+        let uuid_mixed = cdc_column_array(
+            &uuid_col,
+            &[
+                Some(CellRef::Text(b"12345678-1234-5678-1234-567812345678")),
+                Some(CellRef::Binary(&uuid_bytes)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            uuid_mixed.slice(0, 1).to_data(),
+            uuid_mixed.slice(1, 1).to_data()
+        );
+        // Invalid JSONB version fails closed.
+        let jsonb_col = RelationColumn {
+            name: "j".into(),
+            key: false,
+            pg_type: PgType::JSONB,
+        };
+        assert!(cdc_column_array(&jsonb_col, &[Some(CellRef::Binary(&[2, b'{', b'}']))]).is_err());
+    }
+
+    #[test]
+    fn binary_pg_numeric_formats_base_10000_and_special_values() {
+        let encode = |weight: i16, sign: u16, dscale: u16, digits: &[u16]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&u16::try_from(digits.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(&weight.to_be_bytes());
+            out.extend_from_slice(&sign.to_be_bytes());
+            out.extend_from_slice(&dscale.to_be_bytes());
+            for &d in digits {
+                out.extend_from_slice(&d.to_be_bytes());
+            }
+            out
+        };
+        let cases = [
+            (encode(0, 0x0000, 0, &[]), "0"),
+            (encode(0, 0x0000, 2, &[]), "0.00"),
+            (encode(0, 0x0000, 2, &[12, 3400]), "12.34"),
+            (encode(-2, 0x4000, 5, &[5000]), "-0.00005"),
+            (encode(2, 0x0000, 2, &[1]), "100000000.00"),
+            (encode(-1, 0x4000, 6, &[1234, 5600]), "-0.123456"),
+            (encode(0, 0xC000, 0, &[]), "NaN"),
+            (encode(0, 0xD000, 0, &[]), "Infinity"),
+            (encode(0, 0xF000, 0, &[]), "-Infinity"),
+        ];
+        let col = RelationColumn {
+            name: "n".into(),
+            key: false,
+            pg_type: PgType::NUMERIC,
+        };
+        for (wire, expected) in cases {
+            let array = cdc_column_array(&col, &[Some(CellRef::Binary(&wire))]).unwrap();
+            let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(strings.value(0), expected);
+        }
+        // Reject out-of-range digit (>= 10000).
+        let bad = encode(0, 0x0000, 0, &[10_000]);
+        assert!(cdc_column_array(&col, &[Some(CellRef::Binary(&bad))]).is_err());
     }
 
     #[test]
@@ -2322,8 +2873,13 @@ mod tests {
         assert!(Decoder::new(&[]).byte().is_err());
         assert!(Decoder::new(b"unterminated").string().is_err());
 
-        let mut binary = Decoder::new(&[0, 1, b'b']);
-        assert!(binary.tuple(1).is_err());
+        let mut truncated_bin = Decoder::new(&[0, 1, b'b']);
+        assert!(truncated_bin.tuple(1).is_err());
+        let mut valid_bin = Decoder::new(&[0, 1, b'b', 0, 0, 0, 2, 0x01, 0x02]);
+        assert_eq!(
+            valid_bin.tuple(1).unwrap(),
+            vec![RawTupleValue::Binary(&[0x01, 0x02])]
+        );
         let mut unknown = Decoder::new(&[0, 1, b'x']);
         assert!(unknown.tuple(1).is_err());
 
@@ -2333,12 +2889,52 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_tuple_values_require_a_complete_previous_row() {
-        let tuple = vec![TupleValue::Unchanged, TupleValue::Null];
-        assert!(resolve_tuple(&tuple, None).is_err());
+    fn unchanged_tuple_values_and_key_from_share_slab_without_duplicating_bytes() {
+        let mut tx = Transaction {
+            xid: 1,
+            final_lsn: 10,
+            commit_time_micros: 0,
+            slab: Vec::new(),
+            cells: Vec::new(),
+            changes: Vec::new(),
+            buffered_bytes: 0,
+        };
+        let relation = relation_fixture();
+        assert!(
+            tx.append_tuple(&[RawTupleValue::Unchanged, RawTupleValue::Null], None)
+                .is_err()
+        );
+        let old = tx
+            .append_tuple(
+                &[RawTupleValue::Text(b"7"), RawTupleValue::Text(b"big-toast")],
+                None,
+            )
+            .unwrap();
+        let slab_after_old = tx.slab.len();
+        assert_eq!(slab_after_old, 1 + "big-toast".len());
+        let after = tx
+            .append_tuple(
+                &[
+                    RawTupleValue::Binary(&7_i64.to_be_bytes()),
+                    RawTupleValue::Unchanged,
+                ],
+                Some(old),
+            )
+            .unwrap();
+        assert_eq!(tx.slab.len(), slab_after_old + 8);
+        let key = tx.append_key_from(&relation, old).unwrap();
         assert_eq!(
-            resolve_tuple(&tuple, Some(&[Some(b"old".to_vec()), None])).unwrap(),
-            vec![Some(b"old".to_vec()), None]
+            tx.slab.len(),
+            slab_after_old + 8,
+            "key_from must reference existing slab cells without copying bytes"
+        );
+        assert_eq!(
+            tx.cells[after.start + 1].as_ref(&tx.slab),
+            Some(CellRef::Text(b"big-toast"))
+        );
+        assert_eq!(
+            tx.cells[key.start].as_ref(&tx.slab),
+            Some(CellRef::Text(b"7"))
         );
     }
 
@@ -2380,9 +2976,9 @@ mod tests {
         let mut decoder = Decoder::new(&insert[1..]);
         assert_eq!(decoder.u32().unwrap(), 42);
         decoder.expect(b'N', "new").unwrap();
-        let values = resolve_tuple(&decoder.tuple(2).unwrap(), None).unwrap();
-        assert_eq!(values[0].as_deref(), Some(b"7".as_slice()));
-        assert_eq!(values[1].as_deref(), Some(b"book".as_slice()));
+        let values = decoder.tuple(2).unwrap();
+        assert_eq!(values[0], RawTupleValue::Text(b"7"));
+        assert_eq!(values[1], RawTupleValue::Text(b"book"));
     }
 
     #[tokio::test]
@@ -2477,16 +3073,29 @@ mod tests {
         source.begin_transaction(Lsn::from_u64(9), 7, 1).unwrap();
         assert!(!source.checkpoint_gate.ready.load(Ordering::Acquire));
         for id in 1..=5 {
+            let id_bytes = id.to_string().into_bytes();
+            let label_bytes = format!("row-{id}").into_bytes();
+            let (after, key) = {
+                let tx = source.transaction.as_mut().unwrap();
+                let after = tx
+                    .append_tuple(
+                        &[
+                            RawTupleValue::Text(&id_bytes),
+                            RawTupleValue::Text(&label_bytes),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                let key = tx.append_key_from(&relation, after);
+                (after, key)
+            };
             source
                 .push_change(Change {
                     operation: Operation::Insert,
                     relation: Arc::clone(&relation),
-                    key: Some(vec![Some(id.to_string().into_bytes()), None]),
+                    key,
                     before: None,
-                    after: Some(vec![
-                        Some(id.to_string().into_bytes()),
-                        Some(format!("row-{id}").into_bytes()),
-                    ]),
+                    after: Some(after),
                 })
                 .unwrap();
         }

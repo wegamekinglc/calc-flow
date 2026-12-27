@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+    ArrayRef, BooleanArray, BooleanBuilder, Float32Array, Float32Builder, Float64Array,
+    Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder, StringArray, StringBuilder,
     new_null_array,
 };
 use arrow::datatypes::{DataType, SchemaRef};
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 const MAX_FIELDS: usize = 64;
 const MAX_DEFAULT_BYTES: usize = 64 * 1024;
-pub(super) type DecodeResult<T> = Result<T, &'static str>;
+pub(in crate::kafka) type DecodeResult<T> = Result<T, &'static str>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Primitive {
@@ -321,13 +322,16 @@ struct ReaderField {
     default: Option<OwnedDefault>,
 }
 
-pub(super) struct Reader {
+pub(in crate::kafka) struct Reader {
     schema: SchemaRef,
     fields: Vec<ReaderField>,
 }
 
 impl Reader {
-    pub(super) fn new(schema: SchemaRef, defaults: BTreeMap<String, Value>) -> DecodeResult<Self> {
+    pub(in crate::kafka) fn new(
+        schema: SchemaRef,
+        defaults: BTreeMap<String, Value>,
+    ) -> DecodeResult<Self> {
         let mut defaults = defaults;
         if schema.fields().is_empty() || schema.fields().len() > MAX_FIELDS {
             return Err("Avro requires 1 to 64 projected Arrow fields");
@@ -348,7 +352,11 @@ impl Reader {
         &self.schema
     }
 
-    pub(super) fn compile(&self, record_name: &str, source: &str) -> DecodeResult<Writer> {
+    pub(in crate::kafka) fn compile(
+        &self,
+        record_name: &str,
+        source: &str,
+    ) -> DecodeResult<Writer> {
         let schema: WriterSchema =
             serde_json::from_str(source).map_err(|_| "invalid flat Avro record schema")?;
         validate_writer(&schema, record_name)?;
@@ -492,7 +500,7 @@ fn validate_writer(schema: &WriterSchema, record_name: &str) -> DecodeResult<()>
     Ok(())
 }
 
-pub(super) struct Writer {
+pub(in crate::kafka) struct Writer {
     fields: Vec<(WireType, Option<usize>)>,
 }
 
@@ -512,6 +520,201 @@ impl Writer {
             return Err("trailing bytes in Avro record");
         }
         Ok(())
+    }
+}
+
+enum AvroColBuilder {
+    Bool(BooleanBuilder),
+    Int32(Int32Builder),
+    Int64(Int64Builder),
+    Float32(Float32Builder),
+    Float64(Float64Builder),
+    Utf8(StringBuilder),
+}
+
+impl AvroColBuilder {
+    fn new(data_type: &DataType, capacity: usize) -> DecodeResult<Self> {
+        match data_type {
+            DataType::Boolean => Ok(Self::Bool(BooleanBuilder::with_capacity(capacity))),
+            DataType::Int32 => Ok(Self::Int32(Int32Builder::with_capacity(capacity))),
+            DataType::Int64 => Ok(Self::Int64(Int64Builder::with_capacity(capacity))),
+            DataType::Float32 => Ok(Self::Float32(Float32Builder::with_capacity(capacity))),
+            DataType::Float64 => Ok(Self::Float64(Float64Builder::with_capacity(capacity))),
+            DataType::Utf8 => Ok(Self::Utf8(StringBuilder::with_capacity(
+                capacity,
+                capacity.saturating_mul(16),
+            ))),
+            _ => Err("unsupported Arrow field type for Avro"),
+        }
+    }
+
+    fn fixed_row_bytes(&self) -> usize {
+        match self {
+            Self::Bool(_) => 1,
+            Self::Int32(_) | Self::Float32(_) | Self::Utf8(_) => 4,
+            Self::Int64(_) | Self::Float64(_) => 8,
+        }
+    }
+
+    fn push_null(&mut self) {
+        match self {
+            Self::Bool(b) => b.append_null(),
+            Self::Int32(b) => b.append_null(),
+            Self::Int64(b) => b.append_null(),
+            Self::Float32(b) => b.append_null(),
+            Self::Float64(b) => b.append_null(),
+            Self::Utf8(b) => b.append_null(),
+        }
+    }
+
+    fn push(&mut self, value: Datum<'_>) -> DecodeResult<()> {
+        if matches!(value, Datum::Null) {
+            self.push_null();
+            return Ok(());
+        }
+        match (self, value) {
+            (Self::Bool(b), Datum::Bool(v)) => b.append_value(v),
+            (Self::Int32(b), Datum::Int(v)) => b.append_value(v),
+            (Self::Int64(b), Datum::Long(v)) => b.append_value(v),
+            (Self::Int64(b), Datum::Int(v)) => b.append_value(i64::from(v)),
+            (Self::Float32(b), Datum::Float(v)) => b.append_value(v),
+            (Self::Float64(b), Datum::Double(v)) => b.append_value(v),
+            (Self::Utf8(b), Datum::String(v)) => b.append_value(v),
+            _ => return Err("incompatible Avro datum for Arrow builder"),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        match self {
+            Self::Bool(b) => Arc::new(b.finish()),
+            Self::Int32(b) => Arc::new(b.finish()),
+            Self::Int64(b) => Arc::new(b.finish()),
+            Self::Float32(b) => Arc::new(b.finish()),
+            Self::Float64(b) => Arc::new(b.finish()),
+            Self::Utf8(b) => Arc::new(b.finish()),
+        }
+    }
+
+    fn reset(&mut self, capacity: usize) {
+        match self {
+            Self::Bool(b) => *b = BooleanBuilder::with_capacity(capacity),
+            Self::Int32(b) => *b = Int32Builder::with_capacity(capacity),
+            Self::Int64(b) => *b = Int64Builder::with_capacity(capacity),
+            Self::Float32(b) => *b = Float32Builder::with_capacity(capacity),
+            Self::Float64(b) => *b = Float64Builder::with_capacity(capacity),
+            Self::Utf8(b) => {
+                *b = StringBuilder::with_capacity(capacity, capacity.saturating_mul(16));
+            }
+        }
+    }
+}
+
+pub(in crate::kafka) struct AvroGroupDecoder {
+    reader: Arc<Reader>,
+    builders: Vec<AvroColBuilder>,
+    capacity: usize,
+    row_fixed_bytes: usize,
+    rows: usize,
+    string_bytes: usize,
+    needs_reset: bool,
+}
+
+impl AvroGroupDecoder {
+    pub(in crate::kafka) fn new(reader: Arc<Reader>, capacity: usize) -> DecodeResult<Self> {
+        let cap = capacity.clamp(1, 1024);
+        let builders = reader
+            .schema
+            .fields()
+            .iter()
+            .map(|field| AvroColBuilder::new(field.data_type(), cap))
+            .collect::<DecodeResult<Vec<_>>>()?;
+        let row_fixed_bytes = builders
+            .iter()
+            .map(AvroColBuilder::fixed_row_bytes)
+            .fold(0_usize, usize::saturating_add);
+        Ok(Self {
+            reader,
+            builders,
+            capacity: cap,
+            row_fixed_bytes,
+            rows: 0,
+            string_bytes: 0,
+            needs_reset: false,
+        })
+    }
+
+    pub(in crate::kafka) fn reader(&self) -> &Arc<Reader> {
+        &self.reader
+    }
+
+    pub(in crate::kafka) fn estimated_bytes(&self) -> usize {
+        self.rows
+            .saturating_mul(self.row_fixed_bytes)
+            .saturating_add(self.string_bytes)
+    }
+
+    fn reset_if_needed(&mut self) {
+        if self.needs_reset {
+            for builder in &mut self.builders {
+                builder.reset(self.capacity);
+            }
+            self.needs_reset = false;
+        }
+    }
+
+    fn resolve_row_datums<'a>(
+        fields: &'a [ReaderField],
+        slots: &[Option<Datum<'a>>],
+        current_string_bytes: usize,
+        limit: usize,
+    ) -> DecodeResult<([Datum<'a>; MAX_FIELDS], usize)> {
+        let mut resolved = [Datum::Null; MAX_FIELDS];
+        let mut added_strings = 0_usize;
+        for (idx, field) in fields.iter().enumerate() {
+            let value = resolve_slot(field, slots[idx])?;
+            added_strings = added_strings.saturating_add(value.string_bytes());
+            if current_string_bytes.saturating_add(added_strings) > limit {
+                return Err("projected Avro strings exceed the batch byte limit");
+            }
+            resolved[idx] = value;
+        }
+        Ok((resolved, added_strings))
+    }
+
+    pub(in crate::kafka) fn push_record(
+        &mut self,
+        writer: &Writer,
+        mut wire: &[u8],
+        limit: usize,
+    ) -> DecodeResult<()> {
+        self.reset_if_needed();
+        let len = self.reader.fields.len();
+        let mut slots = [None; MAX_FIELDS];
+        writer.project_into(&mut wire, &mut slots[..len])?;
+        let (resolved, added_strings) =
+            Self::resolve_row_datums(&self.reader.fields, &slots[..len], self.string_bytes, limit)?;
+        for (idx, builder) in self.builders.iter_mut().enumerate() {
+            builder.push(resolved[idx])?;
+        }
+        self.rows += 1;
+        self.string_bytes = self.string_bytes.saturating_add(added_strings);
+        Ok(())
+    }
+
+    pub(in crate::kafka) fn flush(&mut self) -> Option<RecordBatch> {
+        if self.rows == 0 {
+            return None;
+        }
+        let columns: Vec<ArrayRef> = self
+            .builders
+            .iter_mut()
+            .map(AvroColBuilder::finish)
+            .collect();
+        self.rows = 0;
+        self.string_bytes = 0;
+        self.needs_reset = true;
+        RecordBatch::try_new(Arc::clone(&self.reader.schema), columns).ok()
     }
 }
 
@@ -661,5 +864,36 @@ mod tests {
         ] {
             assert!(r.compile("Event", schema).is_err(), "{schema}");
         }
+    }
+
+    #[test]
+    fn avro_group_decoder_batches_rows_and_preserves_valid_prefix_on_error() {
+        let reader = Arc::new(reader());
+        let writer = reader
+            .compile(
+                "Event",
+                r#"{"type":"record","name":"Event","fields":[{"name":"id","type":"int"}]}"#,
+            )
+            .unwrap();
+        let mut group = AvroGroupDecoder::new(Arc::clone(&reader), 8).unwrap();
+        group.push_record(&writer, &[2], 4096).unwrap(); // 1
+        group.push_record(&writer, &[4], 4096).unwrap(); // 2
+        // Trailing byte fails atomically without corrupting rows 0..2.
+        assert!(group.push_record(&writer, &[6, 99], 4096).is_err());
+        let batch = group.flush().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        let ids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[1, 2]);
+        let texts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(texts.value(0), "fallback");
+        assert_eq!(texts.value(1), "fallback");
     }
 }

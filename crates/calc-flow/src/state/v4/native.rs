@@ -681,10 +681,20 @@ fn finish_partition_index(
     Ok((index, carried))
 }
 
+#[cfg(test)]
 pub(crate) fn load_native(
     store: &mut V4Store,
     manifest: &V4Manifest,
     owner: &str,
+) -> Result<OperatorStateSnapshot> {
+    load_native_with_reader(manifest, owner, 1, &mut |handle| store.read_object(handle))
+}
+
+pub(crate) fn load_native_parallel(
+    store: &V4Store,
+    manifest: &V4Manifest,
+    owner: &str,
+    max_workers: usize,
 ) -> Result<OperatorStateSnapshot> {
     let Some(OperatorV4::Table {
         partitions,
@@ -696,40 +706,85 @@ pub(crate) fn load_native(
             "native table operator is absent from the manifest".into(),
         ));
     };
-    let mut metadata = None;
-    let mut segments = BTreeMap::new();
+    let pages = collect_native_pages(partitions, owner, manifest.epoch, &mut |handle| {
+        store.read_object_owned(handle)
+    })?;
+    let loaded = super::store::run_parallel_map(&pages, max_workers, |page| {
+        let ObjectPayload::Bytes(bytes) = store.read_object_owned(&page.handle)? else {
+            return Err(mismatch("native page is not a binary object".into()));
+        };
+        Ok(bytes)
+    })?;
+    assemble_native_snapshot(pages, loaded, state_fingerprint)
+}
+
+#[cfg(test)]
+fn load_native_with_reader(
+    manifest: &V4Manifest,
+    owner: &str,
+    _max_workers: usize,
+    read: &mut dyn FnMut(&V4Handle) -> Result<ObjectPayload>,
+) -> Result<OperatorStateSnapshot> {
+    let Some(OperatorV4::Table {
+        partitions,
+        state_fingerprint,
+        ..
+    }) = manifest.operators.get(owner)
+    else {
+        return Err(mismatch(
+            "native table operator is absent from the manifest".into(),
+        ));
+    };
+    let pages = collect_native_pages(partitions, owner, manifest.epoch, read)?;
+    let loaded = pages
+        .iter()
+        .map(|page| {
+            let ObjectPayload::Bytes(bytes) = read(&page.handle)? else {
+                return Err(mismatch("native page is not a binary object".into()));
+            };
+            Ok(bytes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assemble_native_snapshot(pages, loaded, state_fingerprint)
+}
+
+fn collect_native_pages(
+    partitions: &[super::manifest::PartitionV4],
+    owner: &str,
+    epoch: u64,
+    read: &mut dyn FnMut(&V4Handle) -> Result<ObjectPayload>,
+) -> Result<Vec<PageEntry>> {
+    let mut pages = Vec::new();
     for partition in partitions {
-        let index = load_native_partition(store, partition, owner, manifest.epoch)?;
+        let index = load_native_partition_with_reader(partition, owner, epoch, read)?;
         for page in index.pages {
             if page.handle.owner != owner {
                 return Err(mismatch("native page owner differs".into()));
             }
-            let ObjectPayload::Bytes(bytes) = store.read_object(&page.handle)? else {
-                return Err(mismatch("native page is not a binary object".into()));
-            };
-            if page.column == METADATA_COLUMN {
-                if bytes.len() > MAX_METADATA_BYTES || metadata.is_some() {
-                    return Err(mismatch(
-                        "native metadata is duplicated or too large".into(),
-                    ));
-                }
-                let decoded: NativeMetadata = serde_json::from_slice(&bytes)
-                    .map_err(|error| mismatch(format!("native metadata is invalid: {error}")))?;
-                if decoded.state_fingerprint != *state_fingerprint
-                    || metadata_fingerprint(&decoded.inline_metadata)? != *state_fingerprint
-                {
-                    return Err(mismatch("native metadata fingerprint differs".into()));
-                }
-                metadata = Some(decoded.inline_metadata);
-                continue;
-            }
-            if !matches!(page.kind.as_str(), "arrow" | "json" | "bytes")
-                || segments
-                    .insert(page.column.clone(), StateSegment::new(bytes))
-                    .is_some()
-            {
-                return Err(mismatch("native page kind or identity is invalid".into()));
-            }
+            pages.push(page);
+        }
+    }
+    Ok(pages)
+}
+
+fn assemble_native_snapshot(
+    pages: Vec<PageEntry>,
+    loaded: Vec<Vec<u8>>,
+    state_fingerprint: &str,
+) -> Result<OperatorStateSnapshot> {
+    let mut metadata = None;
+    let mut segments = BTreeMap::new();
+    for (page, bytes) in pages.into_iter().zip(loaded) {
+        if page.column == METADATA_COLUMN {
+            decode_native_metadata(&bytes, state_fingerprint, &mut metadata)?;
+            continue;
+        }
+        if !matches!(page.kind.as_str(), "arrow" | "json" | "bytes")
+            || segments
+                .insert(page.column, StateSegment::new(bytes))
+                .is_some()
+        {
+            return Err(mismatch("native page kind or identity is invalid".into()));
         }
     }
     Ok(OperatorStateSnapshot {
@@ -739,17 +794,41 @@ pub(crate) fn load_native(
     })
 }
 
-fn load_native_partition(
-    store: &mut V4Store,
+fn decode_native_metadata(
+    bytes: &[u8],
+    state_fingerprint: &str,
+    metadata: &mut Option<JsonMap>,
+) -> Result<()> {
+    if bytes.len() > MAX_METADATA_BYTES || metadata.is_some() {
+        return Err(mismatch(
+            "native metadata is duplicated or too large".into(),
+        ));
+    }
+    let decoded: NativeMetadata = serde_json::from_slice(bytes)
+        .map_err(|error| mismatch(format!("native metadata is invalid: {error}")))?;
+    if decoded.state_fingerprint != state_fingerprint
+        || metadata_fingerprint(&decoded.inline_metadata)? != state_fingerprint
+    {
+        return Err(mismatch("native metadata fingerprint differs".into()));
+    }
+    *metadata = Some(decoded.inline_metadata);
+    Ok(())
+}
+
+fn load_native_partition_with_reader(
     partition: &super::manifest::PartitionV4,
     owner: &str,
     epoch: u64,
+    read: &mut dyn FnMut(&V4Handle) -> Result<ObjectPayload>,
 ) -> Result<PartitionIndex> {
     if partition.root.owner != owner || partition.root.object_id != partition.key_group.to_string()
     {
         return Err(mismatch("partition root owner or identity differs".into()));
     }
-    let index = read_partition_index(store, partition, epoch)?;
+    let ObjectPayload::Bytes(bytes) = read(&partition.root)? else {
+        return Err(mismatch("partition root is not binary JSON".into()));
+    };
+    let index = parse_partition_index(&bytes, partition.key_group, epoch)?;
     if index.rolling.is_some() {
         return Err(mismatch(
             "StateTable partition requires the Rolling reader".into(),

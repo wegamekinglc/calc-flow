@@ -312,6 +312,7 @@ impl RollingPagesCapture {
 
 pub(crate) const ROLLING_PARTITION_SEGMENT: &str = "__cf_rolling_partition";
 
+#[cfg(test)]
 pub(crate) fn load_rolling_pages(
     store: &mut V4Store,
     manifest: &V4Manifest,
@@ -346,6 +347,41 @@ pub(crate) fn load_rolling_pages(
     })
 }
 
+pub(crate) fn load_rolling_pages_parallel(
+    store: &V4Store,
+    manifest: &V4Manifest,
+    owner: &str,
+    max_window: usize,
+    budget: &V4InflightBudget,
+    max_workers: usize,
+) -> Result<OperatorStateSnapshot> {
+    let Some(OperatorV4::Table {
+        partitions,
+        state_fingerprint,
+        progress,
+        ..
+    }) = manifest.operators.get(owner)
+    else {
+        return Err(mismatch("Rolling Table operator is absent".into()));
+    };
+    let [root] = partitions.as_slice() else {
+        return Err(mismatch("Rolling checkpoint must have one group".into()));
+    };
+    let epoch = manifest.epoch;
+    let (root_receipt, bytes, index) = read_rolling_root_owned(store, root, owner, epoch, budget)?;
+    let rolling = validate_loaded_partition(&index, state_fingerprint, progress, manifest, owner)?;
+    let segments_receipt = budget.reserve(rolling_restore_bytes(&index, max_window)?)?;
+    let mut segments = BTreeMap::from([(
+        ROLLING_PARTITION_SEGMENT.to_owned(),
+        StateSegment::new(bytes).with_owner(Arc::new((root_receipt, segments_receipt))),
+    )]);
+    read_rolling_segments_parallel(store, &index, rolling, epoch, max_workers, &mut segments)?;
+    Ok(OperatorStateSnapshot {
+        inline_metadata: rolling.metadata.clone(),
+        segments,
+    })
+}
+
 fn validate_loaded_partition<'a>(
     index: &'a PartitionIndex,
     state_fingerprint: &str,
@@ -367,6 +403,7 @@ fn validate_loaded_partition<'a>(
     Ok(rolling)
 }
 
+#[cfg(test)]
 fn read_rolling_root(
     store: &mut V4Store,
     root: &PartitionV4,
@@ -377,6 +414,20 @@ fn read_rolling_root(
     validate_root_handle(root, owner, epoch)?;
     let root_receipt = budget.reserve(restore_bytes(root.root.byte_len)?)?;
     let bytes = store.read_typed_object(&root.root, ObjectKind::PartitionIndex, epoch)?;
+    let index = PartitionIndex::from_bytes(&bytes, epoch)?;
+    Ok((root_receipt, bytes, index))
+}
+
+fn read_rolling_root_owned(
+    store: &V4Store,
+    root: &PartitionV4,
+    owner: &str,
+    epoch: u64,
+    budget: &V4InflightBudget,
+) -> Result<(V4CaptureReservation, Vec<u8>, PartitionIndex)> {
+    validate_root_handle(root, owner, epoch)?;
+    let root_receipt = budget.reserve(restore_bytes(root.root.byte_len)?)?;
+    let bytes = store.read_typed_object_owned(&root.root, ObjectKind::PartitionIndex, epoch)?;
     let index = PartitionIndex::from_bytes(&bytes, epoch)?;
     Ok((root_receipt, bytes, index))
 }
@@ -427,6 +478,7 @@ fn rolling_restore_bytes(index: &PartitionIndex, max_window: usize) -> Result<u6
         })
 }
 
+#[cfg(test)]
 fn read_rolling_segments(
     store: &mut V4Store,
     index: &PartitionIndex,
@@ -451,6 +503,43 @@ fn read_rolling_segments(
         let bytes = store.read_typed_object(handle, ObjectKind::Page, epoch)?;
         segments.insert(handle.object_id.clone(), StateSegment::new(bytes));
     }
+    Ok(())
+}
+
+fn read_rolling_segments_parallel(
+    store: &V4Store,
+    index: &PartitionIndex,
+    rolling: &RollingPartition,
+    epoch: u64,
+    max_workers: usize,
+    segments: &mut BTreeMap<String, StateSegment>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut tasks = Vec::new();
+    for entry in &index.pages {
+        let key = pack::segment_key(&entry.handle);
+        let generation = if is_packed_page(entry) {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            entry.handle.epoch
+        } else {
+            entry.page_id.generation
+        };
+        tasks.push((key, &entry.handle, generation));
+    }
+    for handle in &rolling.pending {
+        tasks.push((handle.object_id.clone(), handle, epoch));
+    }
+    let loaded = crate::state::v4::store::run_parallel_map(
+        &tasks,
+        max_workers,
+        |(key, handle, generation)| {
+            let bytes = store.read_typed_object_owned(handle, ObjectKind::Page, *generation)?;
+            Ok((key.clone(), StateSegment::new(bytes)))
+        },
+    )?;
+    segments.extend(loaded);
     Ok(())
 }
 

@@ -92,6 +92,7 @@ impl LocalStateLineageBackend {
         handle: &crate::state::v4::V4Handle,
         credit: Arc<MemoryReservation>,
     ) -> Result<StateSegment> {
+        handle.validate(u64::MAX)?;
         let read_path = format!("committed/{}.cfst4", handle.object_id);
         let read_handle = StateHandle::new(
             &handle.owner,
@@ -124,13 +125,12 @@ impl LocalStateLineageBackend {
             credit: credit.clone(),
         };
         let read = worker(move || input.read()).await?;
-        let decoded = crate::state::v4::decode_opaque(handle, &read.bytes)?;
         #[cfg(test)]
         if let Some(hook) = self.prepaid_read_hook.lock().clone() {
             let peak = handle.relative_path.len().saturating_mul(4);
-            hook(&decoded, decoded.capacity(), &credit, peak)?;
+            hook(&read.bytes, read.bytes.capacity(), &read.credit, peak)?;
         }
-        Ok(StateSegment::new(decoded).with_owner(credit))
+        Ok(read.into_segment(handle.sha256.clone()))
     }
 
     #[cfg(test)]

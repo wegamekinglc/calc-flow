@@ -137,7 +137,7 @@ impl FormatDecoder for JsonLinesCodec {
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
-        #[cfg(feature = "fixed-json")]
+        #[cfg(feature = "file")]
         if !schema.is_empty()
             && let Some(batch) = self.try_decode_explicit_fast(bytes, bounds, schema)?
         {
@@ -148,7 +148,7 @@ impl FormatDecoder for JsonLinesCodec {
     }
 }
 
-#[cfg(feature = "fixed-json")]
+#[cfg(feature = "file")]
 impl JsonLinesCodec {
     fn try_decode_explicit_fast(
         &self,
@@ -177,7 +177,7 @@ impl JsonLinesCodec {
     }
 }
 
-#[cfg(feature = "fixed-json")]
+#[cfg(feature = "file")]
 fn build_explicit_fast_decoder(
     expected: &SchemaRef,
     max_rows: usize,
@@ -191,12 +191,12 @@ fn build_explicit_fast_decoder(
     )
 }
 
-#[cfg(feature = "fixed-json")]
+#[cfg(feature = "file")]
 fn is_blank_json_line(line: &[u8]) -> bool {
     line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
-#[cfg(feature = "fixed-json")]
+#[cfg(feature = "file")]
 fn decode_fast_lines(
     fast: &mut crate::fixed_json::FastNdjsonDecoder,
     bytes: &[u8],
@@ -288,7 +288,7 @@ impl JsonLinesCodec {
     }
 }
 
-#[cfg(all(test, feature = "fixed-json"))]
+#[cfg(all(test, feature = "file"))]
 mod tests {
     use super::*;
 

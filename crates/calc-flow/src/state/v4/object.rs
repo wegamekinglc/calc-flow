@@ -162,6 +162,16 @@ pub(crate) fn encode_opaque(
 }
 
 pub(crate) fn decode_opaque(handle: &V4Handle, bytes: &[u8]) -> Result<Vec<u8>> {
+    validate_opaque_bytes(handle, bytes)?;
+    Ok(bytes.to_vec())
+}
+
+pub(crate) fn decode_opaque_owned(handle: &V4Handle, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    validate_opaque_bytes(handle, &bytes)?;
+    Ok(bytes)
+}
+
+fn validate_opaque_bytes(handle: &V4Handle, bytes: &[u8]) -> Result<()> {
     handle.validate(u64::MAX)?;
     if bytes.len() as u64 != handle.byte_len || hex::encode(Sha256::digest(bytes)) != handle.sha256
     {
@@ -169,7 +179,7 @@ pub(crate) fn decode_opaque(handle: &V4Handle, bytes: &[u8]) -> Result<Vec<u8>> 
             "checkpoint-v4 opaque block checksum mismatch".into(),
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -185,12 +195,13 @@ pub(crate) struct DecodedObject {
 }
 
 pub(crate) fn encode_object(object: &NewObject, root: &Path, epoch: u64) -> Result<EncodedObject> {
-    let body = payload_bytes(&object.payload)?;
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + body.len());
+    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload_size_hint(&object.payload));
     bytes.extend_from_slice(V4_MAGIC);
     bytes.push(object.kind.tag());
-    bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&0_u64.to_le_bytes());
+    write_payload(&object.payload, &mut bytes)?;
+    let body_len = (bytes.len() - HEADER_BYTES) as u64;
+    bytes[V4_MAGIC.len() + 1..HEADER_BYTES].copy_from_slice(&body_len.to_le_bytes());
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let handle = V4Handle {
         owner: object.owner.clone(),
@@ -208,6 +219,22 @@ pub(crate) fn encode_object(object: &NewObject, root: &Path, epoch: u64) -> Resu
 }
 
 pub(crate) fn decode_object(handle: &V4Handle, bytes: &[u8]) -> Result<DecodedObject> {
+    let kind = validate_object_bytes(handle, bytes)?;
+    Ok(DecodedObject {
+        kind,
+        body: bytes[HEADER_BYTES..].to_vec(),
+    })
+}
+
+pub(crate) fn decode_object_owned(handle: &V4Handle, mut bytes: Vec<u8>) -> Result<DecodedObject> {
+    let kind = validate_object_bytes(handle, &bytes)?;
+    let body_len = bytes.len() - HEADER_BYTES;
+    bytes.copy_within(HEADER_BYTES.., 0);
+    bytes.truncate(body_len);
+    Ok(DecodedObject { kind, body: bytes })
+}
+
+fn validate_object_bytes(handle: &V4Handle, bytes: &[u8]) -> Result<ObjectKind> {
     handle.validate(u64::MAX)?;
     if bytes.len() as u64 != handle.byte_len {
         return Err(mismatch(
@@ -219,11 +246,7 @@ pub(crate) fn decode_object(handle: &V4Handle, bytes: &[u8]) -> Result<DecodedOb
             "checkpoint-v4 object checksum differs from its handle".into(),
         ));
     }
-    let kind = decode_object_header(bytes, handle.byte_len)?;
-    Ok(DecodedObject {
-        kind,
-        body: bytes[HEADER_BYTES..].to_vec(),
-    })
+    decode_object_header(bytes, handle.byte_len)
 }
 
 pub(in crate::state) fn decode_object_header(header: &[u8], byte_len: u64) -> Result<ObjectKind> {
@@ -248,32 +271,56 @@ pub(in crate::state) fn decode_object_header(header: &[u8], byte_len: u64) -> Re
 }
 
 pub(crate) fn payload_bytes(payload: &ObjectPayload) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(payload_size_hint(payload));
+    write_payload(payload, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn payload_size_hint(payload: &ObjectPayload) -> usize {
     match payload {
-        ObjectPayload::Bytes(bytes) => Ok(bytes.clone()),
-        ObjectPayload::Json(value) => canonical_json(value).map(String::into_bytes),
-        ObjectPayload::Arrow(payload) => {
-            let schema =
-                Schema::new(payload.fields.clone()).with_metadata(payload.metadata.clone());
-            arrow_bytes(Arc::new(schema), &payload.columns)
-        }
-        ObjectPayload::ArrowRecord(record) => arrow_bytes(record.schema(), record.columns()),
+        ObjectPayload::Bytes(bytes) => bytes.len(),
+        ObjectPayload::Json(_) => 256,
+        ObjectPayload::Arrow(payload) => payload
+            .columns
+            .iter()
+            .map(|col| col.get_array_memory_size())
+            .fold(512_usize, usize::saturating_add),
+        ObjectPayload::ArrowRecord(record) => record.get_array_memory_size().saturating_add(512),
     }
 }
 
-fn arrow_bytes(schema: Arc<Schema>, columns: &[ArrayRef]) -> Result<Vec<u8>> {
-    let record = RecordBatch::try_new(schema, columns.to_vec())
-        .map_err(|error| format_error(format!("checkpoint-v4 Arrow schema mismatch: {error}")))?;
-    let mut bytes = Vec::new();
-    let mut writer = FileWriter::try_new(&mut bytes, record.schema().as_ref())
+fn write_payload(payload: &ObjectPayload, out: &mut Vec<u8>) -> Result<()> {
+    match payload {
+        ObjectPayload::Bytes(bytes) => {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        ObjectPayload::Json(value) => {
+            let encoded = canonical_json(value)?;
+            out.extend_from_slice(encoded.as_bytes());
+            Ok(())
+        }
+        ObjectPayload::Arrow(payload) => {
+            let schema =
+                Schema::new(payload.fields.clone()).with_metadata(payload.metadata.clone());
+            let record = RecordBatch::try_new(Arc::new(schema), payload.columns.clone()).map_err(
+                |error| format_error(format!("checkpoint-v4 Arrow schema mismatch: {error}")),
+            )?;
+            write_arrow_record(&record, out)
+        }
+        ObjectPayload::ArrowRecord(record) => write_arrow_record(record, out),
+    }
+}
+
+fn write_arrow_record(record: &RecordBatch, out: &mut Vec<u8>) -> Result<()> {
+    let mut writer = FileWriter::try_new(out, record.schema_ref().as_ref())
         .map_err(|error| format_error(format!("checkpoint-v4 Arrow writer failed: {error}")))?;
     writer
-        .write(&record)
+        .write(record)
         .map_err(|error| format_error(format!("checkpoint-v4 Arrow write failed: {error}")))?;
     writer
         .finish()
-        .map_err(|error| format_error(format!("checkpoint-v4 Arrow finish failed: {error}")))?;
-    drop(writer);
-    Ok(bytes)
+        .map_err(|error| format_error(format!("checkpoint-v4 Arrow finish failed: {error}")))
 }
 
 fn object_path(root: &Path, object: &NewObject, epoch: u64, sha256: &str) -> Result<String> {
@@ -372,5 +419,85 @@ mod tests {
         unknown[6] = 99;
         assert!(decode_object(&encoded.handle, &unknown).is_err());
         assert!(decode_object(&encoded.handle, b"CFST4\0").is_err());
+    }
+
+    #[test]
+    fn zero_copy_encode_object_matches_wire_format_across_payload_variants() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use sha2::{Digest, Sha256};
+
+        use super::{
+            ArrowPayload, HEADER_BYTES, OpaqueObject, V4_MAGIC, decode_object_owned,
+            decode_opaque_owned, encode_opaque, payload_bytes,
+        };
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let col =
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as datafusion::arrow::array::ArrayRef;
+        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&col)]).unwrap();
+
+        let payloads = [
+            ObjectPayload::Bytes(b"raw-bytes".to_vec()),
+            ObjectPayload::Json(serde_json::json!({"b": 2, "a": 1})),
+            ObjectPayload::Arrow(ArrowPayload {
+                fields: vec![Field::new("x", DataType::Int64, false)],
+                columns: vec![col],
+                metadata: HashMap::new().into(),
+            }),
+            ObjectPayload::ArrowRecord(Arc::new(record)),
+        ];
+
+        for (idx, payload) in payloads.into_iter().enumerate() {
+            let expected_body = payload_bytes(&payload).unwrap();
+            let item = NewObject {
+                kind: ObjectKind::Page,
+                owner: "op".into(),
+                object_id: format!("obj-{idx}"),
+                generation: 2,
+                payload,
+            };
+            let encoded = encode_object(&item, Path::new("lineage"), 5).unwrap();
+            assert_eq!(&encoded.bytes[..6], V4_MAGIC);
+            assert_eq!(encoded.bytes[6], ObjectKind::Page.tag());
+            assert_eq!(
+                u64::from_le_bytes(encoded.bytes[7..HEADER_BYTES].try_into().unwrap()),
+                expected_body.len() as u64
+            );
+            assert_eq!(&encoded.bytes[HEADER_BYTES..], expected_body.as_slice());
+            assert_eq!(
+                encoded.handle.sha256,
+                hex::encode(Sha256::digest(&*encoded.bytes))
+            );
+            let owned = decode_object_owned(&encoded.handle, encoded.bytes.to_vec()).unwrap();
+            assert_eq!(owned.kind, ObjectKind::Page);
+            assert_eq!(owned.body, expected_body);
+        }
+
+        let opaque_raw = b"opaque-zero-copy".to_vec();
+        let opaque_sha = hex::encode(Sha256::digest(&opaque_raw));
+        let opaque = encode_opaque(
+            &OpaqueObject {
+                owner: "op".into(),
+                object_id: "seg".into(),
+                generation: 1,
+                bytes: Arc::new(opaque_raw.clone()),
+                sha256: opaque_sha,
+            },
+            Path::new("lineage"),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_opaque_owned(&opaque.handle, opaque.bytes.to_vec()).unwrap(),
+            opaque_raw
+        );
+        let mut damaged = opaque.bytes.to_vec();
+        damaged[0] ^= 0xff;
+        assert!(decode_opaque_owned(&opaque.handle, damaged).is_err());
     }
 }

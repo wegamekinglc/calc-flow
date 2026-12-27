@@ -193,6 +193,8 @@ pub struct PostgresSourceConfig {
     pub slot_policy: Option<PgSlotPolicy>,
     /// Require complete old rows for update/delete events.
     pub require_before: bool,
+    /// Optional override for `pgoutput` binary wire format (PG 14+ auto-enables when unset).
+    pub binary_protocol: Option<bool>,
 }
 
 /// `PostgreSQL` source modes.
@@ -260,6 +262,7 @@ impl PostgresSourceConfig {
             (None, None, None)
         };
         let require_before = bool_option(options, "require_before")?.unwrap_or(false);
+        let binary_protocol = bool_option(options, "binary_protocol")?;
         if !columns.is_empty()
             && cursor_columns
                 .iter()
@@ -284,6 +287,7 @@ impl PostgresSourceConfig {
             publication,
             slot_policy,
             require_before,
+            binary_protocol,
         })
     }
 }
@@ -2338,6 +2342,7 @@ fn postgresql_connector_descriptor() -> ConnectorDescriptor {
             ("publication".to_string(), serde_json::json!("string")),
             ("slot_policy".to_string(), serde_json::json!("string")),
             ("require_before".to_string(), serde_json::json!("bool")),
+            ("binary_protocol".to_string(), serde_json::json!("bool")),
         ]),
         secret_slots: ["url".to_string()].into_iter().collect(),
         required_secret_slots: ["url".to_string()].into_iter().collect(),

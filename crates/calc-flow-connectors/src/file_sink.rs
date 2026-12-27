@@ -16,7 +16,7 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
     Batch, BatchMetadata, CalcFlowError, ConnectorError, ConnectorIdentity, ConnectorOperation,
-    Epoch, FormatEncoder, JsonMap, Result, SinkRecovery, TransactionalStreamSink,
+    Epoch, JsonMap, Result, SinkRecovery, TransactionalStreamSink,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -260,9 +260,7 @@ impl TransactionalParquetSink {
         let codec = self.codec.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         self.blocking(path.clone(), "write", move || {
-            let encoded = codec.encode(&batch)?;
-            let proof = (encoded.len() as u64, Sha256::digest(&encoded));
-            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))?;
+            let proof = write_staged_part(&codec, &batch, &path)?;
             let _ = send.send(proof);
             Ok(())
         })
@@ -371,6 +369,65 @@ impl TransactionalParquetSink {
             ("parts_sha256".into(), Value::String(self.proof.hex())),
         ])
     }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<(u64, sha2::digest::Output<Sha256>)> {
+        self.inner.flush()?;
+        Ok((self.bytes, self.hasher.finalize()))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(written).unwrap_or(u64::MAX))
+            .ok_or_else(|| std::io::Error::other("parquet part byte count overflowed"))?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_staged_part(
+    codec: &ParquetCodec,
+    batch: &Batch,
+    path: &Path,
+) -> Result<(u64, sha2::digest::Output<Sha256>)> {
+    let file = std::fs::File::create(path).map_err(TransactionalParquetSink::map_io(
+        "write",
+        path.to_path_buf(),
+    ))?;
+    let writer = HashingWriter::new(std::io::BufWriter::new(file));
+    let result = codec.encode_to_writer(batch, writer).and_then(|writer| {
+        writer.finish().map_err(TransactionalParquetSink::map_io(
+            "write",
+            path.to_path_buf(),
+        ))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 // Bind the ordered inventory without adding per-part JSON to the bounded
@@ -882,5 +939,43 @@ mod tests {
             !staging.exists(),
             "cancelled work recreated aborted staging"
         );
+    }
+
+    #[test]
+    fn streaming_hash_writer_produces_bit_identical_parquet_and_proof() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use calc_flow::FormatEncoder as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part-0000.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let record = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        let codec = ParquetCodec::new(crate::parquet::IDENTITY_VERSION).unwrap();
+        let expected_bytes = codec.encode(&batch).unwrap();
+        let expected_sha = Sha256::digest(&expected_bytes);
+
+        let (len, sha) = write_staged_part(&codec, &batch, &path).unwrap();
+        let written_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(written_bytes, expected_bytes);
+        assert_eq!(len, expected_bytes.len() as u64);
+        assert_eq!(sha, expected_sha);
+
+        // Partial file is cleaned up on encoding failure (non-table batch).
+        let bad_path = dir.path().join("bad.parquet");
+        let array_batch = Batch::static_array_bool("numpy", vec![1], None, vec![true]).unwrap();
+        assert!(write_staged_part(&codec, &array_batch, &bad_path).is_err());
+        assert!(!bad_path.exists());
     }
 }

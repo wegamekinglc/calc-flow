@@ -1158,6 +1158,18 @@ impl KafkaSource {
         Ok(SourceEvent::Data { batch, cursor })
     }
 
+    async fn avro_ready_event(&mut self) -> Result<SourceEvent> {
+        let avro = self
+            .avro
+            .as_mut()
+            .expect("avro ready batching requires an avro source");
+        let batching = self
+            .ready_batching
+            .as_mut()
+            .expect("avro ready batching requires ready_batching");
+        batching.next_avro(&self.consumer, avro, &self.config).await
+    }
+
     async fn avro_event(&mut self) -> Result<SourceEvent> {
         let Some(decoder) = &mut self.avro else {
             return Err(fail("poll", "Avro source decoder is absent"));
@@ -1430,10 +1442,16 @@ impl StreamSource for KafkaSource {
             .as_mut()
             .expect("ready batching is enabled")
             .reset(resume, sequence);
+        if let Some(decoder) = &mut self.avro {
+            decoder.reset();
+        }
         Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if self.avro.is_some() && self.ready_batching.is_some() {
+            return self.avro_ready_event().await.map(Some);
+        }
         if let Some(batching) = &mut self.ready_batching {
             let decoder = self
                 .decoder
@@ -2898,23 +2916,41 @@ impl KafkaSourceFactory {
         })
     }
 
-    fn parse_avro_options(options: &JsonMap) -> Result<KafkaSourceSettings> {
-        if message_limit(options)? != 1 {
-            return Err(ready_batch::option_error(
-                "Avro requires max_messages_per_batch=1",
-            ));
+    fn build_avro_ready_batching(
+        config: &mut KafkaSourceConfig,
+        options: &JsonMap,
+        limit: usize,
+        decode_concurrency: usize,
+    ) -> Result<Option<ReadyBatching>> {
+        if limit > 1 {
+            return Ok(Some(ReadyBatching::new(
+                config,
+                options,
+                limit,
+                decode_concurrency,
+                None,
+            )?));
         }
+        config.max_batch_rows = 1;
+        Ok(None)
+    }
+
+    fn parse_avro_options(options: &JsonMap) -> Result<KafkaSourceSettings> {
+        let limit = message_limit(options)?;
+        let decode_concurrency = parse_decode_concurrency(options)?;
         reject_misplaced_option(options, FIXED_JSON_SCHEMA_OPTION, "json")?;
         let mut common = options.clone();
         common.insert("format".into(), Value::String("json".into()));
         let mut config = KafkaSourceConfig::parse_options(&common)?;
-        config.max_batch_rows = 1;
+        let ready_batching =
+            Self::build_avro_ready_batching(&mut config, options, limit, decode_concurrency)?;
         let avro = avro::Settings::parse(options, &config)?;
+        let fetch_queue_options = parse_fetch_queue_options(options)?;
         Ok(KafkaSourceSettings {
             config,
             fixed_json_schema: None,
-            ready_batching: None,
-            fetch_queue_options: parse_fetch_queue_options(options)?,
+            ready_batching,
+            fetch_queue_options,
             avro: Some(avro),
         })
     }
@@ -2923,6 +2959,9 @@ impl KafkaSourceFactory {
         let settings = Self::parse_source_options(&binding.options)?;
         if let Some(avro) = &settings.avro {
             avro.validate_binding(binding)?;
+            if let Some(batching) = &settings.ready_batching {
+                batching.validate_binding(binding)?;
+            }
             return Ok(settings);
         }
         avro::reject_non_avro_secret(binding.secrets.contains_key(avro::SECRET_SLOT))?;
@@ -3031,7 +3070,7 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
     ) -> Result<()> {
         if requested == DeliveryGuarantee::ExactlyOnce
             && message_limit(options)? > 1
-            && KafkaSourceConfig::parse_options(options)?.partitions.len() > 1
+            && Self::parse_source_options(options)?.config.partitions.len() > 1
         {
             return Err(ready_batch::option_error(
                 "multi-partition batching supports at most at-least-once delivery",

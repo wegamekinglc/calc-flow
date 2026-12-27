@@ -150,26 +150,65 @@ impl V4OpaqueAdapter {
         let mut segments = BTreeMap::new();
         for handle in blocks {
             let bytes = store.read_opaque(handle)?;
-            let id = handle.object_id.clone();
-            segments.insert(id, StateSegment::new(bytes));
+            // Opaque v4 handles hash raw segment bytes directly, so `read_opaque`
+            // has already validated `handle.sha256`.
+            segments.insert(
+                handle.object_id.clone(),
+                StateSegment::from_validated(bytes, handle.sha256.clone()),
+            );
         }
-        let metadata_value =
-            serde_json::to_value(inline_metadata).expect("manifest metadata is JSON");
-        let expected = hex::encode(Sha256::digest(
-            crate::canonical_json(&metadata_value)
-                .expect("manifest metadata is JSON")
-                .as_bytes(),
-        ));
-        if *state_fingerprint != expected {
-            return Err(mismatch(
-                "opaque state fingerprint differs from metadata".into(),
-            ));
-        }
+        verify_opaque_fingerprint(inline_metadata, state_fingerprint)?;
         Ok(OperatorStateSnapshot {
             inline_metadata: inline_metadata.clone(),
             segments,
         })
     }
+
+    pub(crate) fn restore_parallel(
+        store: &V4Store,
+        manifest: &super::V4Manifest,
+        owner: &str,
+        max_workers: usize,
+    ) -> Result<OperatorStateSnapshot> {
+        let Some(OperatorV4::Opaque {
+            inline_metadata,
+            blocks,
+            state_fingerprint,
+            ..
+        }) = manifest.operators.get(owner)
+        else {
+            return Err(mismatch(
+                "opaque operator is absent from the manifest".into(),
+            ));
+        };
+        let loaded = super::store::run_parallel_map(blocks, max_workers, |handle| {
+            let bytes = store.read_opaque_owned(handle)?;
+            Ok((
+                handle.object_id.clone(),
+                StateSegment::from_validated(bytes, handle.sha256.clone()),
+            ))
+        })?;
+        verify_opaque_fingerprint(inline_metadata, state_fingerprint)?;
+        Ok(OperatorStateSnapshot {
+            inline_metadata: inline_metadata.clone(),
+            segments: loaded.into_iter().collect(),
+        })
+    }
+}
+
+fn verify_opaque_fingerprint(inline_metadata: &JsonMap, state_fingerprint: &str) -> Result<()> {
+    let metadata_value = serde_json::to_value(inline_metadata).expect("manifest metadata is JSON");
+    let expected = hex::encode(Sha256::digest(
+        crate::canonical_json(&metadata_value)
+            .expect("manifest metadata is JSON")
+            .as_bytes(),
+    ));
+    if state_fingerprint != expected {
+        return Err(mismatch(
+            "opaque state fingerprint differs from metadata".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -193,5 +232,56 @@ mod tests {
         let block = blocks.remove(0);
         assert!(Arc::ptr_eq(&block.bytes, &expected));
         assert_eq!(block.sha256, digest);
+    }
+
+    #[tokio::test]
+    async fn restore_parallel_reuses_validated_opaque_digest() {
+        use crate::state::v4::{JobKind, V4Manifest, V4Store, manifest_fingerprint};
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(dir.path().join("lineage"));
+        let segments = (0..6)
+            .map(|idx| {
+                (
+                    format!("seg-{idx}"),
+                    StateSegment::new(format!("payload-{idx}").into_bytes()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let snapshot = OperatorStateSnapshot {
+            inline_metadata: BTreeMap::from([("epoch".into(), serde_json::json!(1))]),
+            segments: segments.clone(),
+        };
+        let (operator, _) = V4OpaqueAdapter::from_snapshot("op", &snapshot)
+            .persist(&mut store, 1)
+            .await
+            .unwrap();
+        let mut manifest = V4Manifest {
+            format_version: 4,
+            pipeline_name: "opaque-restore".into(),
+            pipeline_fingerprint: "f".repeat(64),
+            runtime_config_hash: "cfg".into(),
+            epoch: 1,
+            created_at: chrono::Utc::now(),
+            recovery_status: "final".into(),
+            job_kind: JobKind::Runner,
+            recovery_fingerprint: "f".repeat(64),
+            sources: BTreeMap::new(),
+            operators: BTreeMap::from([("op".into(), operator)]),
+            sinks: BTreeMap::new(),
+            static_inputs: BTreeMap::new(),
+            manifest_fingerprint: String::new(),
+        };
+        manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
+
+        let restored = V4OpaqueAdapter::restore_parallel(&store, &manifest, "op", 4).unwrap();
+        assert_eq!(restored.segments.len(), 6);
+        for (id, orig) in &segments {
+            let loaded = &restored.segments[id];
+            assert_eq!(loaded.bytes(), orig.bytes());
+            assert_eq!(loaded.sha256(), orig.sha256());
+            assert_eq!(loaded.sha256(), hex::encode(Sha256::digest(loaded.bytes())));
+        }
     }
 }

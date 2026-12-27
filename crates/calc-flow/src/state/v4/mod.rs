@@ -15,7 +15,7 @@ pub(crate) use manifest::{
 pub use object::V4Handle as SourceHistorySegmentHandle;
 pub(crate) use object::{
     ArrowPayload, EncodedObject, NewObject, ObjectKind, ObjectPayload, OpaqueObject, V4Handle,
-    decode_object, decode_opaque, encode_object, encode_opaque,
+    decode_object_owned, decode_opaque_owned, encode_object, encode_opaque,
 };
 pub(crate) use opaque::V4OpaqueAdapter;
 pub(crate) use store::V4Store;

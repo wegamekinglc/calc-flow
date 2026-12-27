@@ -20,7 +20,7 @@ use super::fail;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const PREFIX_BYTES: usize = 8;
 
-pub(super) fn validate_column(field: &Field) -> Result<()> {
+pub(crate) fn validate_column(field: &Field) -> Result<()> {
     if matches!(
         field.data_type(),
         DataType::Boolean
