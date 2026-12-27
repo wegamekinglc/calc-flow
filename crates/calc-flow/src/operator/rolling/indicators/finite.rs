@@ -7,10 +7,11 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::{footprint::Footprint, math_requirements::bytes, resources::WorkCredit};
 use crate::operator::rolling::{
     BufferedRow, CompiledRollingSpec, RollingOperator, RollingStreamState, ScalarValue, SchemaRef,
-    StateBudget, operator_error,
+    StateBudget, kernel, operator_error, state_codec,
 };
 use crate::{
-    Batch, BatchOperatorContext, CalcFlowError, CancellationToken, Result, array::RollingScope,
+    Batch, BatchMetadata, BatchOperatorContext, CalcFlowError, CancellationToken, JsonMap, Result,
+    RunContext, array::RollingScope,
 };
 
 mod input;
@@ -31,6 +32,8 @@ struct Work {
     input_schema: SchemaRef,
     output_schema: SchemaRef,
     budget: StateBudget,
+    workers: usize,
+    run: RunContext,
     node: Arc<crate::array::RollingWorkerIdentity>,
     run_id: String,
     generation: CancellationToken,
@@ -107,6 +110,8 @@ impl RollingOperator {
             input_schema: Arc::clone(self.input_ports[0].schema().expect("compiled input")),
             output_schema: Arc::clone(self.output_ports[0].schema().expect("compiled output")),
             budget: self.state_budget,
+            workers: kernel::batch_periodic::runtime_workers(),
+            run: context.run.clone(),
             node: identity,
             run_id: context.run.run_id().into(),
             generation: resources.work_control(),
@@ -119,9 +124,9 @@ impl RollingOperator {
 }
 
 impl Work {
-    fn run(mut self, check: Check<'_>) -> Result<Prepared> {
+    fn run(self, check: Check<'_>) -> Result<Prepared> {
         let generation = self.generation.clone();
-        let run_id = std::mem::take(&mut self.run_id);
+        let run_id = self.run_id.clone();
         self.run_checked(&mut || {
             check()?;
             check_generation(&generation, &run_id)
@@ -129,10 +134,83 @@ impl Work {
     }
 
     fn run_checked(mut self, check: Check<'_>) -> Result<Prepared> {
+        if self.budget == StateBudget::default()
+            && self.compiled.kernel_plan.selection() == kernel::KernelSelection::OrderedPrimitive
+        {
+            return self.run_fast_typed(check);
+        }
         let evaluated = self.evaluate(check)?;
         let output = self.materialize(&evaluated, check)?;
         drop(evaluated);
         self.finish(output, check)
+    }
+
+    fn run_fast_typed(self, check: Check<'_>) -> Result<Prepared> {
+        let record = self.build_fast_typed_record(check)?;
+        let metadata = BatchMetadata::new(self.node.as_str(), 0, JsonMap::new())?;
+        let batch = Batch::table(vec![record], metadata)?;
+        check()?;
+        Ok(Prepared {
+            _identity: self.node,
+            batch,
+            generation: self.generation,
+            _credit: self.credit,
+            _guard: self.guard,
+        })
+    }
+
+    fn build_fast_typed_record(
+        &self,
+        check: Check<'_>,
+    ) -> Result<datafusion::arrow::record_batch::RecordBatch> {
+        check()?;
+        let table = self.input.table_payload()?;
+        super::validate_batches_input_order(
+            &self.compiled.indicator_groups,
+            table.batches(),
+            &self.node,
+            check,
+        )?;
+        let sync_check = || {
+            self.run.check_cancelled()?;
+            check_generation(&self.generation, self.run_id.as_str())
+        };
+        let (canonical, _) = state_codec::canonicalize_table_arrow(
+            table,
+            &self.compiled.kernel_plan,
+            &self.node,
+            self.workers,
+            &sync_check,
+        )?;
+        self.eval_fast_record(&canonical, &sync_check)
+    }
+
+    fn eval_fast_record(
+        &self,
+        canonical: &datafusion::arrow::record_batch::RecordBatch,
+        sync_check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<datafusion::arrow::record_batch::RecordBatch> {
+        if canonical.num_rows() == 0 {
+            return Ok(datafusion::arrow::record_batch::RecordBatch::new_empty(
+                Arc::clone(&self.output_schema),
+            ));
+        }
+        let options = kernel::BatchFillOptions {
+            workers: self.workers,
+            indicator_ordered_errors: true,
+            cancel: Some(sync_check),
+        };
+        let execution = self
+            .compiled
+            .kernel_plan
+            .open_and_fill_canonical(canonical, &self.node, &options)?;
+        let mut columns = canonical.columns().to_vec();
+        columns.extend(execution.columns);
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::clone(&self.output_schema),
+            columns,
+        )
+        .map_err(|_| operator_error(&self.node, "finite output schema is invalid"))
     }
 
     fn reserve(&mut self, extra: u64) -> Result<()> {

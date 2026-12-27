@@ -14,9 +14,9 @@ use super::{
     RollingKernelState, RollingMetricsRecorder, RollingSnapshotMetadata, RollingStage, RollingWork,
     RollingWorkBatch, RowIdentity, ScalarValue, Schema, SchemaRef, SegmentDescriptor, Sha256,
     StateBudget, StateInventory, StateRowOrderKey, TableBatch, UInt8Array, UInt64Array, Value,
-    WindowState, checkpoint_mismatch, concat_batches, ewma_entity_values, format_error,
-    fresh_windows, history_event_time, internal_error, is_valid_sample, kernel, new_null_array,
-    operator_error, state_format, state_v3,
+    WindowState, checkpoint_mismatch, ewma_entity_values, format_error, fresh_windows,
+    history_event_time, internal_error, is_valid_sample, kernel, new_null_array, operator_error,
+    state_format, state_v3,
 };
 use datafusion::arrow::datatypes::Metadata;
 use kernel::{StreamKernelUpdate, TypedStreamTransition};
@@ -1061,39 +1061,103 @@ pub(super) fn build_output_record(
     })
 }
 
-/// Builds a batch result directly from Arrow buffers when the immutable
-/// kernel plan supports the semantic shape and the input proves canonical
-/// order. `None` preserves the general sort-capable fallback.
-pub(super) fn build_typed_batch_output(
-    table: &TableBatch,
-    compiled: &CompiledRollingSpec,
-    output_schema: &SchemaRef,
+fn sort_and_gather_canonical(
+    non_empty: &[RecordBatch],
+    schema: &SchemaRef,
+    plan: &RollingKernelPlan,
     node_id: &str,
+    workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<RecordBatch> {
+    let keys: Vec<crate::operator::order::parallel_sort::ResolvedKey> = plan
+        .order_columns()
+        .iter()
+        .map(
+            |&col_idx| crate::operator::order::parallel_sort::ResolvedKey {
+                col_idx,
+                descending: false,
+                nulls_first: true,
+            },
+        )
+        .collect();
+    let locs = crate::operator::order::parallel_sort::sort_multi_batch_locs(
+        non_empty, &keys, 0, None, workers, check,
+    )?;
+    let col_indices: Vec<usize> = (0..schema.fields().len()).collect();
+    let sorted = crate::operator::order::gather::gather_batch_parallel(
+        non_empty,
+        &col_indices,
+        schema,
+        &locs,
+        workers,
+        check,
+    )?;
+    if !plan.check_canonical_order(&sorted, node_id)? {
+        return Err(internal_error(
+            "arrow-sorted rolling batch did not satisfy canonical order",
+        ));
+    }
+    Ok(sorted)
+}
+
+fn validate_non_empty_batches(
+    non_empty: &[RecordBatch],
+    plan: &RollingKernelPlan,
+    node_id: &str,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    for batch in non_empty {
+        check()?;
+        plan.validate_required_values_batch(batch, node_id)?;
+    }
+    Ok(())
+}
+
+/// Canonicalizes a table batch directly on Arrow buffers without converting
+/// rows to `ScalarValue`, sorting in parallel when input order is unproven and
+/// rejecting duplicate canonical identities.
+pub(super) fn canonicalize_table_arrow(
+    table: &TableBatch,
+    plan: &RollingKernelPlan,
+    node_id: &str,
+    workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<(RecordBatch, bool)> {
+    let non_empty: Vec<RecordBatch> = table
+        .batches()
+        .iter()
+        .filter(|batch| batch.num_rows() > 0)
+        .cloned()
+        .collect();
+    if non_empty.is_empty() {
+        return Ok((RecordBatch::new_empty(Arc::clone(table.schema())), false));
+    }
+    validate_non_empty_batches(&non_empty, plan, node_id, check)?;
+    if let [single] = non_empty.as_slice()
+        && plan.check_canonical_order(single, node_id)?
+    {
+        return Ok((single.clone(), false));
+    }
+    let sorted =
+        sort_and_gather_canonical(&non_empty, table.schema(), plan, node_id, workers, check)?;
+    Ok((sorted, true))
+}
+
+fn map_typed_batch_error(error: CalcFlowError, node_id: &str) -> CalcFlowError {
+    match error {
+        CalcFlowError::InvalidArgument { field, message } => {
+            operator_error(node_id, &format!("{field}: {message}"))
+        }
+        other => other,
+    }
+}
+
+fn check_batch_budget(
+    state: &RollingKernelState,
     budget: StateBudget,
-) -> Result<Option<RecordBatch>> {
-    let input = if let [record] = table.batches() {
-        record.clone()
-    } else {
-        concat_batches(table.schema(), table.batches()).map_err(|error| {
-            operator_error(
-                node_id,
-                &format!("typed rolling input concatenation failed: {error}"),
-            )
-        })?
-    };
-    let Some(execution) = compiled
-        .kernel_plan
-        .open_and_fill(&input, node_id)
-        .map_err(|error| match error {
-            CalcFlowError::InvalidArgument { field, message } => {
-                operator_error(node_id, &format!("{field}: {message}"))
-            }
-            other => other,
-        })?
-    else {
-        return Ok(None);
-    };
-    let charge = RollingKernelPlan::execution_charge(&execution.state, node_id)?;
+    node_id: &str,
+) -> Result<()> {
+    let charge = RollingKernelPlan::execution_charge(state, node_id)?;
     if !budget.allows(charge.rows, charge.bytes) {
         let field = if charge.rows > budget.max_rows() {
             "max_rows"
@@ -1105,18 +1169,101 @@ pub(super) fn build_typed_batch_output(
             &format!("rolling.state_budget.{field} exceeded at a retained row prefix"),
         ));
     }
+    Ok(())
+}
+
+fn try_sorted_periodic_fast_path(
+    input: &RecordBatch,
+    was_sorted: bool,
+    compiled: &CompiledRollingSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    budget: StateBudget,
+) -> Result<Option<Vec<RecordBatch>>> {
+    if !was_sorted || input.num_rows() == 0 || budget != StateBudget::default() {
+        return Ok(None);
+    }
+    kernel::batch_periodic::build_periodic_batch_output_slices(
+        std::slice::from_ref(input),
+        &compiled.kernel_plan,
+        output_schema,
+        node_id,
+        budget,
+    )
+}
+
+fn fill_canonical_typed_record(
+    input: &RecordBatch,
+    compiled: &CompiledRollingSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    budget: StateBudget,
+    workers: usize,
+) -> Result<RecordBatch> {
+    let options = kernel::BatchFillOptions {
+        workers,
+        indicator_ordered_errors: false,
+        cancel: None,
+    };
+    let execution = compiled
+        .kernel_plan
+        .open_and_fill_canonical(input, node_id, &options)
+        .map_err(|error| map_typed_batch_error(error, node_id))?;
+    check_batch_budget(&execution.state, budget, node_id)?;
     debug_assert_eq!(execution.metrics.input_rows, input.num_rows());
     debug_assert_eq!(execution.metrics.output_rows, input.num_rows());
     let mut columns = input.columns().to_vec();
     columns.extend(execution.columns);
-    RecordBatch::try_new(Arc::clone(output_schema), columns)
-        .map(Some)
-        .map_err(|error| {
-            operator_error(
-                node_id,
-                &format!("typed rolling output record is invalid: {error}"),
-            )
-        })
+    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
+        operator_error(
+            node_id,
+            &format!("typed rolling output record is invalid: {error}"),
+        )
+    })
+}
+
+fn validate_batch_indicators(
+    table: &TableBatch,
+    compiled: &CompiledRollingSpec,
+    node_id: &str,
+) -> Result<()> {
+    if compiled.indicator_groups.is_empty() {
+        return Ok(());
+    }
+    super::indicators::validate_batches_input_order(
+        &compiled.indicator_groups,
+        table.batches(),
+        node_id,
+        &mut || Ok(()),
+    )
+    .map_err(|error| map_typed_batch_error(error, node_id))
+}
+
+/// Builds a batch result directly from Arrow buffers when the immutable
+/// kernel plan supports the semantic shape, sorting natively in parallel when
+/// input order is unproven. `None` preserves the general row fallback.
+pub(super) fn build_typed_batch_output(
+    table: &TableBatch,
+    compiled: &CompiledRollingSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    budget: StateBudget,
+) -> Result<Option<Vec<RecordBatch>>> {
+    if compiled.kernel_plan.selection() != kernel::KernelSelection::OrderedPrimitive {
+        return Ok(None);
+    }
+    validate_batch_indicators(table, compiled, node_id)?;
+    let workers = kernel::batch_periodic::runtime_workers();
+    let (input, was_sorted) =
+        canonicalize_table_arrow(table, &compiled.kernel_plan, node_id, workers, &|| Ok(()))?;
+    if let Some(batches) =
+        try_sorted_periodic_fast_path(&input, was_sorted, compiled, output_schema, node_id, budget)?
+    {
+        return Ok(Some(batches));
+    }
+    let record =
+        fill_canonical_typed_record(&input, compiled, output_schema, node_id, budget, workers)?;
+    Ok(Some(vec![record]))
 }
 
 type TypedStreamOutput = (

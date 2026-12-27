@@ -47,11 +47,14 @@ use crate::operator::{
 };
 
 mod argmax;
+pub(crate) mod ordered_argmax;
 pub(crate) mod ordered_avg;
 pub(crate) mod ordered_cs_mean;
-mod ordered_keys;
+pub(crate) mod ordered_keys;
 mod ordered_periodic;
+mod ordered_periodic_ops;
 pub(crate) mod ordered_rolling;
+pub(crate) mod ordered_unique;
 #[cfg(test)]
 mod ordered_window_tests;
 #[cfg(test)]
@@ -241,6 +244,55 @@ enum AggregateKind {
     Average,
     Count,
     Sum,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OrderedAggregateKind {
+    Average,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Stddev,
+    StddevPop,
+}
+
+pub(super) fn inspect_ordered_aggregate(window: &WindowFunction) -> Option<OrderedAggregateKind> {
+    let WindowFunctionDefinition::AggregateUDF(function) = &window.fun else {
+        return None;
+    };
+    let inner = function.inner();
+    if inner.downcast_ref::<Avg>().is_some() {
+        return Some(OrderedAggregateKind::Average);
+    }
+    if inner.downcast_ref::<CountAggregate>().is_some() {
+        return Some(OrderedAggregateKind::Count);
+    }
+    if inner.downcast_ref::<Sum>().is_some() {
+        return Some(OrderedAggregateKind::Sum);
+    }
+    inspect_ordered_extrema_or_stddev(inner.as_ref())
+}
+
+fn inspect_ordered_extrema_or_stddev(
+    inner: &dyn datafusion::logical_expr::AggregateUDFImpl,
+) -> Option<OrderedAggregateKind> {
+    use datafusion::functions_aggregate::{
+        min_max::{Max, Min},
+        stddev::{Stddev, StddevPop},
+    };
+    if inner.downcast_ref::<Min>().is_some() {
+        return Some(OrderedAggregateKind::Min);
+    }
+    if inner.downcast_ref::<Max>().is_some() {
+        return Some(OrderedAggregateKind::Max);
+    }
+    if inner.downcast_ref::<Stddev>().is_some() {
+        return Some(OrderedAggregateKind::Stddev);
+    }
+    inner
+        .downcast_ref::<StddevPop>()
+        .map(|_| OrderedAggregateKind::StddevPop)
 }
 
 fn inspect_logical_window(expression: &Expr) -> Result<(), &'static str> {

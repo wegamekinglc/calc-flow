@@ -140,6 +140,14 @@ impl CompiledBatchOperator {
         matches!(self, Self::Expression(_) | Self::Sql(_))
     }
 
+    fn is_sql(&self) -> bool {
+        matches!(self, Self::Sql(_))
+    }
+
+    fn is_pure_column_projection(&self) -> bool {
+        matches!(self, Self::Expression(expr) if expr.is_pure_column_projection())
+    }
+
     fn batch_fusion_stage(&self) -> Option<ChainStageSpec> {
         match self {
             Self::Expression(expr) => expr.batch_fusion_stage(),
@@ -273,6 +281,14 @@ impl BatchOperatorSlot {
             Self::Shared(op) => op.batch_fusion_stage(),
             Self::Locked(_) => None,
         }
+    }
+
+    fn is_sql(&self) -> bool {
+        matches!(self, Self::Shared(op) if op.is_sql())
+    }
+
+    fn is_pure_column_projection(&self) -> bool {
+        matches!(self, Self::Shared(op) if op.is_pure_column_projection())
     }
 
     async fn uses_shared_datafusion_session(&self) -> bool {
@@ -497,6 +513,53 @@ fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScop
     } else {
         OrderedSqlScope::Shared
     }
+}
+
+/// Computes which SQL nodes may run unordered native physical plans.
+///
+/// Upstream nodes never block a downstream SQL node; only non-pure-projection
+/// downstream consumers of a SQL node prevent unordered execution on that node.
+fn unordered_native_sql_nodes(nodes: &[BatchNode]) -> BTreeSet<String> {
+    let index_by_id: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id.as_str(), i))
+        .collect();
+    let mut outbound: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (dst, node) in nodes.iter().enumerate() {
+        for ep in node.inbound.values() {
+            if let Some(&src) = index_by_id.get(ep.node_id.as_str()) {
+                outbound[src].push(dst);
+            }
+        }
+    }
+    let mut allowed = BTreeSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.operator.is_sql() && downstream_are_pure_projections(idx, nodes, &outbound) {
+            allowed.insert(node.node_id.clone());
+        }
+    }
+    allowed
+}
+
+fn downstream_are_pure_projections(
+    start: usize,
+    nodes: &[BatchNode],
+    outbound: &[Vec<usize>],
+) -> bool {
+    let mut stack = outbound[start].clone();
+    let mut visited = vec![false; nodes.len()];
+    while let Some(next) = stack.pop() {
+        if visited[next] {
+            continue;
+        }
+        visited[next] = true;
+        if !nodes[next].operator.is_pure_column_projection() {
+            return false;
+        }
+        stack.extend_from_slice(&outbound[next]);
+    }
+    true
 }
 
 enum WaveTaskOutcome {
@@ -1081,6 +1144,7 @@ impl BatchExecutionPlan {
             Arc::clone(&self.core.query_templates),
             self.core.ordered_sql_scope == OrderedSqlScope::Isolated,
         )?;
+        runtime.set_unordered_native_nodes(unordered_native_sql_nodes(&self.core.nodes));
         if !table.selected_udfs.is_empty() {
             runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
         }

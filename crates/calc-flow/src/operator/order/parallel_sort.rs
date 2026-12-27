@@ -25,10 +25,10 @@ const MAX_SORT_LANES: usize = 8;
 
 /// Resolved key column specification.
 #[derive(Clone, Copy)]
-pub(super) struct ResolvedKey {
-    pub(super) col_idx: usize,
-    pub(super) descending: bool,
-    pub(super) nulls_first: bool,
+pub(crate) struct ResolvedKey {
+    pub(crate) col_idx: usize,
+    pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
 }
 
 impl ResolvedKey {
@@ -65,7 +65,7 @@ pub(super) fn resolve_keys(
 
 /// Returns sorted `RowLoc`s sliced to `[offset .. offset + count]`, without
 /// calling `concat_batches`.
-pub(super) fn sort_multi_batch_locs(
+pub(crate) fn sort_multi_batch_locs(
     batches: &[RecordBatch],
     keys: &[ResolvedKey],
     offset: usize,

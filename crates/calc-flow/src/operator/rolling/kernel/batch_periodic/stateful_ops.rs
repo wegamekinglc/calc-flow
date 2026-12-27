@@ -8,13 +8,14 @@
 use std::ops::Range;
 
 use datafusion::arrow::{
-    array::BooleanBufferBuilder, buffer::NullBuffer, datatypes::SchemaRef,
+    array::{ArrayRef, BooleanBufferBuilder},
+    buffer::NullBuffer,
     record_batch::RecordBatch,
 };
 
 use super::{
-    EwmaGroupMeta, SUPER_BATCH_COUNT, append_column, batch_values, build_nulls,
-    ewma_parallel_lanes, interleave_ewma_group, split_ranges, tick_offsets,
+    EwmaGroupMeta, SUPER_BATCH_COUNT, batch_values, build_nulls, ewma_parallel_lanes,
+    interleave_ewma_group, make_f64_array, split_ranges, tick_offsets,
 };
 use crate::{
     Result,
@@ -48,7 +49,6 @@ pub(super) struct StatefulRunCtx<'a> {
     pub(super) input_index: usize,
     pub(super) width: usize,
     pub(super) op: StatefulOp,
-    pub(super) output_schema: &'a SchemaRef,
     pub(super) node_id: &'a str,
 }
 
@@ -159,10 +159,7 @@ impl DispersionLane {
     }
 }
 
-fn execute_dispersion_serial(
-    ctx: StatefulRunCtx<'_>,
-    cfg: DispersionCfg,
-) -> Result<Vec<RecordBatch>> {
+fn execute_dispersion_serial(ctx: StatefulRunCtx<'_>, cfg: DispersionCfg) -> Result<Vec<ArrayRef>> {
     let mut lane = DispersionLane::new(0..ctx.width, cfg);
     let mut out = Vec::with_capacity(ctx.batches.len());
     let mut cur_tick = 0_usize;
@@ -172,13 +169,7 @@ fn execute_dispersion_serial(
     for batch in ctx.batches {
         let vals = lane.eval_batch(batch_values(batch, ctx.input_index), ctx.width, ctx.node_id)?;
         let nulls = build_nulls(cur_tick, ctx.width, eff_min, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
     Ok(out)
@@ -219,7 +210,7 @@ fn execute_dispersion_parallel(
     ctx: StatefulRunCtx<'_>,
     cfg: DispersionCfg,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lane_count = ewma_parallel_lanes(ctx.batches, ctx.width, workers);
     if lane_count <= 1 {
         return execute_dispersion_serial(ctx, cfg);
@@ -246,8 +237,6 @@ fn execute_dispersion_parallel(
             base_tick,
             width: ctx.width,
             min_periods: eff_min,
-            output_schema: ctx.output_schema,
-            node_id: ctx.node_id,
         };
         out.extend(interleave_ewma_group(&meta, lane_count)?);
         base_tick += group
@@ -474,7 +463,7 @@ fn interleave_pair_batch(
     (values, nulls_from_flags(&flags, any_null))
 }
 
-fn execute_pair_serial(ctx: StatefulRunCtx<'_>, cfg: PairCfg) -> Result<Vec<RecordBatch>> {
+fn execute_pair_serial(ctx: StatefulRunCtx<'_>, cfg: PairCfg) -> Result<Vec<ArrayRef>> {
     let mut lane = PairLane::new(0..ctx.width, cfg);
     let mut out = Vec::with_capacity(ctx.batches.len());
     for batch in ctx.batches {
@@ -485,13 +474,7 @@ fn execute_pair_serial(ctx: StatefulRunCtx<'_>, cfg: PairCfg) -> Result<Vec<Reco
             ctx.node_id,
         )?;
         let nulls = nulls_from_flags(&res.valid, res.has_null);
-        out.push(append_column(
-            batch,
-            res.values,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(res.values, nulls));
     }
     Ok(out)
 }
@@ -537,7 +520,7 @@ fn execute_pair_parallel(
     ctx: StatefulRunCtx<'_>,
     cfg: PairCfg,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lane_count = ewma_parallel_lanes(ctx.batches, ctx.width, workers);
     if lane_count <= 1 {
         return execute_pair_serial(ctx, cfg);
@@ -565,13 +548,7 @@ fn execute_pair_parallel(
                 batch.num_rows(),
                 ctx.width,
             );
-            out.push(append_column(
-                batch,
-                vals,
-                nulls,
-                ctx.output_schema,
-                ctx.node_id,
-            )?);
+            out.push(make_f64_array(vals, nulls));
         }
     }
     Ok(out)
@@ -580,7 +557,7 @@ fn execute_pair_parallel(
 pub(super) fn execute_stateful_parallel(
     ctx: StatefulRunCtx<'_>,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     match ctx.op {
         StatefulOp::Dispersion {
             window,

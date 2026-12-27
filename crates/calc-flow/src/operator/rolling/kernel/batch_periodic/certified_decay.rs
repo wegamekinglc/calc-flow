@@ -9,10 +9,10 @@
 
 use std::ops::Range;
 
-use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{array::ArrayRef, record_batch::RecordBatch};
 
 use super::{
-    append_column, batch_values, build_nulls, mean_parallel_lanes, split_ranges, tick_offsets,
+    batch_values, build_nulls, make_f64_array, mean_parallel_lanes, split_ranges, tick_offsets,
     window_ops::collect_tail_slices,
 };
 use crate::{
@@ -27,8 +27,6 @@ pub(super) struct CertifiedDecayCtx<'a> {
     pub(super) width: usize,
     pub(super) window: usize,
     pub(super) min_periods: usize,
-    pub(super) output_schema: &'a SchemaRef,
-    pub(super) node_id: &'a str,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -443,7 +441,7 @@ impl CertifiedDecayState {
 }
 
 struct ChunkOut {
-    batches: Vec<RecordBatch>,
+    arrays: Vec<ArrayRef>,
     assumed_start: Vec<EntitySnap>,
     end_state: CertifiedDecayState,
 }
@@ -453,52 +451,51 @@ fn eval_range_with_state(
     range: Range<usize>,
     base_tick: usize,
     state: &mut CertifiedDecayState,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
     for b_idx in range {
         let batch = &ctx.batches[b_idx];
         let vals = state.eval_batch(batch_values(batch, ctx.input_index));
         let nulls = build_nulls(cur_tick, ctx.width, ctx.min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 fn run_speculative_chunk(
     ctx: CertifiedDecayCtx<'_>,
     range: Range<usize>,
     base_tick: usize,
-) -> Result<ChunkOut> {
+) -> ChunkOut {
     let mut state = CertifiedDecayState::primed(ctx, range.start, base_tick);
     let assumed_start = if base_tick > 0 {
         state.snapshot()
     } else {
         Vec::new()
     };
-    let batches = eval_range_with_state(ctx, range, base_tick, &mut state)?;
-    Ok(ChunkOut {
-        batches,
+    let arrays = eval_range_with_state(ctx, range, base_tick, &mut state);
+    ChunkOut {
+        arrays,
         assumed_start,
         end_state: state,
-    })
+    }
 }
 
 pub(super) fn execute_certified_decay_parallel(
     ctx: CertifiedDecayCtx<'_>,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = mean_parallel_lanes(ctx.batches, workers);
     if lanes <= 1 {
         let mut state = CertifiedDecayState::primed(ctx, 0, 0);
-        return eval_range_with_state(ctx, 0..ctx.batches.len(), 0, &mut state);
+        return Ok(eval_range_with_state(
+            ctx,
+            0..ctx.batches.len(),
+            0,
+            &mut state,
+        ));
     }
     let offsets = tick_offsets(ctx.batches, ctx.width);
     let ranges = split_ranges(ctx.batches.len(), lanes);
@@ -514,23 +511,21 @@ pub(super) fn execute_certified_decay_parallel(
         handles
             .into_iter()
             .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(super::super::internal_error(
-                        "batch periodic certified decay lane panicked",
-                    ))
+                h.join().map_err(|_| {
+                    super::super::internal_error("batch periodic certified decay lane panicked")
                 })
             })
             .collect::<Result<Vec<_>>>()
     })?;
     let mut prev_state = chunks[0].end_state.clone_for_carry();
-    let mut out = std::mem::take(&mut chunks[0].batches);
+    let mut out = std::mem::take(&mut chunks[0].arrays);
     for (chunk, range) in chunks.into_iter().skip(1).zip(ranges.into_iter().skip(1)) {
         if prev_state.snapshot() == chunk.assumed_start {
-            out.extend(chunk.batches);
+            out.extend(chunk.arrays);
             prev_state = chunk.end_state;
         } else {
             let base_tick = offsets[range.start];
-            let repaired = eval_range_with_state(ctx, range, base_tick, &mut prev_state)?;
+            let repaired = eval_range_with_state(ctx, range, base_tick, &mut prev_state);
             out.extend(repaired);
         }
     }

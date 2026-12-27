@@ -4,6 +4,8 @@ use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 
 use crate::{Batch, expression::ValidatedQuery};
 
+#[path = "datafusion_join/dimension.rs"]
+pub(super) mod dimension;
 #[path = "datafusion_join/execution.rs"]
 pub(super) mod execution;
 #[path = "datafusion_join/ordered_asof.rs"]

@@ -6,11 +6,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use datafusion::{
     arrow::{
-        array::{Float64Array, UInt64Array},
+        array::{ArrayRef, Float64Array},
         datatypes::SchemaRef,
         record_batch::RecordBatch,
     },
-    common::{Column, DFSchema},
+    common::{Column, DFSchema, Result as DataFusionResult, runtime::SpawnedTask},
     logical_expr::{
         Expr, LogicalPlan, Projection, Window, WindowFrame, WindowFrameBound, WindowFrameUnits,
         expr::WindowFunctionParams,
@@ -20,32 +20,39 @@ use datafusion::{
     },
 };
 use futures::{StreamExt, stream};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     AggregateKind, inspect_logical_aggregate, logical_options_supported, logical_window_function,
     ordered_keys::{
-        EntityLayout, OrderedColumns, OutputCol, ParallelExactKind, PreparedInput, TILE_ROWS,
-        chunk_lanes, prepare_ordered_input, scan_input, unalias,
+        EntityLayout, MultiOutputCol, OrderedColumns, ParallelExactKind, PreparedInput, TILE_ROWS,
+        build_super_chunks, chunk_lanes, entity_lanes, prepare_ordered_input, scan_input, unalias,
     },
-    ordered_periodic::{PeriodicOp, PeriodicPlan},
+    ordered_periodic::PeriodicPlan,
+    ordered_periodic_ops::{PeriodicExecMode, PeriodicOp, PeriodicWindowOp},
 };
 use crate::Batch;
 
 #[derive(Debug)]
 struct IndexedAvgBlock {
-    sequence: UInt64Array,
+    sequence: ArrayRef,
     values: Float64Array,
     entities: Vec<u16>,
 }
 
 #[derive(Debug)]
+struct IndexedAvgPlan {
+    batches: Arc<[RecordBatch]>,
+    blocks: Arc<[IndexedAvgBlock]>,
+    entities: usize,
+    lanes: usize,
+}
+
+#[derive(Debug)]
 enum AvgExec {
     Periodic(Arc<PeriodicPlan>),
-    Indexed {
-        blocks: Arc<[IndexedAvgBlock]>,
-        entities: usize,
-    },
+    Indexed(Arc<IndexedAvgPlan>),
 }
 
 #[derive(Debug)]
@@ -123,21 +130,34 @@ fn build_avg_exec(prepared: PreparedInput, partitions: usize) -> (AvgExec, usize
             exact_parallel,
             batch_prefix_sums,
         } => {
-            let lanes = if exact_parallel && batch_prefix_sums.is_some() {
-                chunk_lanes(prepared.batches.len(), prepared.total_rows, partitions)
+            let (mode, lanes) = if exact_parallel && batch_prefix_sums.is_some() {
+                (
+                    PeriodicExecMode::ChunkParallel,
+                    chunk_lanes(prepared.batches.len(), prepared.total_rows, partitions),
+                )
             } else {
-                1
+                let lanes = entity_lanes(width, prepared.total_rows, partitions);
+                let mode = if lanes >= 2 {
+                    PeriodicExecMode::EntityLanes
+                } else {
+                    PeriodicExecMode::Serial
+                };
+                (mode, lanes)
             };
             let output_cols = Arc::from([
-                OutputCol::Input(prepared.columns.sequence),
-                OutputCol::Computed,
+                MultiOutputCol::Input(prepared.columns.sequence),
+                MultiOutputCol::Computed(0),
             ]);
+            let ops = Arc::from([PeriodicWindowOp {
+                value_col: prepared.columns.value,
+                op: PeriodicOp::Cumulative,
+            }]);
             let plan = Arc::new(PeriodicPlan {
                 batches: prepared.batches,
-                value_col: prepared.columns.value,
+                ops,
                 output_cols,
                 width,
-                op: PeriodicOp::Cumulative,
+                mode,
                 lanes,
                 offload: prepared.total_rows >= TILE_ROWS,
                 batch_prefix_sums,
@@ -145,17 +165,13 @@ fn build_avg_exec(prepared: PreparedInput, partitions: usize) -> (AvgExec, usize
             (AvgExec::Periodic(plan), lanes)
         }
         EntityLayout::Indexed { entities, blocks } => {
-            let avg_blocks = prepared
+            let lanes = entity_lanes(entities, prepared.total_rows, partitions);
+            let avg_blocks: Vec<IndexedAvgBlock> = prepared
                 .batches
                 .iter()
                 .zip(blocks)
                 .map(|(batch, entity_ids)| IndexedAvgBlock {
-                    sequence: batch
-                        .column(prepared.columns.sequence)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .expect("validated UInt64Array")
-                        .clone(),
+                    sequence: Arc::clone(batch.column(prepared.columns.sequence)),
                     values: batch
                         .column(prepared.columns.value)
                         .as_any()
@@ -164,38 +180,34 @@ fn build_avg_exec(prepared: PreparedInput, partitions: usize) -> (AvgExec, usize
                         .clone(),
                     entities: entity_ids,
                 })
-                .collect::<Vec<_>>();
-            (
-                AvgExec::Indexed {
-                    blocks: avg_blocks.into(),
-                    entities,
-                },
-                1,
-            )
+                .collect();
+            let plan = Arc::new(IndexedAvgPlan {
+                batches: prepared.batches,
+                blocks: avg_blocks.into(),
+                entities,
+                lanes,
+            });
+            (AvgExec::Indexed(plan), lanes)
         }
     }
 }
 
-fn execute_indexed(
-    blocks: Arc<[IndexedAvgBlock]>,
-    entities: usize,
+fn execute_indexed_serial(
+    plan: Arc<IndexedAvgPlan>,
     schema: SchemaRef,
     size: usize,
     metrics: BaselineMetrics,
 ) -> SendableRecordBatchStream {
-    let mut states = vec![(0.0_f64, 0.0_f64); entities];
+    let mut states = vec![(0.0_f64, 0.0_f64); plan.entities];
     let output = Arc::clone(&schema);
     let size = size.clamp(1, TILE_ROWS);
-    let chunks = (0..blocks.len()).flat_map({
-        let blocks = Arc::clone(&blocks);
-        move |index| {
-            (0..blocks[index].entities.len())
+    let chunks: Vec<(usize, usize)> = (0..plan.blocks.len())
+        .flat_map(|index| {
+            (0..plan.blocks[index].entities.len())
                 .step_by(size)
                 .map(move |offset| (index, offset))
-        }
-    });
-    // A ready iterator can otherwise monopolize the caller for the full
-    // scan. Yield before continuing after each tile, even on one worker.
+        })
+        .collect();
     let per_turn = (TILE_ROWS / size).max(1);
     let batches = stream::iter(chunks)
         .enumerate()
@@ -207,25 +219,158 @@ fn execute_indexed(
         })
         .map(move |(index, start)| {
             let timer = metrics.elapsed_compute().timer();
-            let block = &blocks[index];
+            let block = &plan.blocks[index];
             let end = (start + size).min(block.entities.len());
             let means = Float64Array::from_iter_values((start..end).map(|i| {
                 let (sum, count) = &mut states[usize::from(block.entities[i])];
                 *sum += block.values.value(i);
-                // The finite result row limit is well below 2^53.
                 *count += 1.0;
                 *sum / *count
             }));
             let sequence = block.sequence.slice(start, end - start);
-            let record = RecordBatch::try_new(
-                Arc::clone(&output),
-                vec![Arc::new(sequence), Arc::new(means)],
-            )?;
+            let record =
+                RecordBatch::try_new(Arc::clone(&output), vec![sequence, Arc::new(means)])?;
             metrics.record_output(record.num_rows());
             timer.done();
             Ok(record)
         });
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+fn eval_indexed_lane_chunk(
+    blocks: &[IndexedAvgBlock],
+    lane: usize,
+    lanes: usize,
+    states: &mut [(f64, f64)],
+    stop: &CancellationToken,
+) -> Option<Vec<Vec<(u32, f64)>>> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if stop.is_cancelled() {
+            return None;
+        }
+        let values = block.values.values();
+        let mut pairs = Vec::with_capacity(block.entities.len() / lanes + 16);
+        for (row, &eid) in block.entities.iter().enumerate() {
+            let e = usize::from(eid);
+            if e % lanes == lane {
+                let (sum, count) = &mut states[e / lanes];
+                *sum += values[row];
+                *count += 1.0;
+                pairs.push((
+                    u32::try_from(row).expect("batch row fits u32"),
+                    *sum / *count,
+                ));
+            }
+        }
+        out.push(pairs);
+    }
+    Some(out)
+}
+
+fn emit_indexed_parallel_batch(
+    block: &IndexedAvgBlock,
+    lane_pairs: &[&Vec<(u32, f64)>],
+    size: usize,
+    schema: &SchemaRef,
+    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
+    metrics: &BaselineMetrics,
+    stop: &CancellationToken,
+) -> bool {
+    let rows = block.entities.len();
+    let mut merged = vec![0.0_f64; rows];
+    for pairs in lane_pairs {
+        for &(row, val) in *pairs {
+            merged[row as usize] = val;
+        }
+    }
+    let arr: ArrayRef = Arc::new(Float64Array::new(merged.into(), None));
+    for start in (0..rows).step_by(size) {
+        if stop.is_cancelled() {
+            return false;
+        }
+        let len = size.min(rows - start);
+        let record = match RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![block.sequence.slice(start, len), arr.slice(start, len)],
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = tx.blocking_send(Err(err.into()));
+                return false;
+            }
+        };
+        if tx.blocking_send(Ok(record)).is_err() {
+            return false;
+        }
+        metrics.record_output(len);
+    }
+    true
+}
+
+fn run_indexed_parallel_producer(
+    plan: &IndexedAvgPlan,
+    schema: &SchemaRef,
+    size: usize,
+    metrics: &BaselineMetrics,
+    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
+    stop: &CancellationToken,
+) {
+    let timer = metrics.elapsed_compute().timer();
+    let lanes = plan.lanes;
+    let per_lane = plan.entities.div_ceil(lanes);
+    let mut lane_states = vec![vec![(0.0_f64, 0.0_f64); per_lane]; lanes];
+    for range in build_super_chunks(&plan.batches, 1) {
+        if stop.is_cancelled() {
+            break;
+        }
+        let slice = &plan.blocks[range];
+        let results: Option<Vec<_>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = lane_states
+                .iter_mut()
+                .enumerate()
+                .map(|(lane, st)| {
+                    scope.spawn(move || eval_indexed_lane_chunk(slice, lane, lanes, st, stop))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let Some(lane_chunks) = results else {
+            break;
+        };
+        for (local, block) in slice.iter().enumerate() {
+            let refs: Vec<&Vec<(u32, f64)>> = lane_chunks.iter().map(|c| &c[local]).collect();
+            if !emit_indexed_parallel_batch(block, &refs, size, schema, tx, metrics, stop) {
+                timer.done();
+                return;
+            }
+        }
+    }
+    timer.done();
+}
+
+fn execute_indexed_parallel(
+    plan: Arc<IndexedAvgPlan>,
+    schema: SchemaRef,
+    size: usize,
+    metrics: BaselineMetrics,
+) -> SendableRecordBatchStream {
+    let size = size.clamp(1, TILE_ROWS);
+    let (tx, rx) = mpsc::channel(32);
+    let output = Arc::clone(&schema);
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let handle = SpawnedTask::spawn_blocking(move || {
+        run_indexed_parallel_producer(&plan, &output, size, &metrics, &tx, &worker_stop);
+    });
+    let guard = Arc::new(stop.drop_guard());
+    let stream = stream::unfold((rx, guard, handle), |(mut rx, guard, handle)| async move {
+        rx.recv().await.map(|item| (item, (rx, guard, handle)))
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
 impl OrderedAvg {
@@ -278,8 +423,11 @@ impl OrderedAvg {
     ) -> SendableRecordBatchStream {
         match &self.exec {
             AvgExec::Periodic(plan) => plan.execute(schema, size, metrics),
-            AvgExec::Indexed { blocks, entities } => {
-                execute_indexed(Arc::clone(blocks), *entities, schema, size, metrics)
+            AvgExec::Indexed(plan) if plan.lanes >= 2 => {
+                execute_indexed_parallel(Arc::clone(plan), schema, size, metrics)
+            }
+            AvgExec::Indexed(plan) => {
+                execute_indexed_serial(Arc::clone(plan), schema, size, metrics)
             }
         }
     }

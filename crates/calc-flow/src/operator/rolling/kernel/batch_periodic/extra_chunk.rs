@@ -3,11 +3,14 @@
 
 use std::ops::Range;
 
-use datafusion::arrow::{array::Int64Array, datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{
+    array::{ArrayRef, Int64Array},
+    record_batch::RecordBatch,
+};
 
 use super::{
-    append_column, append_i64_column, append_u64_column, batch_values, build_nulls,
-    mean_parallel_lanes, split_ranges, tick_offsets,
+    batch_values, build_nulls, make_f64_array, make_i64_array, make_u64_array, mean_parallel_lanes,
+    split_ranges, tick_offsets,
     window_ops::{MAX_RANK_WINDOW, collect_tail_slices},
 };
 use crate::Result;
@@ -30,8 +33,6 @@ pub(super) struct ExtraChunkCtx<'a> {
     pub(super) input_index: usize,
     pub(super) width: usize,
     pub(super) op: ExtraChunkOp,
-    pub(super) output_schema: &'a SchemaRef,
-    pub(super) node_id: &'a str,
 }
 
 fn batch_i64_values(batch: &RecordBatch, col: usize) -> &[i64] {
@@ -300,7 +301,7 @@ fn run_decay_chunk(
     base_tick: usize,
     window: usize,
     min_periods: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut state = DecayState::primed(ctx, range.start, base_tick, window);
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
@@ -308,16 +309,10 @@ fn run_decay_chunk(
         let batch = &ctx.batches[b_idx];
         let vals = state.eval_batch(batch_values(batch, ctx.input_index));
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 fn eval_lag_batch(
@@ -400,7 +395,7 @@ fn run_lag_or_delta_chunk(
     base_tick: usize,
     periods: usize,
     is_delta: bool,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = periods.min(base_tick);
     let (mut tail, mut tail_ticks) = prime_f64_tail(
         ctx.batches,
@@ -431,16 +426,10 @@ fn run_lag_or_delta_chunk(
             periods,
         );
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += full_ticks;
     }
-    Ok(out)
+    out
 }
 
 fn eval_count_batch(rows: usize, width: usize, base_tick: usize, window: usize) -> Vec<u64> {
@@ -469,23 +458,17 @@ fn run_count_chunk(
     base_tick: usize,
     window: usize,
     min_periods: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
     for b_idx in range {
         let batch = &ctx.batches[b_idx];
         let vals = eval_count_batch(batch.num_rows(), ctx.width, cur_tick, window);
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_u64_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_u64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 struct SignedSumState {
@@ -596,7 +579,7 @@ fn run_signed_sum_chunk(
     base_tick: usize,
     window: usize,
     min_periods: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut state = SignedSumState::primed(ctx, range.start, base_tick, window);
     let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
@@ -604,16 +587,10 @@ fn run_signed_sum_chunk(
         let batch = &ctx.batches[b_idx];
         let vals = state.eval_batch(batch_i64_values(batch, ctx.input_index));
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_i64_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_i64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -758,7 +735,7 @@ fn run_unique_chunk(
     base_tick: usize,
     window: usize,
     min_periods: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let need = (window - 1).min(base_tick);
     let tail = collect_tail_slices(ctx.batches, range.start, ctx.width, need);
     let mut outs: Vec<Vec<u64>> = range
@@ -789,23 +766,13 @@ fn run_unique_chunk(
     for (b_idx, vals) in range.zip(outs) {
         let batch = &ctx.batches[b_idx];
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_u64_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_u64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
-fn run_extra_chunk(
-    ctx: ExtraChunkCtx<'_>,
-    range: Range<usize>,
-    base_tick: usize,
-) -> Result<Vec<RecordBatch>> {
+fn run_extra_chunk(ctx: ExtraChunkCtx<'_>, range: Range<usize>, base_tick: usize) -> Vec<ArrayRef> {
     match ctx.op {
         ExtraChunkOp::Decay {
             window,
@@ -835,10 +802,10 @@ fn run_extra_chunk(
 pub(super) fn execute_extra_chunk_parallel(
     ctx: ExtraChunkCtx<'_>,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = mean_parallel_lanes(ctx.batches, workers);
     if lanes <= 1 {
-        return run_extra_chunk(ctx, 0..ctx.batches.len(), 0);
+        return Ok(run_extra_chunk(ctx, 0..ctx.batches.len(), 0));
     }
     let offsets = tick_offsets(ctx.batches, ctx.width);
     let ranges = split_ranges(ctx.batches.len(), lanes);
@@ -853,10 +820,8 @@ pub(super) fn execute_extra_chunk_parallel(
         handles
             .into_iter()
             .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(super::super::internal_error(
-                        "batch periodic extra chunk lane panicked",
-                    ))
+                handle.join().map_err(|_| {
+                    super::super::internal_error("batch periodic extra chunk lane panicked")
                 })
             })
             .collect::<Result<Vec<_>>>()
