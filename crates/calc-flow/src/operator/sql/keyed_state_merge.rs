@@ -570,14 +570,22 @@ fn merge_slot_combine<T: Copy>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_ord_minmax<T, A>(
-    st: &mut [Option<T>],
-    res: &mut [Option<T>],
-    init: &mut [bool],
-    arr: &ArrayRef,
-    slots: &[usize],
+struct TypedCols<'a, T> {
+    st: &'a mut [Option<T>],
+    res: &'a mut [Option<T>],
+    init: &'a mut [bool],
+}
+
+#[derive(Clone, Copy)]
+struct RankSlice<'a> {
+    slots: &'a [usize],
     rank_start: usize,
+}
+
+fn merge_ord_minmax<T, A>(
+    cols: &mut TypedCols<'_, T>,
+    arr: &ArrayRef,
+    slice: RankSlice<'_>,
     is_max: bool,
     read_val: impl Fn(&A, usize) -> T,
 ) -> bool
@@ -589,11 +597,11 @@ where
         return false;
     };
     merge_slot_combine(
-        st,
-        res,
-        init,
-        slots,
-        rank_start,
+        cols.st,
+        cols.res,
+        cols.init,
+        slice.slots,
+        slice.rank_start,
         |r| (r < vals.len() && vals.is_valid(r)).then(|| read_val(vals, r)),
         |a, b| if is_max { a.max(b) } else { a.min(b) },
     );
@@ -656,51 +664,56 @@ fn merge_signed_minmax(
     else {
         return false;
     };
+    let slice = RankSlice { slots, rank_start };
     match (kind, st, res) {
-        (SignedKind::I8, SignedColumn::I8(s), SignedColumn::I8(r)) => {
+        (SignedKind::I8, SignedColumn::I8(st), SignedColumn::I8(res)) => {
             merge_ord_minmax::<i8, Int8Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 Int8Array::value,
             )
         }
-        (SignedKind::I16, SignedColumn::I16(s), SignedColumn::I16(r)) => {
+        (SignedKind::I16, SignedColumn::I16(st), SignedColumn::I16(res)) => {
             merge_ord_minmax::<i16, Int16Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 Int16Array::value,
             )
         }
-        (SignedKind::I32, SignedColumn::I32(s), SignedColumn::I32(r)) => {
+        (SignedKind::I32, SignedColumn::I32(st), SignedColumn::I32(res)) => {
             merge_ord_minmax::<i32, Int32Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 Int32Array::value,
             )
         }
-        (SignedKind::I64, SignedColumn::I64(s), SignedColumn::I64(r)) => {
+        (SignedKind::I64, SignedColumn::I64(st), SignedColumn::I64(res)) => {
             merge_ord_minmax::<i64, Int64Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 Int64Array::value,
             )
@@ -722,51 +735,56 @@ fn merge_unsigned_minmax(
     else {
         return false;
     };
+    let slice = RankSlice { slots, rank_start };
     match (kind, st, res) {
-        (UnsignedKind::U8, UnsignedColumn::U8(s), UnsignedColumn::U8(r)) => {
+        (UnsignedKind::U8, UnsignedColumn::U8(st), UnsignedColumn::U8(res)) => {
             merge_ord_minmax::<u8, UInt8Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 UInt8Array::value,
             )
         }
-        (UnsignedKind::U16, UnsignedColumn::U16(s), UnsignedColumn::U16(r)) => {
+        (UnsignedKind::U16, UnsignedColumn::U16(st), UnsignedColumn::U16(res)) => {
             merge_ord_minmax::<u16, UInt16Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 UInt16Array::value,
             )
         }
-        (UnsignedKind::U32, UnsignedColumn::U32(s), UnsignedColumn::U32(r)) => {
+        (UnsignedKind::U32, UnsignedColumn::U32(st), UnsignedColumn::U32(res)) => {
             merge_ord_minmax::<u32, UInt32Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 UInt32Array::value,
             )
         }
-        (UnsignedKind::U64, UnsignedColumn::U64(s), UnsignedColumn::U64(r)) => {
+        (UnsignedKind::U64, UnsignedColumn::U64(st), UnsignedColumn::U64(res)) => {
             merge_ord_minmax::<u64, UInt64Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 is_max,
                 UInt64Array::value,
             )
@@ -793,14 +811,10 @@ fn combine_f64_extreme(a: f64, b: f64, is_max: bool) -> f64 {
     if take_b { b } else { a }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_typed_combine<T: Copy, A: Array + 'static>(
-    st: &mut [Option<T>],
-    res: &mut [Option<T>],
-    init: &mut [bool],
+    cols: &mut TypedCols<'_, T>,
     arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     read_val: fn(&A, usize) -> T,
     combine: impl Fn(T, T) -> T,
 ) -> bool {
@@ -808,11 +822,11 @@ fn merge_typed_combine<T: Copy, A: Array + 'static>(
         return false;
     };
     merge_slot_combine(
-        st,
-        res,
-        init,
-        slots,
-        rank_start,
+        cols.st,
+        cols.res,
+        cols.init,
+        slice.slots,
+        slice.rank_start,
         |idx| (idx < vals.len() && vals.is_valid(idx)).then(|| read_val(vals, idx)),
         combine,
     );
@@ -832,27 +846,30 @@ fn merge_float_minmax(
     else {
         return false;
     };
+    let slice = RankSlice { slots, rank_start };
     match (kind, st, res) {
-        (FloatKind::F32, FloatColumn::F32(s), FloatColumn::F32(r)) => {
+        (FloatKind::F32, FloatColumn::F32(st), FloatColumn::F32(res)) => {
             merge_typed_combine::<f32, Float32Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 Float32Array::value,
                 |a, b| combine_f32_extreme(a, b, is_max),
             )
         }
-        (FloatKind::F64, FloatColumn::F64(s), FloatColumn::F64(r)) => {
+        (FloatKind::F64, FloatColumn::F64(st), FloatColumn::F64(res)) => {
             merge_typed_combine::<f64, Float64Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 Float64Array::value,
                 |a, b| combine_f64_extreme(a, b, is_max),
             )
@@ -868,18 +885,19 @@ fn merge_bool_minmax(
     rank_start: usize,
     is_max: bool,
 ) -> bool {
-    let ([StateColumn::Boolean(s)], StateColumn::Boolean(r)) =
+    let ([StateColumn::Boolean(st)], StateColumn::Boolean(res)) =
         (agg.states.as_mut_slice(), &mut agg.result)
     else {
         return false;
     };
     merge_ord_minmax::<bool, BooleanArray>(
-        s,
-        r,
-        &mut agg.initialized,
+        &mut TypedCols {
+            st,
+            res,
+            init: &mut agg.initialized,
+        },
         arr,
-        slots,
-        rank_start,
+        RankSlice { slots, rank_start },
         is_max,
         BooleanArray::value,
     )
@@ -896,14 +914,10 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_int_bitop_typed<T, A>(
-    st: &mut [Option<T>],
-    res: &mut [Option<T>],
-    init: &mut [bool],
+    cols: &mut TypedCols<'_, T>,
     arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     op: BitOpKind,
     read_val: impl Fn(&A, usize) -> T,
 ) -> bool
@@ -918,11 +932,11 @@ where
         return false;
     };
     merge_slot_combine(
-        st,
-        res,
-        init,
-        slots,
-        rank_start,
+        cols.st,
+        cols.res,
+        cols.init,
+        slice.slots,
+        slice.rank_start,
         |r| (r < vals.len() && vals.is_valid(r)).then(|| read_val(vals, r)),
         |a, b| apply_bitop(a, b, op),
     );
@@ -966,51 +980,56 @@ fn merge_signed_bitop(
     else {
         return false;
     };
+    let slice = RankSlice { slots, rank_start };
     match (kind, st, res) {
-        (SignedKind::I8, SignedColumn::I8(s), SignedColumn::I8(r)) => {
+        (SignedKind::I8, SignedColumn::I8(st), SignedColumn::I8(res)) => {
             merge_int_bitop_typed::<i8, Int8Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 Int8Array::value,
             )
         }
-        (SignedKind::I16, SignedColumn::I16(s), SignedColumn::I16(r)) => {
+        (SignedKind::I16, SignedColumn::I16(st), SignedColumn::I16(res)) => {
             merge_int_bitop_typed::<i16, Int16Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 Int16Array::value,
             )
         }
-        (SignedKind::I32, SignedColumn::I32(s), SignedColumn::I32(r)) => {
+        (SignedKind::I32, SignedColumn::I32(st), SignedColumn::I32(res)) => {
             merge_int_bitop_typed::<i32, Int32Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 Int32Array::value,
             )
         }
-        (SignedKind::I64, SignedColumn::I64(s), SignedColumn::I64(r)) => {
+        (SignedKind::I64, SignedColumn::I64(st), SignedColumn::I64(res)) => {
             merge_int_bitop_typed::<i64, Int64Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 Int64Array::value,
             )
@@ -1032,51 +1051,56 @@ fn merge_unsigned_bitop(
     else {
         return false;
     };
+    let slice = RankSlice { slots, rank_start };
     match (kind, st, res) {
-        (UnsignedKind::U8, UnsignedColumn::U8(s), UnsignedColumn::U8(r)) => {
+        (UnsignedKind::U8, UnsignedColumn::U8(st), UnsignedColumn::U8(res)) => {
             merge_int_bitop_typed::<u8, UInt8Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 UInt8Array::value,
             )
         }
-        (UnsignedKind::U16, UnsignedColumn::U16(s), UnsignedColumn::U16(r)) => {
+        (UnsignedKind::U16, UnsignedColumn::U16(st), UnsignedColumn::U16(res)) => {
             merge_int_bitop_typed::<u16, UInt16Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 UInt16Array::value,
             )
         }
-        (UnsignedKind::U32, UnsignedColumn::U32(s), UnsignedColumn::U32(r)) => {
+        (UnsignedKind::U32, UnsignedColumn::U32(st), UnsignedColumn::U32(res)) => {
             merge_int_bitop_typed::<u32, UInt32Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 UInt32Array::value,
             )
         }
-        (UnsignedKind::U64, UnsignedColumn::U64(s), UnsignedColumn::U64(r)) => {
+        (UnsignedKind::U64, UnsignedColumn::U64(st), UnsignedColumn::U64(res)) => {
             merge_int_bitop_typed::<u64, UInt64Array>(
-                s,
-                r,
-                &mut agg.initialized,
+                &mut TypedCols {
+                    st,
+                    res,
+                    init: &mut agg.initialized,
+                },
                 arr,
-                slots,
-                rank_start,
+                slice,
                 op,
                 UInt64Array::value,
             )
@@ -1093,32 +1117,38 @@ fn merge_sum_int_chunk(state: &mut State, kind: SumIntKind, ctx: &MergeSliceCtx<
         return Ok(());
     }
     let agg = &mut state.aggregates[ctx.index];
+    let slice = RankSlice {
+        slots: ctx.slots,
+        rank_start: ctx.rank_start,
+    };
     let ok = match (kind, agg.states.as_mut_slice(), &mut agg.result) {
         (
             SumIntKind::Int64,
-            [StateColumn::Signed(SignedColumn::I64(s))],
-            StateColumn::Signed(SignedColumn::I64(r)),
+            [StateColumn::Signed(SignedColumn::I64(st))],
+            StateColumn::Signed(SignedColumn::I64(res)),
         ) => merge_typed_combine::<i64, Int64Array>(
-            s,
-            r,
-            &mut agg.initialized,
+            &mut TypedCols {
+                st,
+                res,
+                init: &mut agg.initialized,
+            },
             arr,
-            ctx.slots,
-            ctx.rank_start,
+            slice,
             Int64Array::value,
             i64::wrapping_add,
         ),
         (
             SumIntKind::UInt64,
-            [StateColumn::Unsigned(UnsignedColumn::U64(s))],
-            StateColumn::Unsigned(UnsignedColumn::U64(r)),
+            [StateColumn::Unsigned(UnsignedColumn::U64(st))],
+            StateColumn::Unsigned(UnsignedColumn::U64(res)),
         ) => merge_typed_combine::<u64, UInt64Array>(
-            s,
-            r,
-            &mut agg.initialized,
+            &mut TypedCols {
+                st,
+                res,
+                init: &mut agg.initialized,
+            },
             arr,
-            ctx.slots,
-            ctx.rank_start,
+            slice,
             UInt64Array::value,
             u64::wrapping_add,
         ),
@@ -1128,6 +1158,22 @@ fn merge_sum_int_chunk(state: &mut State, kind: SumIntKind, ctx: &MergeSliceCtx<
         Ok(())
     } else {
         merge_fallback_chunk(state, ctx)
+    }
+}
+
+fn dispatch_avg_merge(
+    agg: &mut AggregateState,
+    sum_kind: AvgSumKind,
+    cnts: &UInt64Array,
+    sum_arr: &ArrayRef,
+    slice: RankSlice<'_>,
+    fallbacks: &mut Vec<(usize, usize)>,
+) -> bool {
+    match sum_kind {
+        AvgSumKind::Float64 => merge_avg_f64(agg, cnts, sum_arr, slice, fallbacks),
+        AvgSumKind::Float32 => merge_avg_f32(agg, cnts, sum_arr, slice, fallbacks),
+        AvgSumKind::Int64 => merge_avg_i64(agg, cnts, sum_arr, slice, fallbacks),
+        AvgSumKind::UInt64 => merge_avg_u64(agg, cnts, sum_arr, slice, fallbacks),
     }
 }
 
@@ -1141,44 +1187,19 @@ fn merge_avg_chunk(state: &mut State, sum_kind: AvgSumKind, ctx: &MergeSliceCtx<
     let Some(cnts) = cnt_arr.as_any().downcast_ref::<UInt64Array>() else {
         return merge_fallback_chunk(state, ctx);
     };
-    let mut fallbacks = Vec::new();
-    let handled = {
-        let agg = &mut state.aggregates[ctx.index];
-        match sum_kind {
-            AvgSumKind::Float64 => merge_avg_f64(
-                agg,
-                cnts,
-                sum_arr,
-                ctx.slots,
-                ctx.rank_start,
-                &mut fallbacks,
-            ),
-            AvgSumKind::Float32 => merge_avg_f32(
-                agg,
-                cnts,
-                sum_arr,
-                ctx.slots,
-                ctx.rank_start,
-                &mut fallbacks,
-            ),
-            AvgSumKind::Int64 => merge_avg_i64(
-                agg,
-                cnts,
-                sum_arr,
-                ctx.slots,
-                ctx.rank_start,
-                &mut fallbacks,
-            ),
-            AvgSumKind::UInt64 => merge_avg_u64(
-                agg,
-                cnts,
-                sum_arr,
-                ctx.slots,
-                ctx.rank_start,
-                &mut fallbacks,
-            ),
-        }
+    let slice = RankSlice {
+        slots: ctx.slots,
+        rank_start: ctx.rank_start,
     };
+    let mut fallbacks = Vec::new();
+    let handled = dispatch_avg_merge(
+        &mut state.aggregates[ctx.index],
+        sum_kind,
+        cnts,
+        sum_arr,
+        slice,
+        &mut fallbacks,
+    );
     if !handled {
         return merge_fallback_chunk(state, ctx);
     }
@@ -1212,65 +1233,68 @@ fn avg_slot_result<T: Copy>(
         .flatten()
 }
 
-#[allow(clippy::too_many_arguments)]
+struct AvgCols<'a, T> {
+    cnt: &'a mut [Option<u64>],
+    sum: &'a mut [Option<T>],
+    res: &'a mut [Option<f64>],
+    init: &'a mut [bool],
+}
+
+struct AvgOps<T> {
+    add_sum: fn(T, T) -> Option<T>,
+    to_f64: fn(T) -> f64,
+}
+
 fn merge_avg_one_slot<T: Copy>(
-    cnt_st: &mut [Option<u64>],
-    sum_st: &mut [Option<T>],
-    res: &mut [Option<f64>],
-    init: &mut [bool],
+    cols: &mut AvgCols<'_, T>,
     slot: usize,
     in_cnt: u64,
     in_sum: Option<T>,
-    add_sum: &impl Fn(T, T) -> Option<T>,
-    to_f64: &impl Fn(T) -> f64,
+    ops: &AvgOps<T>,
 ) -> bool {
     if in_cnt > 0 && in_sum.is_none() {
         return false;
     }
-    let prev_cnt = if init[slot] {
-        cnt_st[slot].unwrap_or(0)
+    let prev_cnt = if cols.init[slot] {
+        cols.cnt[slot].unwrap_or(0)
     } else {
         0
     };
-    let prev_sum = if init[slot] { sum_st[slot] } else { None };
+    let prev_sum = if cols.init[slot] {
+        cols.sum[slot]
+    } else {
+        None
+    };
     let Some(total_cnt) = prev_cnt.checked_add(in_cnt) else {
         return false;
     };
-    let Ok(total_sum) = combine_optional_sum(prev_sum, in_sum, add_sum) else {
+    let Ok(total_sum) = combine_optional_sum(prev_sum, in_sum, &ops.add_sum) else {
         return false;
     };
-    cnt_st[slot] = Some(total_cnt);
-    sum_st[slot] = total_sum;
-    res[slot] = avg_slot_result(total_cnt, total_sum, to_f64);
-    init[slot] = true;
+    cols.cnt[slot] = Some(total_cnt);
+    cols.sum[slot] = total_sum;
+    cols.res[slot] = avg_slot_result(total_cnt, total_sum, &ops.to_f64);
+    cols.init[slot] = true;
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_avg_typed<T: Copy>(
-    cnt_st: &mut [Option<u64>],
-    sum_st: &mut [Option<T>],
-    res: &mut [Option<f64>],
-    init: &mut [bool],
+    mut cols: AvgCols<'_, T>,
     cnts: &UInt64Array,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     read_sum: impl Fn(usize) -> Option<T>,
-    add_sum: impl Fn(T, T) -> Option<T>,
-    to_f64: impl Fn(T) -> f64,
+    ops: &AvgOps<T>,
     fallbacks: &mut Vec<(usize, usize)>,
 ) {
-    for (offset, &slot) in slots.iter().enumerate() {
-        let rank = rank_start + offset;
+    for (offset, &slot) in slice.slots.iter().enumerate() {
+        let rank = slice.rank_start + offset;
         let in_cnt = if rank < cnts.len() && cnts.is_valid(rank) {
             cnts.value(rank)
         } else {
             0
         };
         let in_sum = read_sum(rank);
-        if !merge_avg_one_slot(
-            cnt_st, sum_st, res, init, slot, in_cnt, in_sum, &add_sum, &to_f64,
-        ) {
+        if !merge_avg_one_slot(&mut cols, slot, in_cnt, in_sum, ops) {
             fallbacks.push((slot, rank));
         }
     }
@@ -1280,14 +1304,13 @@ fn merge_avg_f64(
     agg: &mut AggregateState,
     cnts: &UInt64Array,
     sum_arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     fallbacks: &mut Vec<(usize, usize)>,
 ) -> bool {
     let (
         [
-            StateColumn::Unsigned(UnsignedColumn::U64(cnt_st)),
-            StateColumn::Float(FloatColumn::F64(sum_st)),
+            StateColumn::Unsigned(UnsignedColumn::U64(cnt)),
+            StateColumn::Float(FloatColumn::F64(sum)),
         ],
         StateColumn::Float(FloatColumn::F64(res)),
         Some(sums),
@@ -1300,16 +1323,19 @@ fn merge_avg_f64(
         return false;
     };
     merge_avg_typed(
-        cnt_st,
-        sum_st,
-        res,
-        &mut agg.initialized,
+        AvgCols {
+            cnt,
+            sum,
+            res,
+            init: &mut agg.initialized,
+        },
         cnts,
-        slots,
-        rank_start,
+        slice,
         |r| (r < sums.len() && sums.is_valid(r)).then(|| sums.value(r)),
-        |a, b| Some(a + b),
-        std::convert::identity,
+        &AvgOps {
+            add_sum: |a, b| Some(a + b),
+            to_f64: std::convert::identity,
+        },
         fallbacks,
     );
     true
@@ -1319,14 +1345,13 @@ fn merge_avg_f32(
     agg: &mut AggregateState,
     cnts: &UInt64Array,
     sum_arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     fallbacks: &mut Vec<(usize, usize)>,
 ) -> bool {
     let (
         [
-            StateColumn::Unsigned(UnsignedColumn::U64(cnt_st)),
-            StateColumn::Float(FloatColumn::F32(sum_st)),
+            StateColumn::Unsigned(UnsignedColumn::U64(cnt)),
+            StateColumn::Float(FloatColumn::F32(sum)),
         ],
         StateColumn::Float(FloatColumn::F64(res)),
         Some(sums),
@@ -1339,16 +1364,19 @@ fn merge_avg_f32(
         return false;
     };
     merge_avg_typed(
-        cnt_st,
-        sum_st,
-        res,
-        &mut agg.initialized,
+        AvgCols {
+            cnt,
+            sum,
+            res,
+            init: &mut agg.initialized,
+        },
         cnts,
-        slots,
-        rank_start,
+        slice,
         |r| (r < sums.len() && sums.is_valid(r)).then(|| sums.value(r)),
-        |a, b| Some(a + b),
-        f64::from,
+        &AvgOps {
+            add_sum: |a, b| Some(a + b),
+            to_f64: f64::from,
+        },
         fallbacks,
     );
     true
@@ -1359,14 +1387,13 @@ fn merge_avg_i64(
     agg: &mut AggregateState,
     cnts: &UInt64Array,
     sum_arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     fallbacks: &mut Vec<(usize, usize)>,
 ) -> bool {
     let (
         [
-            StateColumn::Unsigned(UnsignedColumn::U64(cnt_st)),
-            StateColumn::Signed(SignedColumn::I64(sum_st)),
+            StateColumn::Unsigned(UnsignedColumn::U64(cnt)),
+            StateColumn::Signed(SignedColumn::I64(sum)),
         ],
         StateColumn::Float(FloatColumn::F64(res)),
         Some(sums),
@@ -1379,16 +1406,19 @@ fn merge_avg_i64(
         return false;
     };
     merge_avg_typed(
-        cnt_st,
-        sum_st,
-        res,
-        &mut agg.initialized,
+        AvgCols {
+            cnt,
+            sum,
+            res,
+            init: &mut agg.initialized,
+        },
         cnts,
-        slots,
-        rank_start,
+        slice,
         |r| (r < sums.len() && sums.is_valid(r)).then(|| sums.value(r)),
-        i64::checked_add,
-        |v| v as f64,
+        &AvgOps {
+            add_sum: i64::checked_add,
+            to_f64: |v| v as f64,
+        },
         fallbacks,
     );
     true
@@ -1399,14 +1429,13 @@ fn merge_avg_u64(
     agg: &mut AggregateState,
     cnts: &UInt64Array,
     sum_arr: &ArrayRef,
-    slots: &[usize],
-    rank_start: usize,
+    slice: RankSlice<'_>,
     fallbacks: &mut Vec<(usize, usize)>,
 ) -> bool {
     let (
         [
-            StateColumn::Unsigned(UnsignedColumn::U64(cnt_st)),
-            StateColumn::Unsigned(UnsignedColumn::U64(sum_st)),
+            StateColumn::Unsigned(UnsignedColumn::U64(cnt)),
+            StateColumn::Unsigned(UnsignedColumn::U64(sum)),
         ],
         StateColumn::Float(FloatColumn::F64(res)),
         Some(sums),
@@ -1419,16 +1448,19 @@ fn merge_avg_u64(
         return false;
     };
     merge_avg_typed(
-        cnt_st,
-        sum_st,
-        res,
-        &mut agg.initialized,
+        AvgCols {
+            cnt,
+            sum,
+            res,
+            init: &mut agg.initialized,
+        },
         cnts,
-        slots,
-        rank_start,
+        slice,
         |r| (r < sums.len() && sums.is_valid(r)).then(|| sums.value(r)),
-        u64::checked_add,
-        |v| v as f64,
+        &AvgOps {
+            add_sum: u64::checked_add,
+            to_f64: |v| v as f64,
+        },
         fallbacks,
     );
     true

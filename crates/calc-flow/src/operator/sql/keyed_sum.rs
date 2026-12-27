@@ -349,6 +349,12 @@ fn route_groups_chunked(
     Ok(groups)
 }
 
+struct ChangeRecordBuf {
+    versions: Vec<(GroupId, SumValue)>,
+    records: Vec<RecordBatch>,
+    operations: super::StringBuilder,
+}
+
 impl Transaction {
     #[cfg(test)]
     pub(super) fn change_log_bytes(&self) -> usize {
@@ -646,26 +652,23 @@ impl Transaction {
         Ok((bytes, upserts, retracts))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_change_version(
         state: &KeyedSumState,
         schema: &SchemaRef,
         group: GroupId,
         previous: Option<SumValue>,
         current: SumValue,
-        versions: &mut Vec<(GroupId, SumValue)>,
-        records: &mut Vec<RecordBatch>,
-        operations: &mut super::StringBuilder,
+        buf: &mut ChangeRecordBuf,
     ) -> Result<()> {
-        if versions.len() + 1 + usize::from(previous.is_some()) > MORSEL_ROWS {
-            state.flush_versions(schema, versions, records)?;
+        if buf.versions.len() + 1 + usize::from(previous.is_some()) > MORSEL_ROWS {
+            state.flush_versions(schema, &mut buf.versions, &mut buf.records)?;
         }
         if let Some(previous) = previous {
-            versions.push((group, previous));
-            operations.append_value(RETRACT);
+            buf.versions.push((group, previous));
+            buf.operations.append_value(RETRACT);
         }
-        versions.push((group, current));
-        operations.append_value(UPSERT);
+        buf.versions.push((group, current));
+        buf.operations.append_value(UPSERT);
         Ok(())
     }
 
@@ -678,28 +681,21 @@ impl Transaction {
     ) -> Result<(RecordBatch, ArrayRef)> {
         let tag_bytes = operation_bytes(upserts, retracts)?;
         let rows = upserts + retracts;
-        let mut versions = Vec::with_capacity(rows.min(MORSEL_ROWS));
-        let mut records = Vec::new();
-        let mut operations = super::StringBuilder::with_capacity(rows, tag_bytes);
+        let mut buf = ChangeRecordBuf {
+            versions: Vec::with_capacity(rows.min(MORSEL_ROWS)),
+            records: Vec::new(),
+            operations: super::StringBuilder::with_capacity(rows, tag_bytes),
+        };
         self.changed_groups(&mut *check, |state, group, previous, current| {
-            Self::push_change_version(
-                state,
-                schema,
-                group,
-                previous,
-                current,
-                &mut versions,
-                &mut records,
-                &mut operations,
-            )
+            Self::push_change_version(state, schema, group, previous, current, &mut buf)
         })?;
         check()?;
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .flush_versions(schema, &mut versions, &mut records)?;
-        let record = combine_change_records(schema, &records)?;
-        Ok((record, Arc::new(operations.finish())))
+            .flush_versions(schema, &mut buf.versions, &mut buf.records)?;
+        let record = combine_change_records(schema, &buf.records)?;
+        Ok((record, Arc::new(buf.operations.finish())))
     }
 
     pub(super) fn change_record(

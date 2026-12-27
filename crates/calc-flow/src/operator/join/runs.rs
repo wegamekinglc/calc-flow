@@ -1399,6 +1399,17 @@ impl PreparedRuns {
 
 type BuiltOutputs = (Vec<Vec<Batch>>, u64, Option<Box<PlannedOutput>>);
 
+struct PreparedFinalize {
+    incoming_side: JoinSide,
+    matches: InputMatches,
+    next_run: u64,
+    next_row_id: u64,
+    outputs: Vec<Vec<Batch>>,
+    next_output: u64,
+    planned: Option<Box<PlannedOutput>>,
+    update: Option<SideUpdate>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Eviction {
     pub(super) expired_rows: usize,
@@ -1851,17 +1862,34 @@ impl RunState {
             )
             .await?;
         self.finalize_prepared_runs(
-            incoming_side,
-            matches,
-            next_run,
-            next_row_id,
-            outputs,
-            next_output,
-            planned,
-            update,
+            PreparedFinalize {
+                incoming_side,
+                matches,
+                next_run,
+                next_row_id,
+                outputs,
+                next_output,
+                planned,
+                update,
+            },
             &output,
             &mut || context.check_cancelled(),
         )
+    }
+
+    fn prepare_morsels_sync(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        if self.can_parallel_prepare_inner(&incoming, output.join_type) {
+            finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, matches)
+        } else {
+            self.prepare_morsels_serial(incoming_side, incoming, output, check, matches)
+        }
     }
 
     pub(super) fn prepare_batch_sync(
@@ -1873,13 +1901,8 @@ impl RunState {
     ) -> Result<PreparedRuns> {
         check()?;
         let mut matches = self.init_input_matches(&output)?;
-        let (prepared, runs, next_run, next_row_id) = if self
-            .can_parallel_prepare_inner(&incoming, output.join_type)
-        {
-            finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, &mut matches)?
-        } else {
-            self.prepare_morsels_serial(incoming_side, incoming, &output, check, &mut matches)?
-        };
+        let (prepared, runs, next_run, next_row_id) =
+            self.prepare_morsels_sync(incoming_side, incoming, &output, check, &mut matches)?;
         let update = self.prepare_side_update_sync(incoming_side, runs, &output)?;
         let (outputs, next_output, planned) = self.build_or_plan_outputs_sync(
             prepared,
@@ -1890,14 +1913,16 @@ impl RunState {
             check,
         )?;
         self.finalize_prepared_runs(
-            incoming_side,
-            matches,
-            next_run,
-            next_row_id,
-            outputs,
-            next_output,
-            planned,
-            update,
+            PreparedFinalize {
+                incoming_side,
+                matches,
+                next_run,
+                next_row_id,
+                outputs,
+                next_output,
+                planned,
+                update,
+            },
             &output,
             check,
         )
@@ -2061,39 +2086,31 @@ impl RunState {
         Ok((outputs, next, None))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_prepared_runs(
         &self,
-        incoming_side: JoinSide,
-        mut matches: InputMatches,
-        next_run: u64,
-        next_row_id: u64,
-        mut outputs: Vec<Vec<Batch>>,
-        mut next_output: u64,
-        planned: Option<Box<PlannedOutput>>,
-        update: Option<SideUpdate>,
+        mut data: PreparedFinalize,
         output: &RunOutputContext<'_>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PreparedRuns> {
         if let Some(input) = output.anti_left {
-            let batches = input.materialize(self, &matches.absent_ids, output, check)?;
+            let batches = input.materialize(self, &data.matches.absent_ids, output, check)?;
             if !batches.is_empty() {
-                next_output = next_output_sequence(next_output, batches.len())?;
-                outputs.push(batches);
+                data.next_output = next_output_sequence(data.next_output, batches.len())?;
+                data.outputs.push(batches);
             }
         }
         check()?;
-        matches.witnesses.seal(self);
+        data.matches.witnesses.seal(self);
         Ok(PreparedRuns {
-            incoming_side,
-            matched_rows: matches.count,
-            witnesses: matches.witnesses,
-            row_ids: self.next_row_id(incoming_side)..next_row_id,
-            output_sequences: self.next_output..next_output,
-            outputs,
-            planned,
-            update,
-            next_run,
+            incoming_side: data.incoming_side,
+            matched_rows: data.matches.count,
+            witnesses: data.matches.witnesses,
+            row_ids: self.next_row_id(data.incoming_side)..data.next_row_id,
+            output_sequences: self.next_output..data.next_output,
+            outputs: data.outputs,
+            planned: data.planned,
+            update: data.update,
+            next_run: data.next_run,
         })
     }
 

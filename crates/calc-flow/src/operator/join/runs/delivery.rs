@@ -111,11 +111,14 @@ impl PlannedOutput {
             let stream_lanes =
                 super::stream_parallel::stream_lanes(context, jobs.len(), total_rows);
             if stream_lanes >= 2 {
+                let target = super::stream_parallel::PlannedEmitTarget {
+                    pieces: &self.pieces,
+                    metadata: &self.metadata,
+                    layout,
+                };
                 return super::stream_parallel::emit_planned_stream_parallel(
                     state,
-                    &self.pieces,
-                    &self.metadata,
-                    layout,
+                    target,
                     &jobs,
                     stream_lanes,
                     context,

@@ -418,6 +418,14 @@ impl KeyedState {
     }
 }
 
+struct FinishMergeBatch<'a> {
+    aggregates: &'a [Arc<AggregateFunctionExpr>],
+    partial: &'a PartialGroups,
+    states: &'a [Vec<ArrayRef>],
+    kernels: &'a [merge::MergeKernel],
+    name: &'a str,
+}
+
 impl Transaction {
     pub(super) fn init_partial(
         &mut self,
@@ -649,15 +657,14 @@ impl Transaction {
         for chunk_start in (0..total).step_by(128) {
             Self::finish_checkpoint(chunk_start, check).await?;
             let chunk_end = (chunk_start + 128).min(total);
-            self.merge_finish_chunk(
+            let batch = FinishMergeBatch {
                 aggregates,
-                &partial,
-                &states,
-                &kernels,
-                chunk_start,
-                chunk_end,
+                partial: &partial,
+                states: &states,
+                kernels: &kernels,
                 name,
-            )?;
+            };
+            self.merge_finish_chunk(&batch, chunk_start..chunk_end)?;
             for _ in chunk_start..chunk_end {
                 progress();
             }
@@ -680,28 +687,22 @@ impl Transaction {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn merge_finish_chunk(
         &self,
-        aggregates: &[Arc<AggregateFunctionExpr>],
-        partial: &PartialGroups,
-        states: &[Vec<ArrayRef>],
-        kernels: &[merge::MergeKernel],
-        chunk_start: usize,
-        chunk_end: usize,
-        name: &str,
+        batch: &FinishMergeBatch<'_>,
+        chunk: std::ops::Range<usize>,
     ) -> Result<()> {
-        let slots = &partial.slots[chunk_start..chunk_end];
+        let slots = &batch.partial.slots[chunk.start..chunk.end];
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for (index, &kernel) in kernels.iter().enumerate() {
+        for (index, &kernel) in batch.kernels.iter().enumerate() {
             let ctx = merge::MergeSliceCtx {
-                partial,
-                expression: aggregates[index].as_ref(),
+                partial: batch.partial,
+                expression: batch.aggregates[index].as_ref(),
                 index,
-                arrays: &states[index],
+                arrays: &batch.states[index],
                 slots,
-                rank_start: chunk_start,
-                name,
+                rank_start: chunk.start,
+                name: batch.name,
             };
             merge::merge_chunk(&mut state, kernel, &ctx)?;
         }

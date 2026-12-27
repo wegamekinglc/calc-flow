@@ -728,6 +728,13 @@ impl ExtremeColumn {
     }
 }
 
+struct UngroupedCursor {
+    group: usize,
+    last_raw: Option<i64>,
+    active_window: Option<(EventTime, EventTime)>,
+    active_slot: Option<(usize, usize)>,
+}
+
 /// Per-batch accumulator scratch: hashed while rows stream in, then sorted
 /// once into the deterministic window-key order installs and encodes observe.
 struct BatchScratch<'a> {
@@ -1655,69 +1662,56 @@ impl WindowAggregateOperator {
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
     ) -> Result<()> {
-        let group = scratch.intern_empty_group();
+        let mut cursor = UngroupedCursor {
+            group: scratch.intern_empty_group(),
+            last_raw: None,
+            active_window: None,
+            active_slot: None,
+        };
         let rows = columns.event_time.values.len();
-        let mut last_raw = None;
-        let mut active_window = None;
-        let mut active_slot = None;
         for row in 0..rows {
             if row.is_multiple_of(4_096) {
                 context.check_cancelled()?;
             }
-            self.advance_ungrouped_streaming_row(
-                columns,
-                row,
-                group,
-                &mut last_raw,
-                &mut active_window,
-                &mut active_slot,
-                context,
-                scratch,
-            )?;
+            self.advance_ungrouped_streaming_row(columns, row, &mut cursor, context, scratch)?;
         }
         batch_parallel::flush_ungrouped_run(
             scratch,
             columns,
-            &mut active_slot,
+            &mut cursor.active_slot,
             rows,
             context.operator_id(),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn advance_ungrouped_streaming_row<'a>(
         &self,
         columns: &RecordColumns<'a>,
         row: usize,
-        group: usize,
-        last_raw: &mut Option<i64>,
-        active_window: &mut Option<(EventTime, EventTime)>,
-        active_slot: &mut Option<(usize, usize)>,
+        cursor: &mut UngroupedCursor,
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
     ) -> Result<()> {
         let op_id = context.operator_id();
         if !columns.event_time.is_valid(row) {
-            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
-            *last_raw = None;
-            *active_window = None;
+            batch_parallel::flush_ungrouped_run(
+                scratch,
+                columns,
+                &mut cursor.active_slot,
+                row,
+                op_id,
+            )?;
+            cursor.last_raw = None;
+            cursor.active_window = None;
             return record_null_event_time(&mut scratch.metrics, op_id);
         }
         let raw = columns.event_time.values[row];
-        if *last_raw != Some(raw) {
+        if cursor.last_raw != Some(raw) {
             self.plan_ungrouped_raw_time(columns, raw, context, scratch)?;
-            *last_raw = Some(raw);
+            cursor.last_raw = Some(raw);
         }
         record_planned_late(&mut scratch.metrics, &scratch.assignment_plan, op_id)?;
-        self.apply_ungrouped_open_window(
-            columns,
-            row,
-            group,
-            active_window,
-            active_slot,
-            scratch,
-            op_id,
-        )
+        self.apply_ungrouped_open_window(columns, row, cursor, scratch, op_id)
     }
 
     fn plan_ungrouped_raw_time(
@@ -1747,37 +1741,46 @@ impl WindowAggregateOperator {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_ungrouped_open_window<'a>(
         &self,
         columns: &RecordColumns<'a>,
         row: usize,
-        group: usize,
-        active_window: &mut Option<(EventTime, EventTime)>,
-        active_slot: &mut Option<(usize, usize)>,
+        cursor: &mut UngroupedCursor,
         scratch: &mut BatchScratch<'a>,
         op_id: &str,
     ) -> Result<()> {
         let Some(&win) = scratch.assignment_plan.open.first() else {
-            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
-            *active_window = None;
+            batch_parallel::flush_ungrouped_run(
+                scratch,
+                columns,
+                &mut cursor.active_slot,
+                row,
+                op_id,
+            )?;
+            cursor.active_window = None;
             return Ok(());
         };
-        if *active_window != Some(win) {
-            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
+        if cursor.active_window != Some(win) {
+            batch_parallel::flush_ungrouped_run(
+                scratch,
+                columns,
+                &mut cursor.active_slot,
+                row,
+                op_id,
+            )?;
             let slot = self.slot_index_columnar(
                 scratch,
                 WindowSlot {
                     start: win.0,
                     end: win.1,
-                    group,
+                    group: cursor.group,
                 },
                 columns,
                 row,
                 op_id,
             )?;
-            *active_window = Some(win);
-            *active_slot = Some((slot, row));
+            cursor.active_window = Some(win);
+            cursor.active_slot = Some((slot, row));
         }
         Ok(())
     }

@@ -112,6 +112,16 @@ fn probe_inner_checked(
     if let Some(probe) = Probe::dense_matches(opposite_side, incoming, bounds, incoming_is_left) {
         return Ok(probe);
     }
+    probe_inner_scan(opposite_side, incoming, bounds, incoming_is_left, lease)
+}
+
+fn probe_inner_scan(
+    opposite_side: &Side,
+    incoming: &Incoming,
+    bounds: JoinTimeBounds,
+    incoming_is_left: bool,
+    lease: &MorselLease,
+) -> Result<Probe> {
     let mut probe = Probe::default();
     let buckets = BucketLookup::new(&opposite_side.buckets, incoming.len());
     let mut cursors = ProbeCursors::default();
@@ -120,20 +130,22 @@ fn probe_inner_checked(
             lease.check()?;
         }
         let group = incoming.groups[row];
-        let Some(bucket) = buckets.get(group) else {
-            continue;
-        };
-        let range =
-            super::super::native_lookup::time_range(bounds, incoming_is_left, incoming.times[row]);
-        finite_parallel::probe_bucket_row(
-            &mut probe,
-            &mut cursors,
-            row,
-            incoming.len(),
-            bucket,
-            group,
-            range,
-        )?;
+        if let Some(bucket) = buckets.get(group) {
+            let range = super::super::native_lookup::time_range(
+                bounds,
+                incoming_is_left,
+                incoming.times[row],
+            );
+            finite_parallel::probe_bucket_row(
+                &mut probe,
+                &mut cursors,
+                row,
+                incoming.len(),
+                bucket,
+                group,
+                range,
+            )?;
+        }
     }
     Ok(probe)
 }
@@ -383,32 +395,43 @@ fn run_deferred_gather_morsel(work: DeferredGatherWork, lease: &MorselLease) -> 
     Ok(batch)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PlannedEmitTarget<'a> {
+    pub(super) pieces: &'a Arc<[Prepared]>,
+    pub(super) metadata: &'a BatchMetadata,
+    pub(super) layout: &'a RunOutputContext<'a>,
+}
+
+struct PlannedWaveTarget<'a> {
+    view: &'a Arc<MaterializeView>,
+    pieces: &'a Arc<[Prepared]>,
+    metadata: &'a BatchMetadata,
+}
+
 pub(super) async fn emit_planned_stream_parallel(
     state: &RunState,
-    pieces: &Arc<[Prepared]>,
-    metadata: &BatchMetadata,
-    layout: &RunOutputContext<'_>,
+    target: PlannedEmitTarget<'_>,
     jobs: &[(usize, Range<usize>, u64)],
     lanes: usize,
     context: &StreamOperatorContext<'_>,
     output: &mut dyn StreamCollector,
 ) -> Result<()> {
-    let incoming_is_left = pieces[0].incoming_is_left;
-    let view = MaterializeView::new(state, incoming_is_left, layout);
+    let incoming_is_left = target.pieces[0].incoming_is_left;
+    let view = MaterializeView::new(state, incoming_is_left, target.layout);
     let runner = ManagedMorselRunner::new(context.job(), Some(lanes))?;
+    let wave_target = PlannedWaveTarget {
+        view: &view,
+        pieces: target.pieces,
+        metadata: target.metadata,
+    };
     for wave in jobs.chunks(lanes) {
-        emit_planned_wave(&runner, &view, pieces, metadata, wave, context, output).await?;
+        emit_planned_wave(&runner, &wave_target, wave, context, output).await?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn emit_planned_wave(
     runner: &ManagedMorselRunner<'_>,
-    view: &Arc<MaterializeView>,
-    pieces: &Arc<[Prepared]>,
-    metadata: &BatchMetadata,
+    target: &PlannedWaveTarget<'_>,
     wave: &[(usize, Range<usize>, u64)],
     context: &StreamOperatorContext<'_>,
     output: &mut dyn StreamCollector,
@@ -419,11 +442,11 @@ async fn emit_planned_wave(
     let mut futures = Vec::with_capacity(wave.len());
     for &(piece_idx, ref range, sequence) in wave {
         let work = DeferredGatherWork {
-            view: Arc::clone(view),
-            pieces: Arc::clone(pieces),
+            view: Arc::clone(target.view),
+            pieces: Arc::clone(target.pieces),
             piece_idx,
             range: range.clone(),
-            metadata: metadata.clone(),
+            metadata: target.metadata.clone(),
             sequence,
         };
         let cost = MorselCost {

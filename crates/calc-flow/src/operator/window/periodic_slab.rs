@@ -944,6 +944,22 @@ fn classify_slab_placement(
     }
 }
 
+struct SlabHeaderLayout {
+    period: usize,
+    displacement: i32,
+    groups: Vec<SlabGroup>,
+    agg_specs: Arc<[(usize, SlabColKind)]>,
+}
+
+struct SlabInstall<'a> {
+    groups: Vec<SlabGroup>,
+    agg_specs: &'a [(usize, SlabColKind)],
+    runs: &'a [SlabRun],
+    computed: &'a [SlabColumnState],
+    has_continuation: bool,
+    next_bytes: u64,
+}
+
 struct SlabHeader {
     record: RecordBatch,
     period: usize,
@@ -1035,23 +1051,21 @@ impl WindowAggregateOperator {
         self.resolve_header_bounds(
             record,
             columns.event_time.values,
-            period,
-            displacement,
-            groups,
-            Arc::from(agg_specs),
+            SlabHeaderLayout {
+                period,
+                displacement,
+                groups,
+                agg_specs: Arc::from(agg_specs),
+            },
             context,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_header_bounds(
         &self,
         record: &RecordBatch,
         times: &[i64],
-        period: usize,
-        displacement: i32,
-        groups: Vec<SlabGroup>,
-        agg_specs: Arc<[(usize, SlabColKind)]>,
+        layout: SlabHeaderLayout,
         context: &StreamOperatorContext<'_>,
     ) -> Result<Option<SlabHeader>> {
         let mut cache = None;
@@ -1087,18 +1101,20 @@ impl WindowAggregateOperator {
         {
             return Ok(None);
         }
-        let Some(placement) =
-            classify_slab_placement(self.state.periodic_slab.as_ref(), &groups, first_window)
-        else {
+        let Some(placement) = classify_slab_placement(
+            self.state.periodic_slab.as_ref(),
+            &layout.groups,
+            first_window,
+        ) else {
             return Ok(None);
         };
         Ok(Some(SlabHeader {
             record: record.clone(),
-            period,
-            displacement,
+            period: layout.period,
+            displacement: layout.displacement,
             total_rows: times.len(),
-            groups,
-            agg_specs,
+            groups: layout.groups,
+            agg_specs: layout.agg_specs,
             first_window,
             last_window,
             placement,
@@ -1231,29 +1247,23 @@ impl WindowAggregateOperator {
             .then_some(next_bytes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn install_slab_computed(
         &mut self,
-        groups: Vec<SlabGroup>,
-        agg_specs: &[(usize, SlabColKind)],
-        runs: &[SlabRun],
-        computed: &[SlabColumnState],
-        has_continuation: bool,
-        next_bytes: u64,
+        install: SlabInstall<'_>,
         context: &StreamOperatorContext<'_>,
     ) -> Result<bool> {
         let slab = if let Some(slab) = self.state.periodic_slab.as_mut() {
             slab
         } else {
-            let Some(fresh) = PeriodicSlab::new(groups, agg_specs) else {
+            let Some(fresh) = PeriodicSlab::new(install.groups, install.agg_specs) else {
                 return Ok(false);
             };
             self.state.periodic_slab.insert(fresh)
         };
-        slab.append_computed(runs, computed, has_continuation);
+        slab.append_computed(install.runs, install.computed, install.has_continuation);
         context.record_window_metrics(0, None, 0)?;
         self.install_context_identity(context);
-        self.state.accumulator_bytes = next_bytes;
+        self.state.accumulator_bytes = install.next_bytes;
         Ok(true)
     }
 
@@ -1286,12 +1296,14 @@ impl WindowAggregateOperator {
             return Ok(false);
         };
         self.install_slab_computed(
-            header.groups,
-            &header.agg_specs,
-            &runs,
-            &computed,
-            has_continuation,
-            next_bytes,
+            SlabInstall {
+                groups: header.groups,
+                agg_specs: &header.agg_specs,
+                runs: &runs,
+                computed: &computed,
+                has_continuation,
+                next_bytes,
+            },
             context,
         )
     }

@@ -657,7 +657,11 @@ fn apply_side_control(state: &mut Side, control: &SideControl) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RestoreTracker {
+    expected: BTreeSet<String>,
+    seen_runs: BTreeSet<RunId>,
+}
+
 fn restore_side_state(
     side: usize,
     state: &mut Side,
@@ -665,8 +669,7 @@ fn restore_side_state(
     control: &SideControl,
     combine_expiration: bool,
     segments: &BTreeMap<String, StateSegment>,
-    expected: &mut BTreeSet<String>,
-    seen_runs: &mut BTreeSet<RunId>,
+    tracker: &mut RestoreTracker,
 ) -> Result<()> {
     let prefix = if side == 0 { "left" } else { "right" };
     let allow_witnesses = side == 0 && spec.join_type != super::StreamJoinType::Inner;
@@ -674,11 +677,17 @@ fn restore_side_state(
         state,
         prefix,
         segments,
-        expected,
+        &mut tracker.expected,
         allow_witnesses,
         combine_expiration,
     )?;
-    restore_side_runs(state, prefix, segments, expected, seen_runs)?;
+    restore_side_runs(
+        state,
+        prefix,
+        segments,
+        &mut tracker.expected,
+        &mut tracker.seen_runs,
+    )?;
     apply_side_control(state, control)
 }
 
@@ -728,6 +737,13 @@ fn decode_control_and_keys(
     Ok(control)
 }
 
+fn map_restore_error(error: CalcFlowError) -> CalcFlowError {
+    match error {
+        CalcFlowError::InvalidArgument { .. } => page_error(error.to_string()),
+        other => other,
+    }
+}
+
 pub(super) fn restore(
     name: &str,
     spec: &super::super::StreamJoinSpec,
@@ -739,8 +755,10 @@ pub(super) fn restore(
         .iter()
         .any(|name| segments.contains_key(*name));
     let combine_expiration = combined_index_layout(control.version, packed, spec.join_type)?;
-    let mut expected = BTreeSet::from(["control".to_owned(), "keys".to_owned()]);
-    let mut seen_runs = BTreeSet::new();
+    let mut tracker = RestoreTracker {
+        expected: BTreeSet::from(["control".to_owned(), "keys".to_owned()]),
+        seen_runs: BTreeSet::new(),
+    };
     let mut sides = [Side::empty(), Side::empty()];
     for (side, state) in sides.iter_mut().enumerate() {
         restore_side_state(
@@ -750,11 +768,10 @@ pub(super) fn restore(
             &control.sides[side],
             combine_expiration,
             segments,
-            &mut expected,
-            &mut seen_runs,
+            &mut tracker,
         )?;
     }
-    validate_restored_coverage(segments, &expected, &sides, keys.len())?;
+    validate_restored_coverage(segments, &tracker.expected, &sides, keys.len())?;
     RunState::restore(RunStateSnapshot {
         name: name.into(),
         limits: spec.limits,
@@ -764,10 +781,7 @@ pub(super) fn restore(
         next_output: control.next_output,
         match_limit_failures: control.match_limit_failures,
     })
-    .map_err(|error| match error {
-        CalcFlowError::InvalidArgument { .. } => page_error(error.to_string()),
-        other => other,
-    })
+    .map_err(map_restore_error)
 }
 
 fn combined_index_layout(

@@ -1049,6 +1049,12 @@ fn eval_count_chunk(
     Some(out)
 }
 
+struct SlotLaneWindow<'a> {
+    run: SlabRun,
+    slots: &'a [usize],
+    slot_range: Range<usize>,
+}
+
 pub(super) fn eval_columns_slot_lane(
     record: &RecordBatch,
     specs: &[(usize, SlabColKind)],
@@ -1061,16 +1067,12 @@ pub(super) fn eval_columns_slot_lane(
     let mut columns = Vec::with_capacity(specs.len());
     for (idx, &(col_index, kind)) in specs.iter().enumerate() {
         let seed = first_seed.map(|seeds| &seeds[idx]);
-        let Some(col) = eval_one_column_slot_lane(
-            record,
-            col_index,
-            kind,
+        let window = SlotLaneWindow {
             run,
             slots,
-            slot_range.clone(),
-            seed,
-            check,
-        )?
+            slot_range: slot_range.clone(),
+        };
+        let Some(col) = eval_one_column_slot_lane(record, col_index, kind, window, seed, check)?
         else {
             return Ok(None);
         };
@@ -1079,14 +1081,11 @@ pub(super) fn eval_columns_slot_lane(
     Ok(Some(columns))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_one_column_slot_lane(
     record: &RecordBatch,
     col_index: usize,
     kind: SlabColKind,
-    run: SlabRun,
-    slots: &[usize],
-    slot_range: Range<usize>,
+    window: SlotLaneWindow<'_>,
     seed: Option<&SlabColumnState>,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Option<SlabColumnState>> {
@@ -1099,10 +1098,16 @@ fn eval_one_column_slot_lane(
                 .expect("validated Float64 slab column")
                 .values();
             let seed = seed.map(SlabColumnState::as_float);
-            Ok(
-                eval_float_slot_lane(fkind, values, run, slots, slot_range, seed, check)?
-                    .map(SlabColumnState::Float),
-            )
+            Ok(eval_float_slot_lane(
+                fkind,
+                values,
+                window.run,
+                window.slots,
+                window.slot_range,
+                seed,
+                check,
+            )?
+            .map(SlabColumnState::Float))
         }
         SlabColKind::Int(ikind) => {
             let values = record
@@ -1112,14 +1117,23 @@ fn eval_one_column_slot_lane(
                 .expect("validated Int64 slab column")
                 .values();
             let seed = seed.map(SlabColumnState::as_int);
-            Ok(
-                eval_int_slot_lane(ikind, values, run, slots, slot_range, seed, check)?
-                    .map(SlabColumnState::Int),
-            )
+            Ok(eval_int_slot_lane(
+                ikind,
+                values,
+                window.run,
+                window.slots,
+                window.slot_range,
+                seed,
+                check,
+            )?
+            .map(SlabColumnState::Int))
         }
         SlabColKind::Count => {
             let seed = seed.map(SlabColumnState::as_count);
-            Ok(eval_count_slot_lane(run, slots, slot_range, seed).map(SlabColumnState::Count))
+            Ok(
+                eval_count_slot_lane(window.run, window.slots, window.slot_range, seed)
+                    .map(SlabColumnState::Count),
+            )
         }
     }
 }
