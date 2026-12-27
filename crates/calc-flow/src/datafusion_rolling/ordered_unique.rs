@@ -323,7 +323,9 @@ fn unique_order_cols(
     ))
 }
 
-fn parse_unique_window(window: &Window, scan_schema: &DFSchema) -> Option<(OrderedColumns, usize)> {
+fn unique_count_params(
+    window: &Window,
+) -> Option<&datafusion::logical_expr::expr::WindowFunctionParams> {
     let [one] = window.window_expr.as_slice() else {
         return None;
     };
@@ -332,20 +334,35 @@ fn parse_unique_window(window: &Window, scan_schema: &DFSchema) -> Option<(Order
         return None;
     };
     udf.inner().downcast_ref::<CountAggregate>()?;
-    let rows = unique_window_rows(&func.params)?;
-    let ([Expr::Column(key)], [Expr::Column(value)]) = (
-        func.params.partition_by.as_slice(),
-        func.params.args.as_slice(),
-    ) else {
+    Some(&func.params)
+}
+
+fn unique_key_and_value(
+    params: &datafusion::logical_expr::expr::WindowFunctionParams,
+    scan_schema: &DFSchema,
+) -> Option<(usize, usize)> {
+    let ([Expr::Column(key)], [Expr::Column(value)]) =
+        (params.partition_by.as_slice(), params.args.as_slice())
+    else {
         return None;
     };
-    let (time, sequence) = unique_order_cols(&func.params, scan_schema)?;
+    Some((
+        scan_schema.index_of_column(key).ok()?,
+        scan_schema.index_of_column(value).ok()?,
+    ))
+}
+
+fn parse_unique_window(window: &Window, scan_schema: &DFSchema) -> Option<(OrderedColumns, usize)> {
+    let params = unique_count_params(window)?;
+    let rows = unique_window_rows(params)?;
+    let (key, value) = unique_key_and_value(params, scan_schema)?;
+    let (time, sequence) = unique_order_cols(params, scan_schema)?;
     Some((
         OrderedColumns {
-            key: scan_schema.index_of_column(key).ok()?,
+            key,
             time,
             sequence,
-            value: scan_schema.index_of_column(value).ok()?,
+            value,
         },
         rows,
     ))

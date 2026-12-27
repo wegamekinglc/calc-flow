@@ -259,17 +259,16 @@ fn parse_numeric_agg(
     None
 }
 
-fn parse_agg_expr(expr: &Expr, proj: Option<&[usize]>, schema: &Schema) -> Option<AggOp> {
-    let Expr::AggregateFunction(func) = unwrap_alias(expr) else {
-        return None;
-    };
-    let p = &func.params;
-    if p.filter.is_some() || p.distinct || !p.order_by.is_empty() || p.null_treatment.is_some() {
-        return None;
-    }
-    let [arg] = p.args.as_slice() else {
-        return None;
-    };
+fn is_plain_agg_params(p: &datafusion::logical_expr::expr::AggregateFunctionParams) -> bool {
+    p.filter.is_none() && !p.distinct && p.order_by.is_empty() && p.null_treatment.is_none()
+}
+
+fn dispatch_agg_expr(
+    func: &AggregateFunction,
+    arg: &Expr,
+    proj: Option<&[usize]>,
+    schema: &Schema,
+) -> Option<AggOp> {
     let inner = func.func.inner();
     if inner.downcast_ref::<CountAggregate>().is_some() {
         return parse_count_arg(arg, proj, schema);
@@ -278,6 +277,19 @@ fn parse_agg_expr(expr: &Expr, proj: Option<&[usize]>, schema: &Schema) -> Optio
         return parse_avg_arg(arg, proj, schema);
     }
     parse_numeric_agg(func, arg, proj, schema)
+}
+
+fn parse_agg_expr(expr: &Expr, proj: Option<&[usize]>, schema: &Schema) -> Option<AggOp> {
+    let Expr::AggregateFunction(func) = unwrap_alias(expr) else {
+        return None;
+    };
+    if !is_plain_agg_params(&func.params) {
+        return None;
+    }
+    let [arg] = func.params.args.as_slice() else {
+        return None;
+    };
+    dispatch_agg_expr(func, arg, proj, schema)
 }
 
 fn project_sources(
@@ -567,15 +579,23 @@ fn merge_chunk_keys(
 
 enum AggState {
     Count(Vec<i64>),
-    SumF64(Vec<(f64, bool)>),
-    SumI64(Vec<(i64, bool)>),
+    SumF64 {
+        acc: Vec<(f64, bool)>,
+        col: usize,
+    },
+    SumI64 {
+        acc: Vec<(i64, bool)>,
+        col: usize,
+    },
     ExtF64 {
         vals: Vec<Option<f64>>,
         is_max: bool,
+        col: usize,
     },
     ExtI64 {
         vals: Vec<Option<i64>>,
         is_max: bool,
+        col: usize,
     },
     Avg(Vec<(f64, u64)>),
 }
@@ -584,15 +604,23 @@ impl AggState {
     fn new(op: AggOp, groups: usize) -> Self {
         match op {
             AggOp::CountAll | AggOp::CountCol(_) => Self::Count(vec![0; groups]),
-            AggOp::SumF64(_) => Self::SumF64(vec![(0.0, false); groups]),
-            AggOp::SumI64(_) => Self::SumI64(vec![(0, false); groups]),
-            AggOp::MinF64(_) | AggOp::MaxF64(_) => Self::ExtF64 {
+            AggOp::SumF64(col) => Self::SumF64 {
+                acc: vec![(0.0, false); groups],
+                col,
+            },
+            AggOp::SumI64(col) => Self::SumI64 {
+                acc: vec![(0, false); groups],
+                col,
+            },
+            AggOp::MinF64(col) | AggOp::MaxF64(col) => Self::ExtF64 {
                 vals: vec![None; groups],
                 is_max: matches!(op, AggOp::MaxF64(_)),
+                col,
             },
-            AggOp::MinI64(_) | AggOp::MaxI64(_) => Self::ExtI64 {
+            AggOp::MinI64(col) | AggOp::MaxI64(col) => Self::ExtI64 {
                 vals: vec![None; groups],
                 is_max: matches!(op, AggOp::MaxI64(_)),
+                col,
             },
             AggOp::AvgF64(_) | AggOp::AvgI64(_) => Self::Avg(vec![(0.0, 0); groups]),
         }
@@ -601,29 +629,13 @@ impl AggState {
     fn update(&mut self, op: AggOp, batch: &RecordBatch, ids: &[u16]) {
         match self {
             Self::Count(counts) => update_count(counts, op, batch, ids),
-            Self::SumF64(acc) => {
-                let AggOp::SumF64(col) = op else {
-                    unreachable!()
-                };
-                update_sum_f64(acc, batch.column(col).as_ref(), ids);
+            Self::SumF64 { acc, col } => update_sum_f64(acc, batch.column(*col).as_ref(), ids),
+            Self::SumI64 { acc, col } => update_sum_i64(acc, batch.column(*col).as_ref(), ids),
+            Self::ExtF64 { vals, is_max, col } => {
+                update_ext_f64(vals, batch.column(*col).as_ref(), ids, *is_max);
             }
-            Self::SumI64(acc) => {
-                let AggOp::SumI64(col) = op else {
-                    unreachable!()
-                };
-                update_sum_i64(acc, batch.column(col).as_ref(), ids);
-            }
-            Self::ExtF64 { vals, is_max } => {
-                let (AggOp::MinF64(col) | AggOp::MaxF64(col)) = op else {
-                    unreachable!()
-                };
-                update_ext_f64(vals, batch.column(col).as_ref(), ids, *is_max);
-            }
-            Self::ExtI64 { vals, is_max } => {
-                let (AggOp::MinI64(col) | AggOp::MaxI64(col)) = op else {
-                    unreachable!()
-                };
-                update_ext_i64(vals, batch.column(col).as_ref(), ids, *is_max);
+            Self::ExtI64 { vals, is_max, col } => {
+                update_ext_i64(vals, batch.column(*col).as_ref(), ids, *is_max);
             }
             Self::Avg(acc) => update_avg(acc, op, batch, ids),
         }
@@ -632,12 +644,26 @@ impl AggState {
     fn merge_from(&mut self, other: &Self, remap: &[u16]) {
         match (self, other) {
             (Self::Count(dst), Self::Count(src)) => merge_counts(dst, src, remap),
-            (Self::SumF64(dst), Self::SumF64(src)) => merge_sum_f64(dst, src, remap),
-            (Self::SumI64(dst), Self::SumI64(src)) => merge_sum_i64(dst, src, remap),
-            (Self::ExtF64 { vals: dst, is_max }, Self::ExtF64 { vals: src, .. }) => {
+            (Self::SumF64 { acc: dst, .. }, Self::SumF64 { acc: src, .. }) => {
+                merge_sum_f64(dst, src, remap);
+            }
+            (Self::SumI64 { acc: dst, .. }, Self::SumI64 { acc: src, .. }) => {
+                merge_sum_i64(dst, src, remap);
+            }
+            (
+                Self::ExtF64 {
+                    vals: dst, is_max, ..
+                },
+                Self::ExtF64 { vals: src, .. },
+            ) => {
                 merge_ext_f64(dst, src, remap, *is_max);
             }
-            (Self::ExtI64 { vals: dst, is_max }, Self::ExtI64 { vals: src, .. }) => {
+            (
+                Self::ExtI64 {
+                    vals: dst, is_max, ..
+                },
+                Self::ExtI64 { vals: src, .. },
+            ) => {
                 merge_ext_i64(dst, src, remap, *is_max);
             }
             (Self::Avg(dst), Self::Avg(src)) => merge_avg(dst, src, remap),
@@ -652,13 +678,13 @@ impl AggState {
     fn finish(self) -> ArrayRef {
         match self {
             Self::Count(v) => Arc::new(Int64Array::from_iter_values(v)),
-            Self::SumF64(v) => Arc::new(
-                v.into_iter()
+            Self::SumF64 { acc, .. } => Arc::new(
+                acc.into_iter()
                     .map(|(s, ok)| ok.then_some(s))
                     .collect::<Float64Array>(),
             ),
-            Self::SumI64(v) => Arc::new(
-                v.into_iter()
+            Self::SumI64 { acc, .. } => Arc::new(
+                acc.into_iter()
                     .map(|(s, ok)| ok.then_some(s))
                     .collect::<Int64Array>(),
             ),

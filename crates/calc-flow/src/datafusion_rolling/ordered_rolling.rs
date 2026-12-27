@@ -173,6 +173,21 @@ fn parse_one_window(expr: &Expr, scan_schema: &DFSchema) -> Option<(OrderedColum
     ))
 }
 
+fn same_order_cols(a: OrderedColumns, b: OrderedColumns) -> bool {
+    a.key == b.key && a.time == b.time && a.sequence == b.sequence
+}
+
+fn merge_value_col(primary: &mut usize, extras: &mut Vec<usize>, next_val: usize) {
+    if next_val == usize::MAX {
+        return;
+    }
+    if *primary == usize::MAX {
+        *primary = next_val;
+    } else if *primary != next_val && !extras.contains(&next_val) {
+        extras.push(next_val);
+    }
+}
+
 fn record_value_col(
     base: &mut Option<OrderedColumns>,
     extras: &mut Vec<usize>,
@@ -182,18 +197,10 @@ fn record_value_col(
         *base = Some(next);
         return true;
     };
-    if existing.key != next.key || existing.time != next.time || existing.sequence != next.sequence
-    {
+    if !same_order_cols(*existing, next) {
         return false;
     }
-    if next.value == usize::MAX {
-        return true;
-    }
-    if existing.value == usize::MAX {
-        existing.value = next.value;
-    } else if existing.value != next.value && !extras.contains(&next.value) {
-        extras.push(next.value);
-    }
+    merge_value_col(&mut existing.value, extras, next.value);
     true
 }
 

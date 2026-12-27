@@ -109,22 +109,27 @@ fn arg_order_cols(
     ))
 }
 
-fn resolve_arg_columns(
-    schema: &datafusion::common::DFSchema,
-    params: &datafusion::logical_expr::expr::WindowFunctionParams,
-    input_col: &datafusion::common::Column,
-) -> Option<(OrderedColumns, usize)> {
+fn arg_window_rows(params: &datafusion::logical_expr::expr::WindowFunctionParams) -> Option<usize> {
     if params.window_frame.units != WindowFrameUnits::Rows
         || !matches!(params.window_frame.end_bound, WindowFrameBound::CurrentRow)
     {
         return None;
     }
     let window = usize::try_from(bounded_preceding_rows(&params.window_frame.start_bound)?).ok()?;
+    (1..=MAX_ARG_WINDOW).contains(&window).then_some(window)
+}
+
+fn resolve_arg_columns(
+    schema: &datafusion::common::DFSchema,
+    params: &datafusion::logical_expr::expr::WindowFunctionParams,
+    input_col: &datafusion::common::Column,
+) -> Option<(OrderedColumns, usize)> {
+    let window = arg_window_rows(params)?;
     let [Expr::Column(key)] = params.partition_by.as_slice() else {
         return None;
     };
     let (time, sequence) = arg_order_cols(schema, params)?;
-    (1..=MAX_ARG_WINDOW).contains(&window).then_some((
+    Some((
         OrderedColumns {
             key: schema.index_of_column(key).ok()?,
             time,
