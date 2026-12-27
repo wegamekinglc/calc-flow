@@ -570,7 +570,7 @@ async fn test_keyed_sum_parallel_is_reachable_on_large_batches_without_test_hook
     use crate::runtime::streaming::morsel_pool::JobMorselOwner;
 
     let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
-    let rows = 20_000_usize;
+    let rows = 131_072_usize;
     let data = RecordBatch::try_from_iter(vec![
         (
             "k",

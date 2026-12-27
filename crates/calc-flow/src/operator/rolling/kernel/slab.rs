@@ -3,6 +3,8 @@
 mod indicator;
 mod periodic;
 
+pub(in crate::operator::rolling) use periodic::PERIODIC_MIN_PARALLEL_ROWS;
+
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use datafusion::arrow::array::{

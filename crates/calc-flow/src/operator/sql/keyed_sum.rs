@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-const DEFAULT_PARALLEL_MIN_ROWS: usize = 16_384;
+const DEFAULT_PARALLEL_MIN_ROWS: usize = 131_072;
 
 #[derive(Clone)]
 pub(super) struct KeyedSum {
@@ -422,7 +422,7 @@ impl Transaction {
         #[cfg(feature = "benchmark-internals")]
         let apply_started = Instant::now();
         let result = if Self::can_run_parallel(&prepared, context) {
-            self.apply_parallel(&prepared, values, selection, filter, context)
+            self.apply_parallel(prepared, values, selection, filter, context)
                 .await
         } else {
             let input = SumInput::new(values)?;
@@ -435,6 +435,19 @@ impl Transaction {
         result
     }
 
+    fn acquire_undo_range(&mut self, start: usize) -> Result<()> {
+        if start >= self.undo.len() {
+            return Ok(());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for index in start..self.undo.len() {
+            let group = self.undo[index].0;
+            guard.keys.acquire(group)?;
+            self.leased.push(group);
+        }
+        Ok(())
+    }
+
     fn apply_serial(
         &mut self,
         prepared: &PreparedApply,
@@ -442,69 +455,62 @@ impl Transaction {
         selection: Option<&BooleanArray>,
         filter: Option<&BooleanArray>,
     ) -> Result<()> {
-        let partitions = prepared.slots.len();
-        let mut guards: Vec<MutexGuard<'_, PartitionSlot>> = prepared
-            .slots
-            .iter()
-            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect();
-        for (row, group) in prepared.groups.iter().copied().enumerate() {
-            let owner = group.index() % partitions;
-            apply_row_serial(
-                &self.state,
-                RowContext {
-                    generation: self.generation,
-                    old_groups: self.old_groups,
-                    partitions,
-                    kind: prepared.kind,
+        let meta = SerialMeta {
+            generation: self.generation,
+            old_groups: self.old_groups,
+            partitions: prepared.slots.len(),
+            kind: prepared.kind,
+        };
+        let undo_start = self.undo.len();
+        {
+            let mut guards: Vec<MutexGuard<'_, PartitionSlot>> = prepared
+                .slots
+                .iter()
+                .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
+                .collect();
+            let mut undo = SerialTouchBuf {
+                affected: &mut self.affected,
+                undo: &mut self.undo,
+                reservation: &self.undo_reservation,
+            };
+            if is_dense_serial(prepared, input, selection, filter) {
+                apply_serial_dense(meta, &prepared.groups, input, &mut guards, &mut undo)?;
+            } else {
+                apply_serial_general(
+                    meta,
+                    prepared,
                     input,
-                    selection,
-                    filter,
-                    row,
-                    group,
-                    #[cfg(test)]
-                    panic_group: prepared.panic_group,
-                },
-                &mut guards[owner],
-                &mut TouchUndo {
-                    affected: &mut self.affected,
-                    undo: &mut self.undo,
-                    leased: &mut self.leased,
-                    reservation: &self.undo_reservation,
-                },
-            )?;
+                    (selection, filter),
+                    &mut guards,
+                    &mut undo,
+                )?;
+            }
         }
-        Ok(())
+        self.acquire_undo_range(undo_start)
     }
 
     async fn apply_parallel(
         &mut self,
-        prepared: &PreparedApply,
+        prepared: PreparedApply,
         values: &ArrayRef,
         selection: Option<&BooleanArray>,
         filter: Option<&BooleanArray>,
         context: &StreamOperatorContext<'_>,
     ) -> Result<()> {
         let partition_count = prepared.slots.len();
-        let mut per_partition: Vec<Vec<(usize, GroupId)>> =
-            (0..partition_count).map(|_| Vec::new()).collect();
-        for (row, group) in prepared.groups.iter().copied().enumerate() {
-            per_partition[group.index() % partition_count].push((row, group));
-        }
+        let total_rows = prepared.groups.len();
+        let groups = Arc::new(prepared.groups);
         let runner = ManagedMorselRunner::new(context.job(), Some(partition_count))?;
         let op_id = context.operator_id();
         let task_id = context.task_id();
+        let per_worker_rows = total_rows.div_ceil(partition_count);
         let mut futures = Vec::with_capacity(partition_count);
-        for (partition, rows) in per_partition.into_iter().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
-            let row_count = rows.len();
+        for partition in 0..partition_count {
             let work = ParallelPartitionWork {
                 partition,
                 partitions: partition_count,
                 slots: Arc::clone(&prepared.slots),
-                rows,
+                groups: Arc::clone(&groups),
                 values: Arc::clone(values),
                 selection: selection.cloned(),
                 filter: filter.cloned(),
@@ -518,8 +524,8 @@ impl Transaction {
                 worker_ids: Arc::clone(&prepared.worker_ids),
             };
             let cost = MorselCost {
-                rows: row_count,
-                scratch_bytes: row_count * size_of::<(usize, GroupId)>(),
+                rows: per_worker_rows,
+                scratch_bytes: 0,
                 output_bytes: 0,
             };
             let morsel = ManagedMorsel::new(work, cost, run_partition_morsel);
@@ -725,6 +731,8 @@ impl Transaction {
         mut visit: impl FnMut(&KeyedSumState, GroupId, Option<SumValue>, SumValue) -> Result<()>,
     ) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let locked = state.sums.lock_all();
+        let null = state.sums.null();
         let existing = self
             .undo
             .iter()
@@ -735,7 +743,7 @@ impl Transaction {
                 check()?;
             }
             let (group, previous) = item?;
-            let current = state.sums.value(group);
+            let current = locked.value(group, null);
             if previous != Some(current) {
                 visit(&state, group, previous, current)?;
             }
@@ -745,9 +753,11 @@ impl Transaction {
 
     pub(super) fn dirty_output_chunks(&self) -> std::collections::BTreeSet<usize> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let locked = state.sums.lock_all();
+        let null = state.sums.null();
         let mut chunks = std::collections::BTreeSet::new();
         for (group, previous) in &self.undo {
-            if state.sums.value(*group) != *previous {
+            if locked.value(*group, null) != *previous {
                 chunks.insert(group.index() / CHUNK_ROWS);
             }
         }
@@ -800,61 +810,58 @@ impl Transaction {
             (groups, Arc::clone(&guard.sums.slots), guard.sums.kind)
         };
         let partitions = slots.len();
-        let mut guards: Vec<MutexGuard<'_, PartitionSlot>> = slots
-            .iter()
-            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect();
-        for (row, group) in groups.into_iter().enumerate() {
-            let owner = group.index() % partitions;
-            Self::restore_row(
-                &state,
-                RowContext {
-                    generation: self.generation,
-                    old_groups: self.old_groups,
-                    partitions,
-                    kind,
-                    input: &input,
-                    selection: None,
-                    filter: None,
-                    row,
-                    group,
-                    #[cfg(test)]
-                    panic_group: None,
-                },
-                replace,
-                seen,
-                &mut guards[owner],
-                &mut TouchUndo {
-                    affected: &mut self.affected,
-                    undo: &mut self.undo,
-                    leased: &mut self.leased,
-                    reservation: &self.undo_reservation,
-                },
-            )?;
+        let meta = SerialMeta {
+            generation: self.generation,
+            old_groups: self.old_groups,
+            partitions,
+            kind,
+        };
+        let undo_start = self.undo.len();
+        {
+            let mut guards: Vec<MutexGuard<'_, PartitionSlot>> = slots
+                .iter()
+                .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
+                .collect();
+            let mut undo = SerialTouchBuf {
+                affected: &mut self.affected,
+                undo: &mut self.undo,
+                reservation: &self.undo_reservation,
+            };
+            for (row, group) in groups.into_iter().enumerate() {
+                let owner = group.index() % partitions;
+                Self::restore_row(
+                    meta,
+                    (row, group),
+                    &input,
+                    replace,
+                    seen,
+                    &mut guards[owner],
+                    &mut undo,
+                )?;
+            }
         }
-        Ok(())
+        self.acquire_undo_range(undo_start)
     }
 
     fn restore_row(
-        state: &Arc<Mutex<KeyedSumState>>,
-        context: RowContext<'_>,
+        meta: SerialMeta,
+        entry: (usize, GroupId),
+        input: &SumInput<'_>,
         replace: bool,
         seen: &mut std::collections::BTreeSet<GroupId>,
         slot: &mut PartitionSlot,
-        undo: &mut TouchUndo<'_>,
+        undo: &mut SerialTouchBuf<'_>,
     ) -> Result<()> {
-        let group = context.group;
-        if !seen.insert(group) || (group.index() < context.old_groups && !replace) {
+        let (row, group) = entry;
+        if !seen.insert(group) || (group.index() < meta.old_groups && !replace) {
             return Err(super::df_error(
                 "keyed SUM",
                 "native state contains duplicate keys",
             ));
         }
-        touch_serial(state, &context, slot, undo)?;
-        slot.values[group.index() / context.partitions] = context
-            .input
-            .value(context.row)
-            .unwrap_or_else(|| null_value(context.kind));
+        touch_group_unlocked(meta, group, slot, undo)?;
+        slot.values[group.index() / meta.partitions] =
+            input.value(row).unwrap_or_else(|| null_value(meta.kind));
         Ok(())
     }
 
@@ -882,11 +889,124 @@ impl Transaction {
     }
 }
 
-struct TouchUndo<'a> {
+#[derive(Clone, Copy)]
+struct SerialMeta {
+    generation: u64,
+    old_groups: usize,
+    partitions: usize,
+    kind: SumKind,
+}
+
+struct SerialTouchBuf<'a> {
     affected: &'a mut Vec<GroupId>,
     undo: &'a mut Vec<(GroupId, SumValue)>,
-    leased: &'a mut Vec<GroupId>,
     reservation: &'a MemoryReservation,
+}
+
+fn is_dense_serial(
+    prepared: &PreparedApply,
+    input: &SumInput<'_>,
+    selection: Option<&BooleanArray>,
+    filter: Option<&BooleanArray>,
+) -> bool {
+    #[cfg(test)]
+    if prepared.panic_group.is_some() {
+        return false;
+    }
+    #[cfg(not(test))]
+    let _ = prepared;
+    selection.is_none() && filter.is_none() && input.null_count() == 0
+}
+
+fn apply_serial_dense(
+    meta: SerialMeta,
+    groups: &[GroupId],
+    input: &SumInput<'_>,
+    guards: &mut [MutexGuard<'_, PartitionSlot>],
+    undo: &mut SerialTouchBuf<'_>,
+) -> Result<()> {
+    match input {
+        SumInput::Int64(arr) => {
+            apply_serial_dense_i64(meta, groups, arr.values().as_ref(), guards, undo)
+        }
+        SumInput::UInt64(arr) => {
+            apply_serial_dense_u64(meta, groups, arr.values().as_ref(), guards, undo)
+        }
+    }
+}
+
+fn apply_serial_dense_i64(
+    meta: SerialMeta,
+    groups: &[GroupId],
+    values: &[i64],
+    guards: &mut [MutexGuard<'_, PartitionSlot>],
+    undo: &mut SerialTouchBuf<'_>,
+) -> Result<()> {
+    for (&group, &value) in groups.iter().zip(values) {
+        let slot = &mut guards[group.index() % meta.partitions];
+        let local = group.index() / meta.partitions;
+        if slot.marks[local] != meta.generation {
+            touch_group_unlocked(meta, group, slot, undo)?;
+        }
+        let SumValue::Int64(current) = &mut slot.values[local] else {
+            unreachable!("typed SUM state and input were compiled together");
+        };
+        *current = Some(current.unwrap_or(0).wrapping_add(value));
+    }
+    Ok(())
+}
+
+fn apply_serial_dense_u64(
+    meta: SerialMeta,
+    groups: &[GroupId],
+    values: &[u64],
+    guards: &mut [MutexGuard<'_, PartitionSlot>],
+    undo: &mut SerialTouchBuf<'_>,
+) -> Result<()> {
+    for (&group, &value) in groups.iter().zip(values) {
+        let slot = &mut guards[group.index() % meta.partitions];
+        let local = group.index() / meta.partitions;
+        if slot.marks[local] != meta.generation {
+            touch_group_unlocked(meta, group, slot, undo)?;
+        }
+        let SumValue::UInt64(current) = &mut slot.values[local] else {
+            unreachable!("typed SUM state and input were compiled together");
+        };
+        *current = Some(current.unwrap_or(0).wrapping_add(value));
+    }
+    Ok(())
+}
+
+fn apply_serial_general(
+    meta: SerialMeta,
+    prepared: &PreparedApply,
+    input: &SumInput<'_>,
+    masks: (Option<&BooleanArray>, Option<&BooleanArray>),
+    guards: &mut [MutexGuard<'_, PartitionSlot>],
+    undo: &mut SerialTouchBuf<'_>,
+) -> Result<()> {
+    let (selection, filter) = masks;
+    for (row, group) in prepared.groups.iter().copied().enumerate() {
+        let owner = group.index() % meta.partitions;
+        apply_row_serial(
+            RowContext {
+                generation: meta.generation,
+                old_groups: meta.old_groups,
+                partitions: meta.partitions,
+                kind: meta.kind,
+                input,
+                selection,
+                filter,
+                row,
+                group,
+                #[cfg(test)]
+                panic_group: prepared.panic_group,
+            },
+            &mut guards[owner],
+            undo,
+        )?;
+    }
+    Ok(())
 }
 
 fn grow(state: &mut KeyedSumState) -> Result<()> {
@@ -923,7 +1043,7 @@ struct ParallelPartitionWork {
     partition: usize,
     partitions: usize,
     slots: Arc<Vec<Mutex<PartitionSlot>>>,
-    rows: Vec<(usize, GroupId)>,
+    groups: Arc<Vec<GroupId>>,
     values: ArrayRef,
     selection: Option<BooleanArray>,
     filter: Option<BooleanArray>,
@@ -967,7 +1087,12 @@ fn run_partition_morsel(
         .unwrap_or_else(PoisonError::into_inner);
     let mut affected = Vec::new();
     let mut undo = Vec::new();
-    let result = apply_partition_rows(&work, &input, &mut slot, lease, &mut affected, &mut undo);
+    let result = match catch_unwind(AssertUnwindSafe(|| {
+        apply_partition_rows(&work, &input, &mut slot, lease, &mut affected, &mut undo)
+    })) {
+        Ok(res) => res,
+        Err(payload) => Err(panic_error(payload.as_ref())),
+    };
     Ok(ParallelOutcome {
         partition: work.partition,
         affected,
@@ -975,6 +1100,14 @@ fn run_partition_morsel(
         reservation: work.reservation,
         result,
     })
+}
+
+fn is_dense_worker(work: &ParallelPartitionWork, input: &SumInput<'_>) -> bool {
+    #[cfg(test)]
+    if work.panic_group.is_some() {
+        return false;
+    }
+    work.selection.is_none() && work.filter.is_none() && input.null_count() == 0
 }
 
 fn apply_partition_rows(
@@ -985,36 +1118,127 @@ fn apply_partition_rows(
     affected: &mut Vec<GroupId>,
     undo: &mut Vec<(GroupId, SumValue)>,
 ) -> Result<()> {
-    for (idx, &(row, group)) in work.rows.iter().enumerate() {
-        if idx.is_multiple_of(1024) {
+    if is_dense_worker(work, input) {
+        return match input {
+            SumInput::Int64(arr) => apply_partition_dense_i64(
+                work,
+                arr.values().as_ref(),
+                slot,
+                lease,
+                (affected, undo),
+            ),
+            SumInput::UInt64(arr) => apply_partition_dense_u64(
+                work,
+                arr.values().as_ref(),
+                slot,
+                lease,
+                (affected, undo),
+            ),
+        };
+    }
+    apply_partition_general(work, input, slot, lease, (affected, undo))
+}
+
+fn apply_partition_dense_i64(
+    work: &ParallelPartitionWork,
+    values: &[i64],
+    slot: &mut PartitionSlot,
+    lease: &MorselLease,
+    logs: (&mut Vec<GroupId>, &mut Vec<(GroupId, SumValue)>),
+) -> Result<()> {
+    let (affected, undo) = logs;
+    let meta = SerialMeta {
+        generation: work.generation,
+        old_groups: work.old_groups,
+        partitions: work.partitions,
+        kind: work.kind,
+    };
+    for (row, (&group, &value)) in work.groups.iter().zip(values).enumerate() {
+        if row.is_multiple_of(4096) {
             lease.check()?;
         }
-        let attempt = catch_unwind(AssertUnwindSafe(|| {
-            apply_row_worker(
-                RowContext {
-                    generation: work.generation,
-                    old_groups: work.old_groups,
-                    partitions: work.partitions,
-                    kind: work.kind,
-                    input,
-                    selection: work.selection.as_ref(),
-                    filter: work.filter.as_ref(),
-                    row,
-                    group,
-                    #[cfg(test)]
-                    panic_group: work.panic_group,
-                },
-                slot,
-                &work.reservation,
-                affected,
-                undo,
-            )
-        }));
-        match attempt {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(payload) => return Err(panic_error(payload.as_ref())),
+        if group.index() % meta.partitions != work.partition {
+            continue;
         }
+        let local = group.index() / meta.partitions;
+        if slot.marks[local] != meta.generation {
+            touch_worker_group(meta, group, slot, &work.reservation, affected, undo)?;
+        }
+        let SumValue::Int64(current) = &mut slot.values[local] else {
+            unreachable!("typed SUM state and input were compiled together");
+        };
+        *current = Some(current.unwrap_or(0).wrapping_add(value));
+    }
+    Ok(())
+}
+
+fn apply_partition_dense_u64(
+    work: &ParallelPartitionWork,
+    values: &[u64],
+    slot: &mut PartitionSlot,
+    lease: &MorselLease,
+    logs: (&mut Vec<GroupId>, &mut Vec<(GroupId, SumValue)>),
+) -> Result<()> {
+    let (affected, undo) = logs;
+    let meta = SerialMeta {
+        generation: work.generation,
+        old_groups: work.old_groups,
+        partitions: work.partitions,
+        kind: work.kind,
+    };
+    for (row, (&group, &value)) in work.groups.iter().zip(values).enumerate() {
+        if row.is_multiple_of(4096) {
+            lease.check()?;
+        }
+        if group.index() % meta.partitions != work.partition {
+            continue;
+        }
+        let local = group.index() / meta.partitions;
+        if slot.marks[local] != meta.generation {
+            touch_worker_group(meta, group, slot, &work.reservation, affected, undo)?;
+        }
+        let SumValue::UInt64(current) = &mut slot.values[local] else {
+            unreachable!("typed SUM state and input were compiled together");
+        };
+        *current = Some(current.unwrap_or(0).wrapping_add(value));
+    }
+    Ok(())
+}
+
+fn apply_partition_general(
+    work: &ParallelPartitionWork,
+    input: &SumInput<'_>,
+    slot: &mut PartitionSlot,
+    lease: &MorselLease,
+    logs: (&mut Vec<GroupId>, &mut Vec<(GroupId, SumValue)>),
+) -> Result<()> {
+    let (affected, undo) = logs;
+    for (row, &group) in work.groups.iter().enumerate() {
+        if row.is_multiple_of(1024) {
+            lease.check()?;
+        }
+        if group.index() % work.partitions != work.partition {
+            continue;
+        }
+        apply_row_worker(
+            RowContext {
+                generation: work.generation,
+                old_groups: work.old_groups,
+                partitions: work.partitions,
+                kind: work.kind,
+                input,
+                selection: work.selection.as_ref(),
+                filter: work.filter.as_ref(),
+                row,
+                group,
+                #[cfg(test)]
+                panic_group: work.panic_group,
+            },
+            slot,
+            &work.reservation,
+            affected,
+            undo,
+        )?;
     }
     Ok(())
 }
@@ -1050,7 +1274,19 @@ fn apply_row_worker(
     {
         return Ok(());
     }
-    touch_worker(&context, slot, reservation, affected, undo)?;
+    touch_worker_group(
+        SerialMeta {
+            generation: context.generation,
+            old_groups: context.old_groups,
+            partitions: context.partitions,
+            kind: context.kind,
+        },
+        context.group,
+        slot,
+        reservation,
+        affected,
+        undo,
+    )?;
     if context
         .filter
         .is_some_and(|filter| !predicate::selected(filter, context.row))
@@ -1067,31 +1303,31 @@ fn apply_row_worker(
     Ok(())
 }
 
-fn touch_worker(
-    context: &RowContext<'_>,
+fn touch_worker_group(
+    meta: SerialMeta,
+    group: GroupId,
     slot: &mut PartitionSlot,
     reservation: &MemoryReservation,
     affected: &mut Vec<GroupId>,
     undo: &mut Vec<(GroupId, SumValue)>,
 ) -> Result<()> {
-    let group = context.group;
-    let local = group.index() / context.partitions;
-    if slot.marks[local] == context.generation {
+    let local = group.index() / meta.partitions;
+    if slot.marks[local] == meta.generation {
         return Ok(());
     }
-    let existing = usize::from(group.index() < context.old_groups);
+    let existing = usize::from(group.index() < meta.old_groups);
     let charge = size_of::<GroupId>() + existing * size_of::<(GroupId, SumValue)>();
     reservation
         .try_grow(charge)
         .map_err(|error| super::df_error("keyed SUM", error))?;
-    slot.marks[local] = context.generation;
+    slot.marks[local] = meta.generation;
     affected.push(group);
-    if group.index() < context.old_groups {
+    if group.index() < meta.old_groups {
         let previous = slot
             .values
             .get(local)
             .copied()
-            .unwrap_or_else(|| null_value(context.kind));
+            .unwrap_or_else(|| null_value(meta.kind));
         slot.pending_undo.push((group, previous));
         undo.push((group, previous));
     }
@@ -1099,10 +1335,9 @@ fn touch_worker(
 }
 
 fn apply_row_serial(
-    state: &Arc<Mutex<KeyedSumState>>,
     context: RowContext<'_>,
     slot: &mut PartitionSlot,
-    undo: &mut TouchUndo<'_>,
+    undo: &mut SerialTouchBuf<'_>,
 ) -> Result<()> {
     #[cfg(test)]
     assert!(
@@ -1115,7 +1350,17 @@ fn apply_row_serial(
     {
         return Ok(());
     }
-    touch_serial(state, &context, slot, undo)?;
+    touch_group_unlocked(
+        SerialMeta {
+            generation: context.generation,
+            old_groups: context.old_groups,
+            partitions: context.partitions,
+            kind: context.kind,
+        },
+        context.group,
+        slot,
+        undo,
+    )?;
     if context
         .filter
         .is_some_and(|filter| !predicate::selected(filter, context.row))
@@ -1132,36 +1377,29 @@ fn apply_row_serial(
     Ok(())
 }
 
-fn touch_serial(
-    state: &Arc<Mutex<KeyedSumState>>,
-    context: &RowContext<'_>,
+fn touch_group_unlocked(
+    meta: SerialMeta,
+    group: GroupId,
     slot: &mut PartitionSlot,
-    undo: &mut TouchUndo<'_>,
+    undo: &mut SerialTouchBuf<'_>,
 ) -> Result<()> {
-    let group = context.group;
-    let local = group.index() / context.partitions;
-    if slot.marks[local] == context.generation {
+    let local = group.index() / meta.partitions;
+    if slot.marks[local] == meta.generation {
         return Ok(());
     }
-    let existing = usize::from(group.index() < context.old_groups);
+    let existing = usize::from(group.index() < meta.old_groups);
     let charge = size_of::<GroupId>() + existing * size_of::<(GroupId, SumValue)>();
     undo.reservation
         .try_grow(charge)
         .map_err(|error| super::df_error("keyed SUM", error))?;
-    slot.marks[local] = context.generation;
+    slot.marks[local] = meta.generation;
     undo.affected.push(group);
-    if group.index() < context.old_groups {
+    if group.index() < meta.old_groups {
         let previous = slot
             .values
             .get(local)
             .copied()
-            .unwrap_or_else(|| null_value(context.kind));
-        state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys
-            .acquire(group)?;
-        undo.leased.push(group);
+            .unwrap_or_else(|| null_value(meta.kind));
         undo.undo.push((group, previous));
     }
     Ok(())
@@ -1315,6 +1553,13 @@ impl<'a> SumInput<'a> {
         }
     }
 
+    fn null_count(&self) -> usize {
+        match self {
+            Self::Int64(values) => values.null_count(),
+            Self::UInt64(values) => values.null_count(),
+        }
+    }
+
     fn value(&self, row: usize) -> Option<SumValue> {
         match self {
             Self::Int64(values) if values.is_valid(row) => {
@@ -1461,8 +1706,20 @@ impl PartitionedSums {
             .values[local] = value.unwrap_or(null);
     }
 
+    fn lock_all(&self) -> PartitionGuards<'_> {
+        PartitionGuards {
+            guards: self
+                .slots
+                .iter()
+                .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner))
+                .collect(),
+        }
+    }
+
     fn array(&self, groups: &[GroupId]) -> ArrayRef {
-        self.values_array(groups.iter().map(|&group| self.value(group)))
+        let locked = self.lock_all();
+        let null = self.null();
+        self.values_array(groups.iter().map(|&group| locked.value(group, null)))
     }
 
     fn values_array(&self, values: impl Iterator<Item = SumValue>) -> ArrayRef {
@@ -1491,6 +1748,23 @@ impl PartitionedSums {
             SumKind::Int64 => SumValue::Int64(None),
             SumKind::UInt64 => SumValue::UInt64(None),
         }
+    }
+}
+
+struct PartitionGuards<'a> {
+    guards: Vec<MutexGuard<'a, PartitionSlot>>,
+}
+
+impl PartitionGuards<'_> {
+    fn value(&self, group: GroupId, null: SumValue) -> SumValue {
+        let partitions = self.guards.len();
+        let owner = group.index() % partitions;
+        let local = group.index() / partitions;
+        self.guards[owner]
+            .values
+            .get(local)
+            .copied()
+            .unwrap_or(null)
     }
 }
 

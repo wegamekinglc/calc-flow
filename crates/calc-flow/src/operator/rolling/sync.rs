@@ -24,13 +24,23 @@ impl RollingOperator {
             && self.compiled.kernel_plan.supports_typed_transition()
     }
 
-    pub(crate) fn prefers_owned_numeric_lanes(&self, job: &StreamJobContext) -> bool {
+    fn slab_periodic_lanes_eligible(&self, max_ingress_rows: Option<usize>) -> bool {
         let plan = &self.compiled.kernel_plan;
         let schema = self.input_ports[0].schema().expect("rolling input schema");
+        max_ingress_rows.is_none_or(|rows| rows >= super::kernel::PERIODIC_MIN_PARALLEL_ROWS)
+            && plan.supports_periodic_lanes(schema)
+            && tokio::runtime::Handle::try_current()
+                .is_ok_and(|runtime| runtime.metrics().num_workers() >= 2)
+    }
+
+    pub(crate) fn prefers_owned_numeric_lanes(
+        &self,
+        job: &StreamJobContext,
+        max_ingress_rows: Option<usize>,
+    ) -> bool {
+        let plan = &self.compiled.kernel_plan;
         let eligible = if plan.supports_slab() {
-            plan.supports_periodic_lanes(schema)
-                && tokio::runtime::Handle::try_current()
-                    .is_ok_and(|runtime| runtime.metrics().num_workers() >= 2)
+            self.slab_periodic_lanes_eligible(max_ingress_rows)
         } else {
             plan.is_shared_rows_mean_difference()
         };

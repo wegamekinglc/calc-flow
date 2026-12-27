@@ -75,19 +75,24 @@ impl MaterializeView {
     }
 }
 
+pub(super) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+    let job = context.job();
+    job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
+}
+
 pub(super) fn stream_lanes(
     context: &StreamOperatorContext<'_>,
     items: usize,
     total_rows: usize,
 ) -> usize {
-    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS {
+    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS || !has_stream_pool(context) {
         return 1;
     }
-    let job = context.job();
-    if job.morsel_owner().is_none() {
-        return 1;
-    }
-    let lanes = job.morsel_worker_count().min(MAX_STREAM_LANES).min(items);
+    let lanes = context
+        .job()
+        .morsel_worker_count()
+        .min(MAX_STREAM_LANES)
+        .min(items);
     if lanes >= 2 { lanes } else { 1 }
 }
 

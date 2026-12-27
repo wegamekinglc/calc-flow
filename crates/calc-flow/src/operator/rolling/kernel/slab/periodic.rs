@@ -31,6 +31,8 @@ use crate::{
     state::{DualMeanSpec, NumericLane},
 };
 
+pub(in crate::operator::rolling) const PERIODIC_MIN_PARALLEL_ROWS: usize = 250_000;
+
 struct Schedule<'a> {
     owner: &'a JobMorselOwner,
     task_id: TaskId,

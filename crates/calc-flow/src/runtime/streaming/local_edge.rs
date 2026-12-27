@@ -440,6 +440,15 @@ impl OperatorEdgeReceiver {
         }
     }
 
+    pub(crate) fn budget(&self) -> Option<EdgeBudget> {
+        match self {
+            Self::Physical(receiver) => Some(receiver.budget()),
+            Self::Local(receiver) => Some(receiver.0.core.budget),
+            Self::Session(receiver) => Some(receiver.0.budget),
+            Self::Direct(_) => None,
+        }
+    }
+
     pub(crate) fn metrics(&self) -> ChannelMetrics {
         match self {
             Self::Physical(receiver) => receiver.metrics(),

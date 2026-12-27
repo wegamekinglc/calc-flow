@@ -378,6 +378,10 @@ impl EdgeSender {
 }
 
 impl EdgeReceiver {
+    pub(crate) fn budget(&self) -> EdgeBudget {
+        self.shared.budget
+    }
+
     /// Dequeues the next message in FIFO order, awaiting one while the queue
     /// is empty.
     ///

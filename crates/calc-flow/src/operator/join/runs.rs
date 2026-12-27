@@ -1843,6 +1843,11 @@ impl RunState {
         output: RunOutputContext<'_>,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<PreparedRuns> {
+        if !stream_parallel::has_stream_pool(context) {
+            return self.prepare_batch_sync(incoming_side, incoming, output, &mut || {
+                context.check_cancelled()
+            });
+        }
         context.check_cancelled()?;
         let mut matches = self.init_input_matches(&output)?;
         let (prepared, runs, next_run, next_row_id) = self

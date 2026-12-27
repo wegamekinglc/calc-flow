@@ -53,8 +53,19 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
     Ok(())
 }
 
+fn ingress_max_rows(inputs: &OperatorTaskInputs) -> Option<usize> {
+    inputs
+        .ingresses
+        .values()
+        .next()
+        .and_then(|ingress| ingress.receiver.as_ref())
+        .and_then(crate::runtime::streaming::local_edge::OperatorEdgeReceiver::budget)
+        .map(|budget| budget.max_rows)
+}
+
 fn prepare_rolling_adapter(inputs: &mut OperatorTaskInputs, operator: crate::RollingOperator) {
-    let use_owned_lanes = operator.prefers_owned_numeric_lanes(inputs.context.job());
+    let use_owned_lanes =
+        operator.prefers_owned_numeric_lanes(inputs.context.job(), ingress_max_rows(inputs));
     if operator.supports_sync() && !use_owned_lanes {
         inputs.operator = CompiledStreamOperator::SyncRolling(Box::new(make_sync_node(
             inputs,

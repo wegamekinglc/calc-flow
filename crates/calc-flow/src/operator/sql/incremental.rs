@@ -35,7 +35,7 @@ use crate::{
 };
 
 const CHUNK_ROWS: usize = 8192;
-const SUM_PARALLEL_CHUNK_ROWS: usize = 65_536;
+const SUM_PARALLEL_CHUNK_ROWS: usize = 262_144;
 const RETRACT: &str = "retract";
 const UPSERT: &str = "upsert";
 

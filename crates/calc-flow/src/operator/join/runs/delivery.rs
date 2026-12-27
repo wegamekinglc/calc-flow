@@ -105,7 +105,7 @@ impl PlannedOutput {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        if state.finite_parallel_workers >= 2 || context.job().morsel_owner().is_some() {
+        if state.finite_parallel_workers >= 2 || super::stream_parallel::has_stream_pool(context) {
             let jobs = self.collect_parallel_jobs();
             let total_rows: usize = jobs.iter().map(|(_, range, _)| range.len()).sum();
             let stream_lanes =
