@@ -34,6 +34,7 @@ mod finite_parallel;
 mod projected;
 mod stream_parallel;
 use delivery::{ChunkRanges, PlannedOutput};
+pub(super) use stream_parallel::has_stream_pool;
 
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
@@ -1399,6 +1400,14 @@ impl PreparedRuns {
 
 type BuiltOutputs = (Vec<Vec<Batch>>, u64, Option<Box<PlannedOutput>>);
 
+struct StreamPreparedState {
+    matches: InputMatches,
+    prepared: Vec<Prepared>,
+    update: Option<SideUpdate>,
+    next_run: u64,
+    next_row_id: u64,
+}
+
 struct PreparedFinalize {
     incoming_side: JoinSide,
     matches: InputMatches,
@@ -1843,39 +1852,69 @@ impl RunState {
         output: RunOutputContext<'_>,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<PreparedRuns> {
-        if !stream_parallel::has_stream_pool(context) {
+        if !has_stream_pool(context) {
             return self.prepare_batch_sync(incoming_side, incoming, output, &mut || {
                 context.check_cancelled()
             });
         }
+        self.prepare_batch_stream_async(incoming_side, incoming, output, context)
+            .await
+    }
+
+    async fn prepare_stream_state_async(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<StreamPreparedState> {
         context.check_cancelled()?;
-        let mut matches = self.init_input_matches(&output)?;
+        let mut matches = self.init_input_matches(output)?;
         let (prepared, runs, next_run, next_row_id) = self
-            .prepare_morsels_async(incoming_side, incoming, &output, context, &mut matches)
+            .prepare_morsels_async(incoming_side, incoming, output, context, &mut matches)
             .await?;
         let update = self
-            .prepare_side_update_async(incoming_side, runs, &output, context)
+            .prepare_side_update_async(incoming_side, runs, output, context)
+            .await?;
+        Ok(StreamPreparedState {
+            matches,
+            prepared,
+            update,
+            next_run,
+            next_row_id,
+        })
+    }
+
+    async fn prepare_batch_stream_async(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<PreparedRuns> {
+        let state = self
+            .prepare_stream_state_async(incoming_side, incoming, &output, context)
             .await?;
         let (outputs, next_output, planned) = self
             .build_or_plan_outputs_async(
-                prepared,
+                state.prepared,
                 incoming_side,
-                update.is_none(),
+                state.update.is_none(),
                 &output,
-                matches.count,
+                state.matches.count,
                 context,
             )
             .await?;
         self.finalize_prepared_runs(
             PreparedFinalize {
                 incoming_side,
-                matches,
-                next_run,
-                next_row_id,
+                matches: state.matches,
+                next_run: state.next_run,
+                next_row_id: state.next_row_id,
                 outputs,
                 next_output,
                 planned,
-                update,
+                update: state.update,
             },
             &output,
             &mut || context.check_cancelled(),

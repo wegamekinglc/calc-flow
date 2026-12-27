@@ -613,16 +613,25 @@ impl RunCore {
             ..
         } = bundle;
         let cut = self.keys.cut();
-        let prepared = self
-            .prepare(
+        let prepared = if super::runs::has_stream_pool(context) {
+            Box::pin(self.prepare_async(
+                operator,
+                &plan,
+                &admitted,
+                (batch, &absent_null_ids),
+                context,
+            ))
+            .await
+        } else {
+            self.prepare_sync(
                 operator,
                 &plan,
                 &admitted,
                 (batch, &absent_null_ids),
                 context,
             )
-            .await
-            .and_then(|prepared| prepared.with_physical_row_frontier(next_row_id));
+        }
+        .and_then(|prepared| prepared.with_physical_row_frontier(next_row_id));
         drop(admitted);
         let mut prepared = match prepared {
             Ok(prepared) => prepared,
@@ -676,14 +685,14 @@ impl RunCore {
         Ok(())
     }
 
-    async fn prepare(
+    fn route_and_layout<'a>(
         &mut self,
-        operator: &StreamJoinOperator,
+        operator: &'a StreamJoinOperator,
         plan: &super::SidePlan,
         admitted: &AdmittedBatch,
-        source: (&Batch, &[u64]),
-        context: &StreamOperatorContext<'_>,
-    ) -> Result<PreparedRuns> {
+        source: (&'a Batch, &'a [u64]),
+        context: &'a StreamOperatorContext<'_>,
+    ) -> Result<(JoinSide, Vec<Incoming>, RunOutputContext<'a>)> {
         let side = if plan.incoming_is_left {
             JoinSide::Left
         } else {
@@ -726,6 +735,33 @@ impl RunCore {
         }
         #[cfg(feature = "benchmark-internals")]
         let output = output.with_trace(context.job().join_cpu_trace());
+        Ok((side, incoming, output))
+    }
+
+    fn prepare_sync(
+        &mut self,
+        operator: &StreamJoinOperator,
+        plan: &super::SidePlan,
+        admitted: &AdmittedBatch,
+        source: (&Batch, &[u64]),
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<PreparedRuns> {
+        let (side, incoming, output) =
+            self.route_and_layout(operator, plan, admitted, source, context)?;
+        self.state
+            .prepare_batch_sync(side, incoming, output, &mut || context.check_cancelled())
+    }
+
+    async fn prepare_async(
+        &mut self,
+        operator: &StreamJoinOperator,
+        plan: &super::SidePlan,
+        admitted: &AdmittedBatch,
+        source: (&Batch, &[u64]),
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<PreparedRuns> {
+        let (side, incoming, output) =
+            self.route_and_layout(operator, plan, admitted, source, context)?;
         self.state
             .prepare_batch(side, incoming, output, context)
             .await

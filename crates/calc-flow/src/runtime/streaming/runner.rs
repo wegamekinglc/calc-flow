@@ -175,6 +175,8 @@ pub(super) struct JobCore {
     operation_cancel_requested: AtomicBool,
     #[cfg(test)]
     entity_work: JobEntityWorkOwner,
+    #[cfg(not(test))]
+    available_parallelism: usize,
     morsels: JobMorselOwner,
     sql_recovery: JobSqlRecoveryOwner,
     #[cfg(test)]
@@ -267,6 +269,8 @@ impl JobCore {
                 #[cfg(test)]
                 owned_lane_launches.clone(),
             ),
+            #[cfg(not(test))]
+            available_parallelism: morsel_workers,
             morsels,
             sql_recovery: JobSqlRecoveryOwner::new(),
             #[cfg(test)]
@@ -2157,6 +2161,8 @@ async fn run_job_driver(
         return core.prepare_driver_report(checkpoint_start_failure(launch_id, error));
     }
     let context = context.with_morsel_owner(core.morsels.clone());
+    #[cfg(not(test))]
+    let context = context.with_available_parallelism(core.available_parallelism);
     #[cfg(test)]
     let context = context.with_gather_owner(core.gather_work.clone());
     core.runtime_status.lock().rolling_metrics = plan

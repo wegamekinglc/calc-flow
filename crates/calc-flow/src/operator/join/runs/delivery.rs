@@ -116,22 +116,21 @@ impl PlannedOutput {
                     metadata: &self.metadata,
                     layout,
                 };
-                return super::stream_parallel::emit_planned_stream_parallel(
+                return Box::pin(super::stream_parallel::emit_planned_stream_parallel(
                     state,
                     target,
                     &jobs,
                     stream_lanes,
                     context,
                     output,
-                )
+                ))
                 .await;
             }
             if state.finite_parallel_workers >= 2
                 && jobs.len() >= 2
                 && total_rows >= super::finite_parallel::MIN_PARALLEL_ROWS
             {
-                return self
-                    .emit_jobs_parallel(state, layout, context, output, &jobs)
+                return Box::pin(self.emit_jobs_parallel(state, layout, context, output, &jobs))
                     .await;
             }
         }

@@ -27,6 +27,8 @@ pub struct StreamJobContext {
     native_statics: Option<Arc<crate::array::NativeScope>>,
     #[cfg(test)]
     gather: super::gather_work::JobGatherOwner,
+    #[cfg(not(test))]
+    available_parallelism: Arc<std::sync::OnceLock<usize>>,
     morsels: Arc<std::sync::OnceLock<super::morsel_pool::JobMorselOwner>>,
     #[cfg(feature = "benchmark-internals")]
     dispatch_trace: crate::benchmark_internals::DispatchTraceOwner,
@@ -116,6 +118,8 @@ impl StreamJobContext {
             native_statics: None,
             #[cfg(test)]
             gather: super::gather_work::JobGatherOwner::new(job_id.to_string().into()),
+            #[cfg(not(test))]
+            available_parallelism: Arc::new(std::sync::OnceLock::new()),
             morsels: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "benchmark-internals")]
             dispatch_trace: crate::benchmark_internals::DispatchTraceOwner::default(),
@@ -185,6 +189,12 @@ impl StreamJobContext {
         self
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn with_available_parallelism(mut self, workers: usize) -> Self {
+        self.available_parallelism = Arc::new(std::sync::OnceLock::from(workers));
+        self
+    }
+
     pub(crate) fn with_morsel_owner(mut self, morsels: super::morsel_pool::JobMorselOwner) -> Self {
         self.morsels = Arc::new(std::sync::OnceLock::from(morsels));
         self
@@ -198,7 +208,9 @@ impl StreamJobContext {
         #[cfg(test)]
         let available = self.gather.parallelism();
         #[cfg(not(test))]
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let available = *self
+            .available_parallelism
+            .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         self.morsels
             .get()
             .map_or(available, |owner| owner.parallelism(available))

@@ -75,7 +75,7 @@ impl MaterializeView {
     }
 }
 
-pub(super) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
     let job = context.job();
     job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
 }
