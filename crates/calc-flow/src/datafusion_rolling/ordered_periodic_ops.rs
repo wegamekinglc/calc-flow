@@ -164,6 +164,12 @@ impl StddevState {
         }
     }
 
+    #[inline]
+    pub(crate) fn step_full(&mut self, entering: f64, leaving: f64) {
+        self.update(entering);
+        self.retract(leaving);
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "DataFusion VarianceAccumulator converts u64 count to f64"
@@ -480,11 +486,7 @@ impl OpLaneState {
         let leave = leave_slice(
             values,
             &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
+            LeaveGeom::from_state(self),
             local,
             window,
         );
@@ -543,28 +545,8 @@ impl OpLaneState {
     ) {
         let global = self.ticks_seen + local;
         let enter = self.row_slice(values, local);
-        let fl = leave_slice(
-            values,
-            &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
-            local,
-            fast,
-        );
-        let sl = leave_slice(
-            values,
-            &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
-            local,
-            slow,
-        );
+        let fl = leave_slice(values, &self.tail, LeaveGeom::from_state(self), local, fast);
+        let sl = leave_slice(values, &self.tail, LeaveGeom::from_state(self), local, slow);
         let fd = (global + 1).min(fast) as f64;
         let sd = (global + 1).min(slow) as f64;
         for j in 0..self.lane_w {
@@ -594,6 +576,28 @@ impl OpLaneState {
         }
     }
 
+    fn step_stddev_prefix(
+        &mut self,
+        values: &[f64],
+        local: usize,
+        window: usize,
+        pop: bool,
+        out: &mut Vec<f64>,
+    ) {
+        let enter = self.row_slice(values, local);
+        let leave = leave_slice(
+            values,
+            &self.tail,
+            LeaveGeom::from_state(self),
+            local,
+            window,
+        );
+        for j in 0..self.lane_w {
+            self.stddevs[j].step(enter[j], leave.map(|s| s[j]));
+            out.push(self.stddevs[j].eval(pop).unwrap_or(0.0));
+        }
+    }
+
     fn eval_stddev(
         &mut self,
         values: &[f64],
@@ -602,21 +606,15 @@ impl OpLaneState {
         pop: bool,
         out: &mut Vec<f64>,
     ) {
-        for local in 0..ticks {
+        let prefix = ticks.min(window);
+        for local in 0..prefix {
+            self.step_stddev_prefix(values, local, window, pop, out);
+        }
+        for local in prefix..ticks {
             let enter = self.row_slice(values, local);
-            let leave = leave_slice(
-                values,
-                &self.tail,
-                self.tail_ticks,
-                self.full_width,
-                self.e_start,
-                self.lane_w,
-                self.ticks_seen,
-                local,
-                window,
-            );
+            let leave = self.row_slice(values, local - window);
             for j in 0..self.lane_w {
-                self.stddevs[j].step(enter[j], leave.map(|s| s[j]));
+                self.stddevs[j].step_full(enter[j], leave[j]);
                 out.push(self.stddevs[j].eval(pop).unwrap_or(0.0));
             }
         }
@@ -683,11 +681,7 @@ impl OpLaneState {
         let leave = leave_slice(
             values,
             &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
+            LeaveGeom::from_state(self),
             full_ticks,
             window,
         );
@@ -715,22 +709,14 @@ impl OpLaneState {
         let fl = leave_slice(
             values,
             &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
+            LeaveGeom::from_state(self),
             full_ticks,
             fast,
         );
         let sl = leave_slice(
             values,
             &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
+            LeaveGeom::from_state(self),
             full_ticks,
             slow,
         );
@@ -772,11 +758,7 @@ impl OpLaneState {
         let leave = leave_slice(
             values,
             &self.tail,
-            self.tail_ticks,
-            self.full_width,
-            self.e_start,
-            self.lane_w,
-            self.ticks_seen,
+            LeaveGeom::from_state(self),
             full_ticks,
             window,
         );
@@ -820,31 +802,44 @@ impl OpLaneState {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "disjoint field borrow for periodic leave lookup"
-)]
-#[inline]
-fn leave_slice<'a>(
-    values: &'a [f64],
-    tail: &'a [f64],
+#[derive(Clone, Copy)]
+struct LeaveGeom {
     tail_ticks: usize,
     full_width: usize,
     e_start: usize,
     lane_w: usize,
     ticks_seen: usize,
+}
+
+impl LeaveGeom {
+    const fn from_state(state: &OpLaneState) -> Self {
+        Self {
+            tail_ticks: state.tail_ticks,
+            full_width: state.full_width,
+            e_start: state.e_start,
+            lane_w: state.lane_w,
+            ticks_seen: state.ticks_seen,
+        }
+    }
+}
+
+#[inline]
+fn leave_slice<'a>(
+    values: &'a [f64],
+    tail: &'a [f64],
+    geom: LeaveGeom,
     local: usize,
     window: usize,
 ) -> Option<&'a [f64]> {
-    if ticks_seen + local < window {
+    if geom.ticks_seen + local < window {
         return None;
     }
     if local >= window {
-        let start = (local - window) * full_width + e_start;
-        return Some(&values[start..start + lane_w]);
+        let start = (local - window) * geom.full_width + geom.e_start;
+        return Some(&values[start..start + geom.lane_w]);
     }
-    let row = tail_ticks - (window - local);
-    Some(&tail[row * lane_w..(row + 1) * lane_w])
+    let row = geom.tail_ticks - (window - local);
+    Some(&tail[row * geom.lane_w..(row + 1) * geom.lane_w])
 }
 
 fn sum_tail_suffix(

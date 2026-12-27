@@ -281,16 +281,14 @@ fn execute_one_lane(
         }
         let local_id = entity_local[inputs.entity_ids[row_index]];
         let entity = Arc::make_mut(&mut work.states[local_id]);
-        if let Err(err) = step_lane_row(
+        let row_ctx = StepRowCtx {
             plan,
             inputs,
-            entity,
-            &mut builders,
-            row_index,
             node_id,
             has_decay,
             indicator_ordered_errors,
-        ) {
+        };
+        if let Err(err) = step_lane_row(&row_ctx, entity, &mut builders, row_index) {
             stop.record_row_error(row_index);
             return LaneOutcome::RowError(row_index, err);
         }
@@ -327,54 +325,57 @@ fn finish_lane_builders(
     LaneOutcome::Complete { states, columns }
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal typed row step")]
+struct StepRowCtx<'a> {
+    plan: &'a RollingKernelPlan,
+    inputs: TypedRowInputs<'a>,
+    node_id: &'a str,
+    has_decay: bool,
+    indicator_ordered_errors: bool,
+}
+
 fn step_lane_row(
-    plan: &RollingKernelPlan,
-    inputs: TypedRowInputs<'_>,
+    ctx: &StepRowCtx<'_>,
     entity: &mut TypedEntityState,
     builders: &mut [DerivedBuilder],
     row_index: usize,
-    node_id: &str,
-    has_decay: bool,
-    indicator_ordered_errors: bool,
 ) -> Result<()> {
     entity.transition_count = entity
         .transition_count
         .checked_add(1)
-        .ok_or_else(|| operator_error(node_id, "rolling entity transition count overflowed"))?;
+        .ok_or_else(|| operator_error(ctx.node_id, "rolling entity transition count overflowed"))?;
     let update_res = update_typed_groups(
-        inputs.columns,
-        inputs.event_times.value(row_index),
+        ctx.inputs.columns,
+        ctx.inputs.event_times.value(row_index),
         entity,
         row_index,
-        plan.nan_as_value,
-        node_id,
+        ctx.plan.nan_as_value,
+        ctx.node_id,
     );
     if let Err(err) = update_res {
         return Err(map_update_error(
             err,
-            node_id,
+            ctx.node_id,
             entity.transition_count - 1,
-            indicator_ordered_errors,
+            ctx.indicator_ordered_errors,
         ));
     }
-    if has_decay {
+    if ctx.has_decay {
         append_typed_outputs::<true>(
-            &plan.outputs,
+            &ctx.plan.outputs,
             builders,
             entity,
-            inputs.columns,
+            ctx.inputs.columns,
             row_index,
-            node_id,
+            ctx.node_id,
         )
     } else {
         append_typed_outputs::<false>(
-            &plan.outputs,
+            &ctx.plan.outputs,
             builders,
             entity,
-            inputs.columns,
+            ctx.inputs.columns,
             row_index,
-            node_id,
+            ctx.node_id,
         )
     }
 }

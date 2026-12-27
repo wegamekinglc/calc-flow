@@ -1469,29 +1469,38 @@ pub(super) fn group_outputs(compiled: &CompiledCrossSectionSpec) -> Vec<ColumnGr
     groups_out
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal column-group dispatch")]
+struct SliceEvalCtx<'a> {
+    input: &'a RecordBatch,
+    times: &'a [i64],
+    compiled: &'a CompiledCrossSectionSpec,
+}
+
 fn eval_fused_or_single(
-    input: &RecordBatch,
-    times: &[i64],
+    ctx: &SliceEvalCtx<'_>,
     range: Range<usize>,
-    compiled: &CompiledCrossSectionSpec,
     input_index: usize,
     outputs: &[usize],
     is_moment: bool,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Vec<(usize, ArrayRef)>> {
     if let &[only] = outputs {
-        let arr = eval_single_output(input, times, range, &compiled.outputs[only], check)?;
+        let arr = eval_single_output(
+            ctx.input,
+            ctx.times,
+            range,
+            &ctx.compiled.outputs[only],
+            check,
+        )?;
         return Ok(vec![(only, arr)]);
     }
     let specs: Vec<(usize, &CompiledCrossSectionOutput)> = outputs
         .iter()
-        .map(|&idx| (idx, &compiled.outputs[idx]))
+        .map(|&idx| (idx, &ctx.compiled.outputs[idx]))
         .collect();
     if is_moment {
-        fused::eval_fused_moment_group(input, times, range, input_index, &specs, check)
+        fused::eval_fused_moment_group(ctx.input, ctx.times, range, input_index, &specs, check)
     } else {
-        fused::eval_fused_order_group(input, times, range, input_index, &specs, check)
+        fused::eval_fused_order_group(ctx.input, ctx.times, range, input_index, &specs, check)
     }
 }
 
@@ -1503,6 +1512,11 @@ fn eval_column_group(
     group: &ColumnGroup,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Vec<(usize, ArrayRef)>> {
+    let ctx = SliceEvalCtx {
+        input,
+        times,
+        compiled,
+    };
     match group {
         ColumnGroup::Residual { output_idx } => {
             let arr =
@@ -1512,29 +1526,11 @@ fn eval_column_group(
         ColumnGroup::Moment {
             input_index,
             outputs,
-        } => eval_fused_or_single(
-            input,
-            times,
-            range,
-            compiled,
-            *input_index,
-            outputs,
-            true,
-            check,
-        ),
+        } => eval_fused_or_single(&ctx, range, *input_index, outputs, true, check),
         ColumnGroup::Order {
             input_index,
             outputs,
-        } => eval_fused_or_single(
-            input,
-            times,
-            range,
-            compiled,
-            *input_index,
-            outputs,
-            false,
-            check,
-        ),
+        } => eval_fused_or_single(&ctx, range, *input_index, outputs, false, check),
     }
 }
 

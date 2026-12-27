@@ -703,41 +703,47 @@ fn stitch_indexed_op(lane_batches: &[&LaneBatchOut], op_idx: usize, rows: usize)
     Arc::new(Float64Array::new(values.into(), nulls))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal parallel indexed batch emitter"
-)]
+struct IndexedEmitCtx<'a> {
+    plan: &'a IndexedPlan,
+    size: usize,
+    schema: &'a SchemaRef,
+    tx: &'a mpsc::Sender<DataFusionResult<RecordBatch>>,
+    metrics: &'a BaselineMetrics,
+    stop: &'a CancellationToken,
+}
+
 fn emit_indexed_parallel_batch(
-    plan: &IndexedPlan,
+    ctx: &IndexedEmitCtx<'_>,
     batch: &RecordBatch,
     lane_batches: &[&LaneBatchOut],
-    size: usize,
-    schema: &SchemaRef,
-    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
-    metrics: &BaselineMetrics,
-    stop: &CancellationToken,
 ) -> bool {
     let rows = batch.num_rows();
-    let computed: Vec<ArrayRef> = (0..plan.ops.len())
+    let computed: Vec<ArrayRef> = (0..ctx.plan.ops.len())
         .map(|op_idx| stitch_indexed_op(lane_batches, op_idx, rows))
         .collect();
-    for start in (0..rows).step_by(size) {
-        if stop.is_cancelled() {
+    for start in (0..rows).step_by(ctx.size) {
+        if ctx.stop.is_cancelled() {
             return false;
         }
-        let len = size.min(rows - start);
-        let record =
-            match project_multi_slice(batch, &plan.output_cols, &computed, start, len, schema) {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(err));
-                    return false;
-                }
-            };
-        if tx.blocking_send(Ok(record)).is_err() {
+        let len = ctx.size.min(rows - start);
+        let record = match project_multi_slice(
+            batch,
+            &ctx.plan.output_cols,
+            &computed,
+            start,
+            len,
+            ctx.schema,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = ctx.tx.blocking_send(Err(err));
+                return false;
+            }
+        };
+        if ctx.tx.blocking_send(Ok(record)).is_err() {
             return false;
         }
-        metrics.record_output(len);
+        ctx.metrics.record_output(len);
     }
     true
 }
@@ -751,6 +757,14 @@ fn run_indexed_parallel_producer(
     stop: &CancellationToken,
 ) {
     let timer = metrics.elapsed_compute().timer();
+    let emit_ctx = IndexedEmitCtx {
+        plan,
+        size,
+        schema,
+        tx,
+        metrics,
+        stop,
+    };
     let lanes = plan.lanes;
     let per_lane = plan.entities.div_ceil(lanes);
     let mut lane_states: Vec<Vec<IndexedOpState>> = (0..lanes)
@@ -784,16 +798,7 @@ fn run_indexed_parallel_producer(
         };
         for (local, b_idx) in range.enumerate() {
             let refs: Vec<&LaneBatchOut> = lane_chunks.iter().map(|c| &c[local]).collect();
-            if !emit_indexed_parallel_batch(
-                plan,
-                &plan.batches[b_idx],
-                &refs,
-                size,
-                schema,
-                tx,
-                metrics,
-                stop,
-            ) {
+            if !emit_indexed_parallel_batch(&emit_ctx, &plan.batches[b_idx], &refs) {
                 timer.done();
                 return;
             }

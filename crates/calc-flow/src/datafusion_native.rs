@@ -229,7 +229,7 @@ impl NativeQuery {
         let (spec, table) = NativeGroupBy::spec(logical, tables, schema.as_ref())?;
         let input = table.clone();
         prepare(input.num_rows(), move |stop| {
-            NativeGroupBy::try_new(spec, &input, partitions, stop)
+            NativeGroupBy::try_new(&spec, &input, partitions, stop)
         })
         .await
         .map(Self::GroupBy)
@@ -344,20 +344,24 @@ async fn resolve_logical_native(
         .map(NativeQuery::Projection)
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal native SQL resolver")]
+#[derive(Clone, Copy)]
+pub(super) struct NativePlanOptions<'a> {
+    pub(super) partitions: usize,
+    pub(super) allow_native_projection: bool,
+    pub(super) allow_unordered_native: bool,
+    pub(super) config: &'a DataFusionConfig,
+}
+
 async fn resolve_spec(
     query: &ValidatedQuery,
     tables: &BTreeMap<String, Batch>,
     schema: &SchemaRef,
-    partitions: usize,
     logical: Option<&LogicalPlan>,
-    allow_native_projection: bool,
-    allow_unordered_native: bool,
-    config: &DataFusionConfig,
+    opts: NativePlanOptions<'_>,
 ) -> Option<NativeQuery> {
     match datafusion_join::plan(query, tables) {
-        Some(JoinSpec::Asof(spec)) if allow_unordered_native && logical.is_some() => {
-            Some(NativeQuery::asof(spec, partitions, config.batch_size, tables).await)
+        Some(JoinSpec::Asof(spec)) if opts.allow_unordered_native && logical.is_some() => {
+            Some(NativeQuery::asof(spec, opts.partitions, opts.config.batch_size, tables).await)
         }
         Some(join) => Some(NativeQuery::Join(join)),
         None => {
@@ -365,45 +369,34 @@ async fn resolve_spec(
                 logical?,
                 tables,
                 schema,
-                partitions,
-                allow_native_projection,
-                allow_unordered_native,
-                config.enable_rolling_rewrite,
+                opts.partitions,
+                opts.allow_native_projection,
+                opts.allow_unordered_native,
+                opts.config.enable_rolling_rewrite,
             )
             .await
         }
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal native SQL planner")]
 pub(super) async fn plan(
     query: &ValidatedQuery,
     tables: &BTreeMap<String, Batch>,
     schema: SchemaRef,
-    partitions: usize,
     logical: Option<&LogicalPlan>,
-    allow_native_projection: bool,
-    allow_unordered_native: bool,
-    config: &DataFusionConfig,
+    opts: NativePlanOptions<'_>,
 ) -> Option<(Arc<dyn ExecutionPlan>, RollingRewriteAuditSnapshot)> {
     let logical = logical.filter(|_| {
         tables
             .values()
-            .all(|table| suitable_blocks(table, config.batch_size))
+            .all(|table| suitable_blocks(table, opts.config.batch_size))
     });
-    let spec = resolve_spec(
-        query,
-        tables,
-        &schema,
-        partitions,
-        logical,
-        allow_native_projection,
-        allow_unordered_native,
-        config,
-    )
-    .await?;
+    let spec = resolve_spec(query, tables, &schema, logical, opts).await?;
     let audit = spec.audit();
-    Some((Arc::new(NativeExec::new(spec, schema, partitions)), audit))
+    Some((
+        Arc::new(NativeExec::new(spec, schema, opts.partitions)),
+        audit,
+    ))
 }
 
 pub(crate) fn strip_projection_rows(plan: &dyn ExecutionPlan) -> Option<Arc<dyn ExecutionPlan>> {
@@ -542,7 +535,7 @@ impl ExecutionPlan for NativeExec {
                 self.partitions,
             ),
             NativeQuery::Window(w) => w.execute(schema, size, metrics),
-            NativeQuery::GroupBy(gb) => gb.execute(schema, metrics),
+            NativeQuery::GroupBy(gb) => gb.execute(schema, &metrics),
             NativeQuery::DimensionJoin(dim) => dim.execute(schema, metrics),
             NativeQuery::Exact(asof) => asof.execute(schema, size, metrics),
             NativeQuery::Projection(proj) => proj.execute(schema, metrics),

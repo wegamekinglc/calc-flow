@@ -12,9 +12,9 @@ use datafusion::{
             Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray,
             UInt32Array, UInt64Array,
         },
-        buffer::NullBuffer,
+        buffer::{Buffer, NullBuffer, OffsetBuffer},
         compute::{concat_batches, take},
-        datatypes::{DataType, Schema, SchemaRef},
+        datatypes::{ArrowNativeType, DataType, Schema, SchemaRef},
         record_batch::RecordBatch,
     },
     common::{
@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Batch;
 
 const MAX_DIM_ROWS: usize = 65_536;
-const CHUNK_ROWS: usize = 8_192;
+const CHUNK_ROWS: usize = 32_768;
 const MIN_PARALLEL_ROWS: usize = 32_768;
 const MAX_LANES: usize = 8;
 
@@ -74,7 +74,7 @@ enum DimOutput {
 
 #[derive(Debug)]
 enum DimKeyMap {
-    Utf8(HashMap<String, u32, RandomState>),
+    Utf8(HashMap<Box<[u8]>, u32, RandomState>),
     Int64(HashMap<i64, u32, RandomState>),
     UInt64(HashMap<u64, u32, RandomState>),
 }
@@ -399,13 +399,16 @@ fn resolve_outputs(
 
 fn build_utf8_map(col: &dyn Array, stop: &CancellationToken) -> Option<DimKeyMap> {
     let arr = col.as_any().downcast_ref::<StringArray>()?;
+    let offsets = arr.value_offsets();
+    let data = arr.value_data();
     let mut map = HashMap::with_capacity_and_hasher(arr.len(), RandomState::new());
     for row in 0..arr.len() {
         if row.is_multiple_of(4096) && stop.is_cancelled() {
             return None;
         }
         let idx = u32::try_from(row).ok()?;
-        if map.insert(arr.value(row).to_owned(), idx).is_some() {
+        let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
+        if map.insert(Box::<[u8]>::from(bytes), idx).is_some() {
             return None;
         }
     }
@@ -448,23 +451,27 @@ fn build_key_map(
     }
 }
 
-fn probe_utf8(
+fn probe_utf8_left(
     arr: &StringArray,
     start: usize,
     len: usize,
-    map: &HashMap<String, u32, RandomState>,
+    map: &HashMap<Box<[u8]>, u32, RandomState>,
 ) -> Vec<Option<u32>> {
+    let offsets = arr.value_offsets();
+    let data = arr.value_data();
     let has_nulls = arr.null_count() != 0;
     (start..start + len)
         .map(|row| {
-            (!has_nulls || arr.is_valid(row))
-                .then(|| map.get(arr.value(row)).copied())
-                .flatten()
+            if has_nulls && !arr.is_valid(row) {
+                return None;
+            }
+            let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
+            map.get(bytes).copied()
         })
         .collect()
 }
 
-fn probe_prim<K: Copy + Eq + std::hash::Hash>(
+fn probe_prim_left<K: Copy + Eq + std::hash::Hash>(
     vals: &[K],
     valid: Option<&NullBuffer>,
     start: usize,
@@ -488,7 +495,7 @@ fn probe_left_slice(
 ) -> Vec<Option<u32>> {
     let col = left_batch.column(left_key);
     match key_map {
-        DimKeyMap::Utf8(map) => probe_utf8(
+        DimKeyMap::Utf8(map) => probe_utf8_left(
             col.as_any().downcast_ref::<StringArray>().expect("Utf8"),
             start,
             len,
@@ -496,15 +503,88 @@ fn probe_left_slice(
         ),
         DimKeyMap::Int64(map) => {
             let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
-            probe_prim(arr.values(), arr.nulls(), start, len, map)
+            probe_prim_left(arr.values(), arr.nulls(), start, len, map)
         }
         DimKeyMap::UInt64(map) => {
             let arr = col.as_any().downcast_ref::<UInt64Array>().expect("UInt64");
-            probe_prim(arr.values(), arr.nulls(), start, len, map)
+            probe_prim_left(arr.values(), arr.nulls(), start, len, map)
         }
     }
 }
 
+fn probe_utf8_inner(
+    arr: &StringArray,
+    start: usize,
+    len: usize,
+    map: &HashMap<Box<[u8]>, u32, RandomState>,
+) -> (Vec<u32>, Vec<u32>) {
+    let offsets = arr.value_offsets();
+    let data = arr.value_data();
+    let has_nulls = arr.null_count() != 0;
+    let mut left_rows = Vec::with_capacity(len);
+    let mut right_rows = Vec::with_capacity(len);
+    for row in start..start + len {
+        if has_nulls && !arr.is_valid(row) {
+            continue;
+        }
+        let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
+        if let Some(&rr) = map.get(bytes) {
+            left_rows.push(u32::try_from(row).expect("row fits u32"));
+            right_rows.push(rr);
+        }
+    }
+    (left_rows, right_rows)
+}
+
+fn probe_prim_inner<K: Copy + Eq + std::hash::Hash>(
+    vals: &[K],
+    valid: Option<&NullBuffer>,
+    start: usize,
+    len: usize,
+    map: &HashMap<K, u32, RandomState>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut left_rows = Vec::with_capacity(len);
+    let mut right_rows = Vec::with_capacity(len);
+    for (offset, &key) in vals[start..start + len].iter().enumerate() {
+        let row = start + offset;
+        if valid.is_some_and(|n| !n.is_valid(row)) {
+            continue;
+        }
+        if let Some(&rr) = map.get(&key) {
+            left_rows.push(u32::try_from(row).expect("row fits u32"));
+            right_rows.push(rr);
+        }
+    }
+    (left_rows, right_rows)
+}
+
+fn probe_inner_slice(
+    left_batch: &RecordBatch,
+    left_key: usize,
+    start: usize,
+    len: usize,
+    key_map: &DimKeyMap,
+) -> (Vec<u32>, Vec<u32>) {
+    let col = left_batch.column(left_key);
+    match key_map {
+        DimKeyMap::Utf8(map) => probe_utf8_inner(
+            col.as_any().downcast_ref::<StringArray>().expect("Utf8"),
+            start,
+            len,
+            map,
+        ),
+        DimKeyMap::Int64(map) => {
+            let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
+            probe_prim_inner(arr.values(), arr.nulls(), start, len, map)
+        }
+        DimKeyMap::UInt64(map) => {
+            let arr = col.as_any().downcast_ref::<UInt64Array>().expect("UInt64");
+            probe_prim_inner(arr.values(), arr.nulls(), start, len, map)
+        }
+    }
+}
+
+#[inline]
 fn apply_dim_arith(op: DimArithOp, l: f64, r: f64) -> f64 {
     match op {
         DimArithOp::Add => l + r,
@@ -514,117 +594,322 @@ fn apply_dim_arith(op: DimArithOp, l: f64, r: f64) -> f64 {
     }
 }
 
-fn read_f64_cell(batch: &RecordBatch, col: usize, row: usize) -> Option<f64> {
-    let arr = batch
+enum FloatBuf<'a> {
+    Borrowed(&'a [f64]),
+    Owned(Vec<f64>),
+    Scalar(f64),
+}
+
+struct FloatEval<'a> {
+    buf: FloatBuf<'a>,
+    nulls: Option<NullBuffer>,
+}
+
+fn gather_nulls_dense(valid: Option<&NullBuffer>, rows: &[u32]) -> Option<NullBuffer> {
+    let mask = valid?;
+    let mut builder = BooleanBufferBuilder::new(rows.len());
+    for &r in rows {
+        builder.append(mask.is_valid(r as usize));
+    }
+    Some(NullBuffer::new(builder.finish()))
+}
+
+fn gather_f64_dense(arr: &Float64Array, rows: &[u32]) -> FloatEval<'static> {
+    let vals = arr.values();
+    let out: Vec<f64> = rows.iter().map(|&r| vals[r as usize]).collect();
+    let nulls = (arr.null_count() != 0)
+        .then(|| gather_nulls_dense(arr.nulls(), rows))
+        .flatten();
+    FloatEval {
+        buf: FloatBuf::Owned(out),
+        nulls,
+    }
+}
+
+fn gather_f64_opt(arr: &Float64Array, matches: &[Option<u32>]) -> FloatEval<'static> {
+    let vals = arr.values();
+    let has_nulls = arr.null_count() != 0;
+    let mut out = Vec::with_capacity(matches.len());
+    let mut mask = BooleanBufferBuilder::new(matches.len());
+    let mut any_null = false;
+    for &hit in matches {
+        match hit {
+            Some(r) if !has_nulls || arr.is_valid(r as usize) => {
+                out.push(vals[r as usize]);
+                mask.append(true);
+            }
+            _ => {
+                out.push(0.0);
+                mask.append(false);
+                any_null = true;
+            }
+        }
+    }
+    FloatEval {
+        buf: FloatBuf::Owned(out),
+        nulls: any_null.then(|| NullBuffer::new(mask.finish())),
+    }
+}
+
+fn apply_slice_scalar(dst: &mut [f64], op: DimArithOp, rhs: f64) {
+    for v in dst {
+        *v = apply_dim_arith(op, *v, rhs);
+    }
+}
+
+fn apply_scalar_slice(lhs: f64, op: DimArithOp, dst: &mut [f64]) {
+    for v in dst {
+        *v = apply_dim_arith(op, lhs, *v);
+    }
+}
+
+fn apply_slice_slice_lhs(dst: &mut [f64], op: DimArithOp, rhs: &[f64]) {
+    for (a, &b) in dst.iter_mut().zip(rhs) {
+        *a = apply_dim_arith(op, *a, b);
+    }
+}
+
+fn apply_slice_slice_rhs(lhs: &[f64], op: DimArithOp, dst: &mut [f64]) {
+    for (b, &a) in dst.iter_mut().zip(lhs) {
+        *b = apply_dim_arith(op, a, *b);
+    }
+}
+
+fn combine_owned_with_other(
+    mut lv: Vec<f64>,
+    op: DimArithOp,
+    right: FloatBuf<'_>,
+) -> FloatBuf<'static> {
+    match right {
+        FloatBuf::Scalar(r) => apply_slice_scalar(&mut lv, op, r),
+        FloatBuf::Borrowed(rs) => apply_slice_slice_lhs(&mut lv, op, rs),
+        FloatBuf::Owned(rs) => apply_slice_slice_lhs(&mut lv, op, &rs),
+    }
+    FloatBuf::Owned(lv)
+}
+
+fn combine_borrowed_with_other(
+    ls: &[f64],
+    op: DimArithOp,
+    right: FloatBuf<'_>,
+) -> FloatBuf<'static> {
+    match right {
+        FloatBuf::Owned(mut rv) => {
+            apply_slice_slice_rhs(ls, op, &mut rv);
+            FloatBuf::Owned(rv)
+        }
+        FloatBuf::Scalar(r) => {
+            let mut out = ls.to_vec();
+            apply_slice_scalar(&mut out, op, r);
+            FloatBuf::Owned(out)
+        }
+        FloatBuf::Borrowed(rs) => {
+            let out: Vec<f64> = ls
+                .iter()
+                .zip(rs)
+                .map(|(&a, &b)| apply_dim_arith(op, a, b))
+                .collect();
+            FloatBuf::Owned(out)
+        }
+    }
+}
+
+fn combine_scalar_with_other(l: f64, op: DimArithOp, right: FloatBuf<'_>) -> FloatBuf<'static> {
+    match right {
+        FloatBuf::Scalar(r) => FloatBuf::Scalar(apply_dim_arith(op, l, r)),
+        FloatBuf::Owned(mut rv) => {
+            apply_scalar_slice(l, op, &mut rv);
+            FloatBuf::Owned(rv)
+        }
+        FloatBuf::Borrowed(rs) => {
+            let mut out = rs.to_vec();
+            apply_scalar_slice(l, op, &mut out);
+            FloatBuf::Owned(out)
+        }
+    }
+}
+
+fn combine_float_evals<'a>(
+    left: FloatEval<'a>,
+    op: DimArithOp,
+    right: FloatEval<'a>,
+) -> FloatEval<'static> {
+    let nulls = NullBuffer::union(left.nulls.as_ref(), right.nulls.as_ref());
+    let buf = match left.buf {
+        FloatBuf::Owned(lv) => combine_owned_with_other(lv, op, right.buf),
+        FloatBuf::Borrowed(ls) => combine_borrowed_with_other(ls, op, right.buf),
+        FloatBuf::Scalar(l) => combine_scalar_with_other(l, op, right.buf),
+    };
+    FloatEval { buf, nulls }
+}
+
+fn negate_float_eval(eval: FloatEval<'_>) -> FloatEval<'static> {
+    let buf = match eval.buf {
+        FloatBuf::Scalar(v) => FloatBuf::Scalar(-v),
+        FloatBuf::Owned(mut v) => {
+            for x in &mut v {
+                *x = -*x;
+            }
+            FloatBuf::Owned(v)
+        }
+        FloatBuf::Borrowed(s) => FloatBuf::Owned(s.iter().map(|&x| -x).collect()),
+    };
+    FloatEval {
+        buf,
+        nulls: eval.nulls,
+    }
+}
+
+fn finish_float_eval(eval: FloatEval<'_>, len: usize) -> ArrayRef {
+    let vals = match eval.buf {
+        FloatBuf::Owned(v) => v,
+        FloatBuf::Borrowed(s) => s.to_vec(),
+        FloatBuf::Scalar(v) => vec![v; len],
+    };
+    Arc::new(Float64Array::new(vals.into(), eval.nulls))
+}
+
+#[derive(Clone, Copy)]
+enum JoinRows<'a> {
+    InnerContiguous {
+        left_start: usize,
+        right_rows: &'a [u32],
+    },
+    InnerFiltered {
+        left_rows: &'a [u32],
+        right_rows: &'a [u32],
+    },
+    Left {
+        left_start: usize,
+        matches: &'a [Option<u32>],
+    },
+}
+
+fn eval_left_col<'a>(left_batch: &'a RecordBatch, col: usize, rows: JoinRows<'_>) -> FloatEval<'a> {
+    let arr = left_batch
         .column(col)
         .as_any()
         .downcast_ref::<Float64Array>()
         .expect("Float64");
-    arr.is_valid(row).then(|| arr.value(row))
+    match rows {
+        JoinRows::InnerContiguous {
+            left_start,
+            right_rows,
+        } => FloatEval {
+            buf: FloatBuf::Borrowed(&arr.values()[left_start..left_start + right_rows.len()]),
+            nulls: arr.nulls().map(|n| n.slice(left_start, right_rows.len())),
+        },
+        JoinRows::Left {
+            left_start,
+            matches,
+        } => FloatEval {
+            buf: FloatBuf::Borrowed(&arr.values()[left_start..left_start + matches.len()]),
+            nulls: arr.nulls().map(|n| n.slice(left_start, matches.len())),
+        },
+        JoinRows::InnerFiltered { left_rows, .. } => gather_f64_dense(arr, left_rows),
+    }
 }
 
-fn eval_binary_at(
-    left: &DimFloatExpr,
-    op: DimArithOp,
-    right: &DimFloatExpr,
-    left_batch: &RecordBatch,
-    right_batch: &RecordBatch,
-    left_row: usize,
-    right_row: Option<u32>,
-) -> Option<f64> {
-    let l = eval_float_at(left, left_batch, right_batch, left_row, right_row)?;
-    let r = eval_float_at(right, left_batch, right_batch, left_row, right_row)?;
-    Some(apply_dim_arith(op, l, r))
+fn eval_right_col(right_batch: &RecordBatch, col: usize, rows: JoinRows<'_>) -> FloatEval<'static> {
+    let arr = right_batch
+        .column(col)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("Float64");
+    match rows {
+        JoinRows::InnerContiguous { right_rows, .. }
+        | JoinRows::InnerFiltered { right_rows, .. } => gather_f64_dense(arr, right_rows),
+        JoinRows::Left { matches, .. } => gather_f64_opt(arr, matches),
+    }
 }
 
-fn eval_float_at(
+fn eval_float_expr<'a>(
     expr: &DimFloatExpr,
-    left_batch: &RecordBatch,
+    left_batch: &'a RecordBatch,
     right_batch: &RecordBatch,
-    left_row: usize,
-    right_row: Option<u32>,
-) -> Option<f64> {
+    rows: JoinRows<'_>,
+) -> FloatEval<'a> {
     match expr {
-        DimFloatExpr::LeftCol(col) => read_f64_cell(left_batch, *col, left_row),
-        DimFloatExpr::RightCol(col) => {
-            right_row.and_then(|r| read_f64_cell(right_batch, *col, r as usize))
-        }
-        DimFloatExpr::Lit(v) => Some(*v),
+        DimFloatExpr::LeftCol(col) => eval_left_col(left_batch, *col, rows),
+        DimFloatExpr::RightCol(col) => eval_right_col(right_batch, *col, rows),
+        DimFloatExpr::Lit(v) => FloatEval {
+            buf: FloatBuf::Scalar(*v),
+            nulls: None,
+        },
         DimFloatExpr::Neg(inner) => {
-            eval_float_at(inner, left_batch, right_batch, left_row, right_row).map(|v| -v)
+            negate_float_eval(eval_float_expr(inner, left_batch, right_batch, rows))
         }
-        DimFloatExpr::Binary { left, op, right } => eval_binary_at(
-            left,
-            *op,
-            right,
-            left_batch,
-            right_batch,
-            left_row,
-            right_row,
-        ),
+        DimFloatExpr::Binary { left, op, right } => {
+            let l = eval_float_expr(left, left_batch, right_batch, rows);
+            let r = eval_float_expr(right, left_batch, right_batch, rows);
+            combine_float_evals(l, *op, r)
+        }
     }
 }
 
-fn eval_expr_left_join(
-    expr: &DimFloatExpr,
-    left_batch: &RecordBatch,
-    right_batch: &RecordBatch,
-    start: usize,
-    matches: &[Option<u32>],
-) -> ArrayRef {
-    let len = matches.len();
-    let mut vals = Vec::with_capacity(len);
-    let mut valid: Option<BooleanBufferBuilder> = None;
-    for (offset, &hit) in matches.iter().enumerate() {
-        if let Some(v) = eval_float_at(expr, left_batch, right_batch, start + offset, hit) {
-            vals.push(v);
-            if let Some(mask) = valid.as_mut() {
-                mask.append(true);
-            }
-        } else {
-            vals.push(0.0);
-            let mask = valid.get_or_insert_with(|| {
-                let mut m = BooleanBufferBuilder::new(len);
-                m.append_n(offset, true);
-                m
-            });
-            mask.append(false);
-        }
+fn gather_utf8_non_null(arr: &StringArray, rows: &[u32]) -> Option<ArrayRef> {
+    let src_offsets = arr.value_offsets();
+    let src_data = arr.value_data();
+    let total_bytes: usize = rows
+        .iter()
+        .map(|&r| {
+            let i = r as usize;
+            src_offsets[i + 1].as_usize() - src_offsets[i].as_usize()
+        })
+        .sum();
+    i32::try_from(total_bytes).ok()?;
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut bytes = Vec::with_capacity(total_bytes);
+    offsets.push(0_i32);
+    for &r in rows {
+        let i = r as usize;
+        bytes
+            .extend_from_slice(&src_data[src_offsets[i].as_usize()..src_offsets[i + 1].as_usize()]);
+        offsets.push(i32::try_from(bytes.len()).expect("validated i32 byte length"));
     }
-    let nulls = valid.map(|mut m| NullBuffer::new(m.finish()));
-    Arc::new(Float64Array::new(vals.into(), nulls))
+    Some(Arc::new(StringArray::new(
+        OffsetBuffer::new(offsets.into()),
+        Buffer::from_vec(bytes),
+        None,
+    )))
 }
 
-fn eval_expr_inner_join(
-    expr: &DimFloatExpr,
-    left_batch: &RecordBatch,
-    right_batch: &RecordBatch,
-    left_rows: &[u32],
-    right_rows: &[u32],
-) -> ArrayRef {
-    let len = left_rows.len();
-    let mut vals = Vec::with_capacity(len);
-    let mut valid: Option<BooleanBufferBuilder> = None;
-    for offset in 0..len {
-        let lr = left_rows[offset] as usize;
-        let rr = Some(right_rows[offset]);
-        if let Some(v) = eval_float_at(expr, left_batch, right_batch, lr, rr) {
-            vals.push(v);
-            if let Some(mask) = valid.as_mut() {
-                mask.append(true);
-            }
-        } else {
-            vals.push(0.0);
-            let mask = valid.get_or_insert_with(|| {
-                let mut m = BooleanBufferBuilder::new(len);
-                m.append_n(offset, true);
-                m
-            });
-            mask.append(false);
+fn gather_right_non_null(col: &ArrayRef, right_rows: &[u32]) -> Option<ArrayRef> {
+    match col.data_type() {
+        DataType::Utf8 => {
+            let arr = col.as_any().downcast_ref::<StringArray>()?;
+            gather_utf8_non_null(arr, right_rows)
         }
+        DataType::Float64 => {
+            let vals = col.as_any().downcast_ref::<Float64Array>()?.values();
+            Some(Arc::new(Float64Array::from_iter_values(
+                right_rows.iter().map(|&r| vals[r as usize]),
+            )))
+        }
+        DataType::Int64 => {
+            let vals = col.as_any().downcast_ref::<Int64Array>()?.values();
+            Some(Arc::new(Int64Array::from_iter_values(
+                right_rows.iter().map(|&r| vals[r as usize]),
+            )))
+        }
+        DataType::UInt64 => {
+            let vals = col.as_any().downcast_ref::<UInt64Array>()?.values();
+            Some(Arc::new(UInt64Array::from_iter_values(
+                right_rows.iter().map(|&r| vals[r as usize]),
+            )))
+        }
+        _ => None,
     }
-    let nulls = valid.map(|mut m| NullBuffer::new(m.finish()));
-    Arc::new(Float64Array::new(vals.into(), nulls))
+}
+
+fn gather_right_inner(col: &ArrayRef, right_rows: &[u32]) -> DataFusionResult<ArrayRef> {
+    if col.null_count() == 0
+        && let Some(built) = gather_right_non_null(col, right_rows)
+    {
+        return Ok(built);
+    }
+    let idx = UInt32Array::from_iter_values(right_rows.iter().copied());
+    Ok(take(col.as_ref(), &idx, None)?)
 }
 
 #[derive(Clone, Copy)]
@@ -647,63 +932,61 @@ fn eval_chunk_left(
         chunk.len,
         &work.key_map,
     );
-    let right_idx = UInt32Array::from(matches.clone());
+    let mut right_idx: Option<UInt32Array> = None;
+    let join_rows = JoinRows::Left {
+        left_start: chunk.start,
+        matches: &matches,
+    };
     let mut cols = Vec::with_capacity(work.outputs.len());
     for out in work.outputs.iter() {
         match out {
             DimOutput::LeftCol(i) => cols.push(left_batch.column(*i).slice(chunk.start, chunk.len)),
             DimOutput::RightCol(i) => {
-                cols.push(take(
-                    work.right_batch.column(*i).as_ref(),
-                    &right_idx,
-                    None,
-                )?);
+                let idx = right_idx.get_or_insert_with(|| UInt32Array::from(matches.clone()));
+                cols.push(take(work.right_batch.column(*i).as_ref(), idx, None)?);
             }
             DimOutput::FloatExpr(expr) => {
-                cols.push(eval_expr_left_join(
-                    expr,
-                    left_batch,
-                    &work.right_batch,
-                    chunk.start,
-                    &matches,
-                ));
+                let eval = eval_float_expr(expr, left_batch, &work.right_batch, join_rows);
+                cols.push(finish_float_eval(eval, chunk.len));
             }
         }
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), cols)?)
 }
 
-fn collect_inner_matches(matches: Vec<Option<u32>>, start: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut left_rows = Vec::with_capacity(matches.len());
-    let mut right_rows = Vec::with_capacity(matches.len());
-    for (offset, hit) in matches.into_iter().enumerate() {
-        if let Some(rr) = hit {
-            left_rows.push(u32::try_from(start + offset).expect("row fits u32"));
-            right_rows.push(rr);
-        }
-    }
-    (left_rows, right_rows)
+struct InnerColCtx<'a> {
+    work: &'a DimJoinWork,
+    left_batch: &'a RecordBatch,
+    chunk: DimChunk,
+    left_rows: &'a [u32],
+    right_rows: &'a [u32],
+    join_rows: JoinRows<'a>,
 }
 
-fn eval_inner_output(
+fn eval_inner_col(
     out: &DimOutput,
-    left_batch: &RecordBatch,
-    right_batch: &RecordBatch,
-    left_idx: &UInt32Array,
-    right_idx: &UInt32Array,
-    left_rows: &[u32],
-    right_rows: &[u32],
+    ctx: &InnerColCtx<'_>,
+    left_idx: &mut Option<UInt32Array>,
 ) -> DataFusionResult<ArrayRef> {
+    let all_matched = ctx.right_rows.len() == ctx.chunk.len;
     match out {
-        DimOutput::LeftCol(i) => Ok(take(left_batch.column(*i).as_ref(), left_idx, None)?),
-        DimOutput::RightCol(i) => Ok(take(right_batch.column(*i).as_ref(), right_idx, None)?),
-        DimOutput::FloatExpr(expr) => Ok(eval_expr_inner_join(
-            expr,
-            left_batch,
-            right_batch,
-            left_rows,
-            right_rows,
-        )),
+        DimOutput::LeftCol(i) if all_matched => Ok(ctx
+            .left_batch
+            .column(*i)
+            .slice(ctx.chunk.start, ctx.chunk.len)),
+        DimOutput::LeftCol(i) => {
+            let idx = left_idx.get_or_insert_with(|| {
+                UInt32Array::from_iter_values(ctx.left_rows.iter().copied())
+            });
+            Ok(take(ctx.left_batch.column(*i).as_ref(), idx, None)?)
+        }
+        DimOutput::RightCol(i) => {
+            gather_right_inner(ctx.work.right_batch.column(*i), ctx.right_rows)
+        }
+        DimOutput::FloatExpr(expr) => {
+            let eval = eval_float_expr(expr, ctx.left_batch, &ctx.work.right_batch, ctx.join_rows);
+            Ok(finish_float_eval(eval, ctx.right_rows.len()))
+        }
     }
 }
 
@@ -713,33 +996,40 @@ fn eval_chunk_inner(
     schema: &SchemaRef,
 ) -> DataFusionResult<Option<RecordBatch>> {
     let left_batch = &work.left_batches[chunk.batch_idx];
-    let matches = probe_left_slice(
+    let (left_rows, right_rows) = probe_inner_slice(
         left_batch,
         work.left_key,
         chunk.start,
         chunk.len,
         &work.key_map,
     );
-    let (left_rows, right_rows) = collect_inner_matches(matches, chunk.start);
-    if left_rows.is_empty() {
+    if right_rows.is_empty() {
         return Ok(None);
     }
-    let left_idx = UInt32Array::from(left_rows.clone());
-    let right_idx = UInt32Array::from(right_rows.clone());
+    let join_rows = if right_rows.len() == chunk.len {
+        JoinRows::InnerContiguous {
+            left_start: chunk.start,
+            right_rows: &right_rows,
+        }
+    } else {
+        JoinRows::InnerFiltered {
+            left_rows: &left_rows,
+            right_rows: &right_rows,
+        }
+    };
+    let ctx = InnerColCtx {
+        work,
+        left_batch,
+        chunk,
+        left_rows: &left_rows,
+        right_rows: &right_rows,
+        join_rows,
+    };
+    let mut left_idx = None;
     let cols = work
         .outputs
         .iter()
-        .map(|out| {
-            eval_inner_output(
-                out,
-                left_batch,
-                &work.right_batch,
-                &left_idx,
-                &right_idx,
-                &left_rows,
-                &right_rows,
-            )
-        })
+        .map(|out| eval_inner_col(out, &ctx, &mut left_idx))
         .collect::<DataFusionResult<Vec<_>>>()?;
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), cols)?))
 }

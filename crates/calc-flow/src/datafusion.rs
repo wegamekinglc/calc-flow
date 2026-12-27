@@ -1191,11 +1191,13 @@ impl DataFusionRuntime {
             query,
             tables,
             Arc::new(dataframe.schema().as_arrow().clone()),
-            partitions,
             (allow_projection || allow_unordered).then_some(dataframe.logical_plan()),
-            allow_projection,
-            allow_unordered,
-            &self.config,
+            native::NativePlanOptions {
+                partitions,
+                allow_native_projection: allow_projection,
+                allow_unordered_native: allow_unordered,
+                config: &self.config,
+            },
         )
         .await;
         let (physical_plan, native_audit) = match native_plan {

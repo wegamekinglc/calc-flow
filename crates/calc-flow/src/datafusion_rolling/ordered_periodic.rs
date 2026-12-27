@@ -270,46 +270,86 @@ fn copy_lane_op_slice(
     }
 }
 
-fn run_entity_lanes_producer(
+fn stitch_batch_range(
+    plan: &PeriodicPlan,
+    lane_results: &[Vec<Vec<Vec<f64>>>],
+    ranges: &[Range<usize>],
+    offsets: &[usize],
+    batch_range: Range<usize>,
+    size: usize,
+    schema: &SchemaRef,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let mut out = Vec::new();
+    for b_idx in batch_range {
+        let batch = &plan.batches[b_idx];
+        let refs: Vec<&Vec<Vec<f64>>> = lane_results.iter().map(|r| &r[b_idx]).collect();
+        let op_vals =
+            stitch_lane_batch(&refs, ranges, plan.ops.len(), batch.num_rows(), plan.width);
+        out.extend(emit_batch_slices(
+            plan,
+            batch,
+            op_vals,
+            offsets[b_idx],
+            size,
+            schema,
+        )?);
+    }
+    Ok(out)
+}
+
+fn eval_entity_lanes_all(
     plan: &PeriodicPlan,
     schema: &SchemaRef,
     size: usize,
-    metrics: &BaselineMetrics,
-    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
     stop: &CancellationToken,
-) {
-    let timer = metrics.elapsed_compute().timer();
+) -> DataFusionResult<Vec<RecordBatch>> {
     let ranges = split_ranges(plan.width, plan.lanes);
     let mut lane_states: Vec<Vec<OpLaneState>> = ranges
         .iter()
         .map(|range| make_op_states(plan, range.clone()))
         .collect();
-    let super_chunks = build_super_chunks(&plan.batches, 1);
-    let mut base_tick = 0_usize;
-    for chunk_range in super_chunks {
-        if stop.is_cancelled() {
-            break;
-        }
-        let slice = &plan.batches[chunk_range];
-        let Some(lane_results) = run_lanes_super_chunk(plan, &mut lane_states, slice, stop) else {
-            break;
-        };
-        if !emit_stitched_chunk(
+    let lane_results = run_lanes_super_chunk(plan, &mut lane_states, &plan.batches, stop)
+        .ok_or_else(|| DataFusionError::Execution("ordered periodic window cancelled".into()))?;
+    let offsets = tick_offsets(&plan.batches, plan.width);
+    let stitch_lanes = plan.lanes.min(plan.batches.len()).max(1);
+    if stitch_lanes <= 1 {
+        return stitch_batch_range(
             plan,
-            slice,
             &lane_results,
             &ranges,
-            &mut base_tick,
+            &offsets,
+            0..plan.batches.len(),
             size,
             schema,
-            tx,
-            metrics,
-            stop,
-        ) {
-            break;
-        }
+        );
     }
-    timer.done();
+    let batch_ranges = split_ranges(plan.batches.len(), stitch_lanes);
+    let parts: Vec<DataFusionResult<Vec<RecordBatch>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = batch_ranges
+            .into_iter()
+            .map(|br| {
+                let lane_ref = &lane_results;
+                let range_ref = &ranges;
+                let off_ref = &offsets;
+                scope.spawn(move || {
+                    stitch_batch_range(plan, lane_ref, range_ref, off_ref, br, size, schema)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(DataFusionError::Execution("stitch lane panicked".into()))
+                })
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend(part?);
+    }
+    Ok(out)
 }
 
 fn run_lanes_super_chunk(
@@ -328,39 +368,6 @@ fn run_lanes_super_chunk(
             .map(|h| h.join().ok().flatten())
             .collect()
     })
-}
-
-#[allow(clippy::too_many_arguments, reason = "internal entity-lane emitter")]
-fn emit_stitched_chunk(
-    plan: &PeriodicPlan,
-    slice: &[RecordBatch],
-    lane_results: &[Vec<Vec<Vec<f64>>>],
-    ranges: &[Range<usize>],
-    base_tick: &mut usize,
-    size: usize,
-    schema: &SchemaRef,
-    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
-    metrics: &BaselineMetrics,
-    stop: &CancellationToken,
-) -> bool {
-    for (local, batch) in slice.iter().enumerate() {
-        let refs: Vec<&Vec<Vec<f64>>> = lane_results.iter().map(|r| &r[local]).collect();
-        let op_vals =
-            stitch_lane_batch(&refs, ranges, plan.ops.len(), batch.num_rows(), plan.width);
-        match emit_batch_slices(plan, batch, op_vals, *base_tick, size, schema) {
-            Ok(emitted) => {
-                if !send_batches(emitted, tx, metrics, stop) {
-                    return false;
-                }
-            }
-            Err(error) => {
-                let _ = tx.blocking_send(Err(error));
-                return false;
-            }
-        }
-        *base_tick += batch.num_rows() / plan.width;
-    }
-    true
 }
 
 fn send_batches(
@@ -398,10 +405,40 @@ impl PeriodicPlan {
                 self.execute_parallel_chunks(schema, size, metrics)
             }
             PeriodicExecMode::EntityLanes if self.lanes >= 2 => {
-                self.execute_offload(schema, size, metrics, true)
+                self.execute_entity_lanes(schema, size, metrics)
             }
-            _ => self.execute_offload(schema, size, metrics, false),
+            _ => self.execute_offload(schema, size, metrics),
         }
+    }
+
+    fn execute_entity_lanes(
+        self: &Arc<Self>,
+        schema: SchemaRef,
+        size: usize,
+        metrics: BaselineMetrics,
+    ) -> SendableRecordBatchStream {
+        let plan = Arc::clone(self);
+        let output = Arc::clone(&schema);
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let fut = async move {
+            let _guard = stop.drop_guard();
+            SpawnedTask::spawn_blocking(move || {
+                let timer = metrics.elapsed_compute().timer();
+                let res = eval_entity_lanes_all(&plan, &output, size, &worker_stop)?;
+                let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+                metrics.record_output(rows);
+                timer.done();
+                Ok::<_, DataFusionError>(res)
+            })
+            .await
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+        };
+        let s = stream::once(fut).flat_map(|res| match res {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+            Err(err) => stream::iter(vec![Err(err)]),
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, s))
     }
 
     fn execute_parallel_chunks(
@@ -450,7 +487,6 @@ impl PeriodicPlan {
         schema: SchemaRef,
         size: usize,
         metrics: BaselineMetrics,
-        entity_lanes: bool,
     ) -> SendableRecordBatchStream {
         let (tx, rx) = mpsc::channel(32);
         let plan = Arc::clone(self);
@@ -458,11 +494,7 @@ impl PeriodicPlan {
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
         let handle = SpawnedTask::spawn_blocking(move || {
-            if entity_lanes {
-                run_entity_lanes_producer(&plan, &output, size, &metrics, &tx, &worker_stop);
-            } else {
-                run_serial_producer(&plan, &output, size, &metrics, &tx, &worker_stop);
-            }
+            run_serial_producer(&plan, &output, size, &metrics, &tx, &worker_stop);
         });
         let guard = Arc::new(stop.drop_guard());
         let stream = stream::unfold((rx, guard, handle), |(mut rx, guard, handle)| async move {

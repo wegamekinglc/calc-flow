@@ -754,73 +754,82 @@ fn try_prepare_periodic(
     };
     finish_periodic(
         batches,
-        columns,
-        extra_value_cols,
-        allow_integer_value,
-        width,
-        kind,
-        partitions,
+        PeriodicPrep {
+            columns,
+            extra_value_cols,
+            allow_integer_value,
+            width,
+            kind,
+            partitions,
+        },
         stop,
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal periodic layout builder"
-)]
-fn finish_periodic_layout(
-    batches: Vec<RecordBatch>,
+#[derive(Clone, Copy)]
+struct PeriodicPrep<'a> {
+    columns: OrderedColumns,
+    extra_value_cols: &'a [usize],
+    allow_integer_value: bool,
+    width: usize,
+    kind: ParallelExactKind,
+    partitions: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LayoutParams {
     columns: OrderedColumns,
     width: usize,
     total_rows: usize,
     lanes: usize,
     collect_sums: bool,
     order_only: bool,
+}
+
+fn finish_periodic_layout(
+    batches: Vec<RecordBatch>,
+    params: LayoutParams,
     meta: &[BatchMeta],
 ) -> PeriodicStatus {
     if !meta.windows(2).all(|pair| pair[0].last < pair[1].first) {
         return PeriodicStatus::Invalid;
     }
-    let exact_parallel = lanes > 1 && (order_only || meta.iter().all(|item| item.exact));
-    let batch_prefix_sums = (exact_parallel && collect_sums)
-        .then(|| build_prefix_sums(meta, width))
+    let exact_parallel =
+        params.lanes > 1 && (params.order_only || meta.iter().all(|item| item.exact));
+    let batch_prefix_sums = (exact_parallel && params.collect_sums)
+        .then(|| build_prefix_sums(meta, params.width))
         .flatten();
     PeriodicStatus::Ready(PreparedInput {
         batches: batches.into(),
-        columns,
+        columns: params.columns,
         layout: EntityLayout::Periodic {
-            width,
+            width: params.width,
             exact_parallel,
             batch_prefix_sums,
         },
-        total_rows,
+        total_rows: params.total_rows,
     })
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal periodic preparation")]
 fn finish_periodic(
     batches: Vec<RecordBatch>,
-    columns: OrderedColumns,
-    extra_value_cols: &[usize],
-    allow_integer_value: bool,
-    width: usize,
-    kind: ParallelExactKind,
-    partitions: usize,
+    prep: PeriodicPrep<'_>,
     stop: &CancellationToken,
 ) -> PeriodicStatus {
-    let Some(pattern) = KeyPattern::from_prefix(batches[0].column(columns.key).as_ref(), width)
+    let Some(pattern) =
+        KeyPattern::from_prefix(batches[0].column(prep.columns.key).as_ref(), prep.width)
     else {
         return PeriodicStatus::Invalid;
     };
     let total_rows = batches.iter().map(RecordBatch::num_rows).sum();
-    let lanes = chunk_lanes(batches.len(), total_rows, partitions);
-    let (max_exact_abs, collect_sums) = exact_abs_limit(kind, total_rows, width);
+    let lanes = chunk_lanes(batches.len(), total_rows, prep.partitions);
+    let (max_exact_abs, collect_sums) = exact_abs_limit(prep.kind, total_rows, prep.width);
     let spec = PeriodicSpec {
-        columns,
-        extra_value_cols,
-        allow_integer_value,
+        columns: prep.columns,
+        extra_value_cols: prep.extra_value_cols,
+        allow_integer_value: prep.allow_integer_value,
         pattern: &pattern,
-        width,
+        width: prep.width,
         total_batches: batches.len(),
         max_exact_abs: if lanes > 1 { max_exact_abs } else { 0.0 },
         collect_sums: collect_sums && lanes > 1,
@@ -828,12 +837,14 @@ fn finish_periodic(
     match validate_periodic_all(&batches, &spec, lanes, stop) {
         Ok(meta) => finish_periodic_layout(
             batches,
-            columns,
-            width,
-            total_rows,
-            lanes,
-            collect_sums,
-            matches!(kind, ParallelExactKind::OrderOnly),
+            LayoutParams {
+                columns: prep.columns,
+                width: prep.width,
+                total_rows,
+                lanes,
+                collect_sums,
+                order_only: matches!(prep.kind, ParallelExactKind::OrderOnly),
+            },
             &meta,
         ),
         Err(true) => PeriodicStatus::Invalid,
