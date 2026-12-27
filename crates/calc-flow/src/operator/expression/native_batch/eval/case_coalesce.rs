@@ -565,30 +565,38 @@ fn match_sign_valid_cond(cond: &BoolExpr) -> Option<usize> {
     (a == b && b == c).then_some(*a)
 }
 
-fn match_sign_body(expr: &FloatExpr, idx: usize) -> bool {
+fn match_single_lit_case(expr: &FloatExpr) -> Option<(&BoolExpr, f64, &FloatExpr)> {
     let FloatExpr::Case {
-        branches: outer,
-        else_expr: Some(outer_else),
+        branches,
+        else_expr: Some(else_expr),
     } = expr
     else {
-        return false;
+        return None;
     };
-    let [(gt_cond, FloatExpr::Lit(pos))] = outer.as_slice() else {
-        return false;
+    let [(cond, FloatExpr::Lit(val))] = branches.as_slice() else {
+        return None;
     };
-    let FloatExpr::Case {
-        branches: inner,
-        else_expr: Some(inner_else),
-    } = outer_else.as_ref()
-    else {
-        return false;
-    };
-    let [(lt_cond, FloatExpr::Lit(neg))] = inner.as_slice() else {
-        return false;
-    };
+    Some((cond, *val, else_expr.as_ref()))
+}
+
+fn is_zero_f64_lit(expr: &FloatExpr) -> bool {
+    matches!(expr, FloatExpr::Lit(z) if z.to_bits() == 0.0_f64.to_bits())
+}
+
+fn sign_lits_match(pos: f64, neg: f64, inner_else: &FloatExpr) -> bool {
     pos.to_bits() == 1.0_f64.to_bits()
         && neg.to_bits() == (-1.0_f64).to_bits()
-        && matches!(inner_else.as_ref(), FloatExpr::Lit(z) if z.to_bits() == 0.0_f64.to_bits())
+        && is_zero_f64_lit(inner_else)
+}
+
+fn match_sign_body(expr: &FloatExpr, idx: usize) -> bool {
+    let Some((gt_cond, pos, outer_else)) = match_single_lit_case(expr) else {
+        return false;
+    };
+    let Some((lt_cond, neg, inner_else)) = match_single_lit_case(outer_else) else {
+        return false;
+    };
+    sign_lits_match(pos, neg, inner_else)
         && is_col_lit_bound(gt_cond, CmpOp::Gt, idx, 0.0)
         && is_col_lit_bound(lt_cond, CmpOp::Lt, idx, 0.0)
 }
@@ -642,6 +650,33 @@ fn try_fused_f64_sign(
     Some((out, nulls))
 }
 
+fn match_extremum_cond(cond: &BoolExpr) -> Option<(CmpOp, usize, usize)> {
+    let BoolExpr::CmpFloat { op, left, right } = cond else {
+        return None;
+    };
+    if !matches!(op, CmpOp::GtEq | CmpOp::LtEq) {
+        return None;
+    }
+    Some((
+        *op,
+        match_nan_to_null_col(left)?,
+        match_nan_to_null_col(right)?,
+    ))
+}
+
+fn match_coalesce_pair(else_expr: Option<&FloatExpr>) -> Option<(usize, usize)> {
+    let Some(FloatExpr::Coalesce(args)) = else_expr else {
+        return None;
+    };
+    let [first, second] = args.as_slice() else {
+        return None;
+    };
+    Some((
+        match_nan_to_null_col(first)?,
+        match_nan_to_null_col(second)?,
+    ))
+}
+
 fn match_extremum_pair(
     branches: &[(BoolExpr, FloatExpr)],
     else_expr: Option<&FloatExpr>,
@@ -649,25 +684,9 @@ fn match_extremum_pair(
     let [(cond, then_expr)] = branches else {
         return None;
     };
-    let BoolExpr::CmpFloat { op, left, right } = cond else {
-        return None;
-    };
-    if !matches!(op, CmpOp::GtEq | CmpOp::LtEq) {
-        return None;
-    }
-    let a = match_nan_to_null_col(left)?;
-    let b = match_nan_to_null_col(right)?;
-    if match_nan_to_null_col(then_expr) != Some(a) {
-        return None;
-    }
-    let Some(FloatExpr::Coalesce(args)) = else_expr else {
-        return None;
-    };
-    let [first, second] = args.as_slice() else {
-        return None;
-    };
-    (match_nan_to_null_col(first) == Some(b) && match_nan_to_null_col(second) == Some(a))
-        .then_some((*op, a, b))
+    let (op, a, b) = match_extremum_cond(cond)?;
+    let (first, second) = match_coalesce_pair(else_expr)?;
+    (match_nan_to_null_col(then_expr) == Some(a) && first == b && second == a).then_some((op, a, b))
 }
 
 #[inline]

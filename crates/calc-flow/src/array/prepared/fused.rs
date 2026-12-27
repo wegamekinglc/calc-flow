@@ -181,6 +181,27 @@ fn collect_input_slices<'a>(inputs: &[&'a NativeArray], shape: &[usize]) -> Opti
     Some(slices)
 }
 
+fn inputs_are_valid(
+    input_count: usize,
+    descriptors: &[Descriptor],
+    steps: &[Step],
+    output_slot: usize,
+) -> bool {
+    output_slot >= input_count
+        && steps.len() >= 2
+        && descriptors[..input_count]
+            .iter()
+            .all(|desc| desc.dtype == ArrayDType::Float64)
+}
+
+fn init_input_slots(total_slots: usize, input_count: usize) -> Vec<Option<FusedOperand>> {
+    let mut slot_map = vec![None; total_slots];
+    for (idx, slot) in slot_map.iter_mut().enumerate().take(input_count) {
+        *slot = Some(FusedOperand::Input(idx));
+    }
+    slot_map
+}
+
 impl FusedFloatGraph {
     pub(super) fn try_compile(
         input_count: usize,
@@ -192,18 +213,10 @@ impl FusedFloatGraph {
         let [output] = outputs else {
             return None;
         };
-        let valid_inputs = output.slot >= input_count
-            && steps.len() >= 2
-            && descriptors[..input_count]
-                .iter()
-                .all(|desc| desc.dtype == ArrayDType::Float64);
-        if !valid_inputs {
+        if !inputs_are_valid(input_count, descriptors, steps, output.slot) {
             return None;
         }
-        let mut slot_map: Vec<Option<FusedOperand>> = vec![None; descriptors.len()];
-        for (idx, slot) in slot_map.iter_mut().enumerate().take(input_count) {
-            *slot = Some(FusedOperand::Input(idx));
-        }
+        let mut slot_map = init_input_slots(descriptors.len(), input_count);
         let mut fused_steps = Vec::with_capacity(steps.len());
         let mut next_temp = 0usize;
         for (&kind, step) in step_kinds.iter().zip(steps) {
