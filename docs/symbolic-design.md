@@ -62,23 +62,30 @@ device value can coexist. Subsequent micro-batches reuse the placed weights.
 
 Each [Runtime](../python/calc_flow/pipeline.py) keys its symbolic compile cache
 by program identity, execution mode, declarations, and capability/version facts.
-Batch entries retain immutable plans. Stream entries retain successfully
-compiled immutable project JSON, and each compile creates a fresh native
-owning plan because the runner consumes it. A restart recompiles the same
-declaration and creates fresh bindings and a runner.
-Convenience `compute`/`collect` calls bypass cached plan instances and do not
-reset or replace them. Each `stream` result owner also compiles a fresh stream
-plan; the native job then retains state for that owner's lifetime. `Program.to_project` exports data without adding a new
-plan lifecycle. Registration changes invalidate that runtime's cache. The cache is bounded
-and belongs to the runtime instance; it is not a cross-run DataFusion session
-cache.
+Explicit batch compilation can return the same plan for a matching key.
+Stream entries retain successfully compiled immutable project JSON. Each
+stream compilation creates a fresh owning plan because the runner consumes
+it. Each `stream` result owner keeps state in its own native job. A restart
+requires a new plan, bindings and runner. `Program.to_project` exports data
+without creating a plan.
+
+Table `compute` and `collect`, including their async forms, can reuse lowered
+project JSON and binding names. A separate cache on the same runtime holds
+up to 128 compiled plan templates. The key combines the program fingerprint,
+DataFusion configuration and ordered input declaration digests. On a hit,
+the [collection adapter](../python/calc_flow/compute.py) forks the stateless
+plan and binds the current inputs. Forks share the compiled graph and its
+query templates. Execution state stays local to each call. Plans containing
+external batch operators require separate compilation. Convenience calls
+leave explicitly compiled plans and their state untouched.
 
 An independent runtime-local schema cache holds at most 128 immutable Arrow
 schemas. Its key contains the ordered projection, filter, and exact serialized
 input schema for expression planning. SQL entries include query text and sorted
 alias/schema pairs. Only successful native planning enters the cache. Successful
-registrations clear it alongside the compile cache. It retains planning
-metadata and does not retain user rows, running state, or DataFusion sessions.
+registrations clear it alongside the compile and collection plan caches.
+The schema cache retains only planning metadata. It stores no user rows,
+running state or DataFusion sessions.
 
 `Program.explain` reports deterministic physical sharing and state/copy facts,
 not a measurement of latency, peak memory, or throughput. Execution timings,

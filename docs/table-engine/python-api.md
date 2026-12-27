@@ -183,16 +183,19 @@ collect one native ArrayExpr with `collect_array`. Mixed table/array Program
 results remain unsupported. See the
 [capability matrix](../symbolic-api.md#symbolic-declarations-and-static-analysis).
 
-Omitting `runtime` for table collection selects the process default `Runtime`;
-its bounded lowering cache is shared by those calls. Pass one explicitly for
-registered providers/UDFs. Native `collect_array` requires an explicit runtime.
-Every convenience `compute` or `collect` call creates
-a fresh batch plan, including repeated/concurrent calls using the same runtime.
-Rolling state does not carry between those calls, and explicitly compiled cached
-plans are neither reused nor reset. Use explicit plans for snapshot/restore/reset,
-state reuse, timings, and DataFusion metrics.
+Omitting `runtime` for table collection selects the process default `Runtime`.
+Pass one explicitly for registered providers or UDFs. Native `collect_array`
+requires an explicit runtime.
 
-Explicit batch plans also retain up to eight input-free DataFusion query templates
+Repeated `compute` and table `collect` calls on the same runtime, including
+async calls, can [reuse a compiled stateless plan](../symbolic-design.md#compile-cache-and-inspection).
+Each call binds the current inputs to an independent plan. Rolling history
+starts empty even when calls overlap. Plans with external batch operators
+compile separately on each call. Convenience calls leave the plan returned
+by `Program.compile_batch` untouched. Use that explicit plan for state reuse,
+snapshot/restore/reset, timings and DataFusion metrics.
+
+Each compiled batch graph can retain up to eight input-free DataFusion query templates
 for repeated immutable queries whose physical plans contain only
 data-independent operators (projections, filters, aggregates, unions, sorts
 and repartitions) over in-memory scans of the registered tables. Joins keep
@@ -200,12 +203,11 @@ planning every run because their build side is chosen from statistics, and
 limited queries keep planning because top-k operators carry execution-updated
 pruning filters.
 Reuse requires the same query, aliases, exact Arrow schemas including metadata,
-and effective partition count. The compiled graph owns its configuration and UDF
-snapshot; templates are private to that graph. Each execution binds new input
-rows into a fresh physical tree and retains its own session, memory accounting,
-metrics and cancellation. Ineligible queries retain normal planning. The first
-execution prepares the template; convenience collection calls keep creating
-fresh plans as described above.
+and effective partition count. The compiled graph owns its configuration and
+UDF snapshot. Independent plans forked from that graph share its templates.
+Each execution binds new rows into a fresh physical tree and keeps its own
+memory accounting, metrics and cancellation. Ineligible queries use normal
+planning.
 
 Project export saves the native graph with input placeholders or
 [connector bindings](projects.md). Live data, builder functions, Python

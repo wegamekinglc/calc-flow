@@ -26,8 +26,11 @@ shared stages, or several outputs. It returns Arrow tables in logical output
 order. Project export uses `Program.to_project` and serializes only existing
 project-v3 graph/input fields; aliases and live data stay in Python.
 
-Every convenience batch call compiles a fresh native plan, including calls with
-the same runtime. This isolates state without touching an explicitly cached plan.
+The adapter looks up a [stateless plan template](../symbolic-design.md#compile-cache-and-inspection)
+before lowering. On a hit it forks the plan and binds the current batches.
+On a miss it can reuse the lowered document for native compilation. Plans
+with external batch operators are compiled separately for each call.
+
 Async entry points copy mappings and capture Batch references at call time,
 then await the native cancellation-aware execution bridge. Arrow buffers remain
 shared and their storage must stay read-only through execution. Schema/field

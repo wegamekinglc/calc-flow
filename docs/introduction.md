@@ -76,9 +76,11 @@ result = cf.compute(data, lambda t: t.select(total=t["a"] + t["b"]))
 assert result.to_pydict() == {"total": [3, 7]}
 ```
 
-`compute` calls the synchronous builder once, compiles its returned table
-expression, and executes in the Rust runtime. The result contains only `total`;
-the caller's Arrow table remains unchanged. Run
+`compute` calls the synchronous builder once per call and executes the
+returned expression in the Rust runtime. Repeated calls can reuse a
+[compiled plan](table-engine/python-api.md#reusable-programs-and-collection)
+with new input data. The result contains only `total`. The caller's Arrow
+table remains unchanged. Run
 [example 01](../examples/01_datafusion_pipeline.py) for order totals, named
 outputs, projection, and filtering.
 
