@@ -162,7 +162,7 @@ async fn regression_on_sequence_keeps_shared_outputs_columnar() {
     op.process_data("input", mean_batch(input.clone()), &context, &mut output)
         .await
         .unwrap();
-    assert!(op.state.pending_columnar.is_some());
+    assert!(!op.state.pending_columnar.is_empty());
     op.on_end(&context, &mut output).await.unwrap();
     let emitted = output.drain("output");
     let record = &emitted[0]

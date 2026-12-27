@@ -366,6 +366,21 @@ fn preserves_null_widths(record: &RecordBatch) -> bool {
     })
 }
 
+pub(super) fn first_time(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> i64 {
+    times(record, compiled).value(0)
+}
+
+pub(super) fn last_time(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> i64 {
+    let stamps = times(record, compiled);
+    stamps.value(stamps.len() - 1)
+}
+
+pub(super) fn last_group_start(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> usize {
+    let stamps = times(record, compiled).values();
+    let last = stamps[stamps.len() - 1];
+    stamps.partition_point(|&time| time < last)
+}
+
 pub(super) fn closed_rows(
     input: &RecordBatch,
     compiled: &CompiledCrossSectionSpec,
@@ -376,21 +391,14 @@ pub(super) fn closed_rows(
         .partition_point(|&time| time <= watermark.as_micros())
 }
 
-pub(super) fn compact_last_group(
+pub(super) fn compact_tail(
     input: &RecordBatch,
     first_open: usize,
-    compiled: &CompiledCrossSectionSpec,
     node_id: &str,
-) -> Result<Option<RecordBatch>> {
-    let times = times(input, compiled).values();
-    if times[first_open] != times[times.len() - 1] {
-        return Ok(None);
-    }
+) -> Result<RecordBatch> {
     // Take releases the closed rows' backing buffers from retained state.
-    let indices = UInt64Array::from_iter_values(first_open as u64..times.len() as u64);
-    take_record_batch(input, &indices)
-        .map(Some)
-        .map_err(|error| operator_error(node_id, &error.to_string()))
+    let indices = UInt64Array::from_iter_values(first_open as u64..input.num_rows() as u64);
+    take_record_batch(input, &indices).map_err(|error| operator_error(node_id, &error.to_string()))
 }
 
 pub(super) fn build_record(

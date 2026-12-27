@@ -65,7 +65,7 @@ impl PendingSlab<'_> {
         plan: &RollingKernelPlan,
         context: &'a StreamOperatorContext<'_>,
     ) -> Option<Schedule<'a>> {
-        if !context.job().checkpointing() || !plan.periodic_numeric() {
+        if !plan.periodic_numeric() {
             return None;
         }
         let window = plan.paged_max_window();

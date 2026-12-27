@@ -587,21 +587,137 @@ fn locator_record(columns: LocatorColumns) -> Result<RecordBatch> {
         .map_err(|error| page_error(error.to_string()))
 }
 
-pub(super) fn restore(
+fn restore_one_side_run(
+    state: &mut Side,
+    run_prefix: &str,
     name: &str,
+    payload: &StateSegment,
+    segments: &BTreeMap<String, StateSegment>,
+    expected: &mut BTreeSet<String>,
+    seen_runs: &mut BTreeSet<RunId>,
+) -> Result<()> {
+    let identity_name = name
+        .strip_suffix("payload")
+        .expect("payload suffix")
+        .to_owned()
+        + "identity";
+    let identity = decode_record(
+        segments
+            .get(&identity_name)
+            .ok_or_else(|| page_error("missing run identity"))?,
+    )?;
+    let (id, live) = restore_run(payload, &identity)?;
+    if name != format!("{run_prefix}{}/payload", id.0)
+        || !seen_runs.insert(id)
+        || state.runs.insert(id, live).is_some()
+    {
+        return Err(page_error("duplicated or misnamed run identifier"));
+    }
+    expected.insert(name.to_owned());
+    expected.insert(identity_name);
+    Ok(())
+}
+
+fn restore_side_runs(
+    state: &mut Side,
+    prefix: &str,
+    segments: &BTreeMap<String, StateSegment>,
+    expected: &mut BTreeSet<String>,
+    seen_runs: &mut BTreeSet<RunId>,
+) -> Result<()> {
+    let run_prefix = format!("{prefix}/run-");
+    for (name, payload) in segments
+        .iter()
+        .filter(|(name, _)| name.starts_with(&run_prefix) && name.ends_with("/payload"))
+    {
+        restore_one_side_run(
+            state,
+            &run_prefix,
+            name,
+            payload,
+            segments,
+            expected,
+            seen_runs,
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_side_control(state: &mut Side, control: &SideControl) -> Result<()> {
+    let expiration_head = usize::try_from(control.expiration_head)
+        .map_err(|_| page_error("expiration head exceeds usize"))?;
+    if state.expiration_head != expiration_head {
+        return Err(page_error("expiration head differs from its index"));
+    }
+    state.next_row_id = control.next_row_id;
+    state.rows = usize::try_from(control.rows).map_err(|_| page_error("side rows exceed usize"))?;
+    state.bytes =
+        usize::try_from(control.bytes).map_err(|_| page_error("side bytes exceed usize"))?;
+    state.expiration_head = expiration_head;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_side_state(
+    side: usize,
+    state: &mut Side,
     spec: &super::super::StreamJoinSpec,
+    control: &SideControl,
+    combine_expiration: bool,
+    segments: &BTreeMap<String, StateSegment>,
+    expected: &mut BTreeSet<String>,
+    seen_runs: &mut BTreeSet<RunId>,
+) -> Result<()> {
+    let prefix = if side == 0 { "left" } else { "right" };
+    let allow_witnesses = side == 0 && spec.join_type != super::StreamJoinType::Inner;
+    restore_index_pages(
+        state,
+        prefix,
+        segments,
+        expected,
+        allow_witnesses,
+        combine_expiration,
+    )?;
+    restore_side_runs(state, prefix, segments, expected, seen_runs)?;
+    apply_side_control(state, control)
+}
+
+fn side_has_out_of_range_group(side: &Side, key_count: usize) -> bool {
+    let bad_run = side.runs.values().any(|live| {
+        live.run
+            .groups
+            .iter()
+            .any(|group| group.index() >= key_count)
+    });
+    let bad_bucket = side.buckets.keys().any(|group| group.index() >= key_count);
+    bad_run || bad_bucket
+}
+
+fn validate_restored_coverage(
+    segments: &BTreeMap<String, StateSegment>,
+    expected: &BTreeSet<String>,
+    sides: &[Side; 2],
+    key_count: usize,
+) -> Result<()> {
+    let extra_page = segments.keys().any(|name| !expected.contains(name));
+    let bad_group = sides
+        .iter()
+        .any(|side| side_has_out_of_range_group(side, key_count));
+    if extra_page || bad_group {
+        return Err(page_error("snapshot contains undescribed pages or groups"));
+    }
+    Ok(())
+}
+
+fn decode_control_and_keys(
     segments: &BTreeMap<String, StateSegment>,
     keys: &mut KeyStore,
-) -> Result<RunState> {
+) -> Result<Control> {
     let control: Control = decode_json(
         segments
             .get("control")
             .ok_or_else(|| page_error("missing control"))?,
     )?;
-    let packed = PACKED_BUCKET_PAGES
-        .iter()
-        .any(|name| segments.contains_key(*name));
-    let combine_expiration = combined_index_layout(control.version, packed, spec.join_type)?;
     let key_record = decode_record(
         segments
             .get("keys")
@@ -609,75 +725,41 @@ pub(super) fn restore(
     )?;
     keys.restore(&key_record)
         .map_err(|error| page_error(error.to_string()))?;
+    Ok(control)
+}
+
+pub(super) fn restore(
+    name: &str,
+    spec: &super::super::StreamJoinSpec,
+    segments: &BTreeMap<String, StateSegment>,
+    keys: &mut KeyStore,
+) -> Result<RunState> {
+    let control = decode_control_and_keys(segments, keys)?;
+    let packed = PACKED_BUCKET_PAGES
+        .iter()
+        .any(|name| segments.contains_key(*name));
+    let combine_expiration = combined_index_layout(control.version, packed, spec.join_type)?;
     let mut expected = BTreeSet::from(["control".to_owned(), "keys".to_owned()]);
     let mut seen_runs = BTreeSet::new();
     let mut sides = [Side::empty(), Side::empty()];
     for (side, state) in sides.iter_mut().enumerate() {
-        let prefix = if side == 0 { "left" } else { "right" };
-        let allow_witnesses = side == 0 && spec.join_type != super::StreamJoinType::Inner;
-        restore_index_pages(
+        restore_side_state(
+            side,
             state,
-            prefix,
+            spec,
+            &control.sides[side],
+            combine_expiration,
             segments,
             &mut expected,
-            allow_witnesses,
-            combine_expiration,
+            &mut seen_runs,
         )?;
-        for (name, payload) in segments.iter().filter(|(name, _)| {
-            name.starts_with(&format!("{prefix}/run-")) && name.ends_with("/payload")
-        }) {
-            let identity_name = name
-                .strip_suffix("payload")
-                .expect("payload suffix")
-                .to_owned()
-                + "identity";
-            let identity = decode_record(
-                segments
-                    .get(&identity_name)
-                    .ok_or_else(|| page_error("missing run identity"))?,
-            )?;
-            let (id, live) = restore_run(payload, &identity)?;
-            if name != &format!("{prefix}/run-{}/payload", id.0)
-                || !seen_runs.insert(id)
-                || state.runs.insert(id, live).is_some()
-            {
-                return Err(page_error("duplicated or misnamed run identifier"));
-            }
-            expected.insert(name.clone());
-            expected.insert(identity_name);
-        }
-        let control = &control.sides[side];
-        if state.expiration_head
-            != usize::try_from(control.expiration_head)
-                .map_err(|_| page_error("expiration head exceeds usize"))?
-        {
-            return Err(page_error("expiration head differs from its index"));
-        }
-        state.next_row_id = control.next_row_id;
-        state.rows =
-            usize::try_from(control.rows).map_err(|_| page_error("side rows exceed usize"))?;
-        state.bytes =
-            usize::try_from(control.bytes).map_err(|_| page_error("side bytes exceed usize"))?;
-        state.expiration_head = usize::try_from(control.expiration_head)
-            .map_err(|_| page_error("expiration head exceeds usize"))?;
     }
-    if segments.keys().any(|name| !expected.contains(name))
-        || sides.iter().any(|side| {
-            side.runs.values().any(|live| {
-                live.run
-                    .groups
-                    .iter()
-                    .any(|group| group.index() >= keys.len())
-            }) || side.buckets.keys().any(|group| group.index() >= keys.len())
-        })
-    {
-        return Err(page_error("snapshot contains undescribed pages or groups"));
-    }
+    validate_restored_coverage(segments, &expected, &sides, keys.len())?;
     RunState::restore(RunStateSnapshot {
         name: name.into(),
         limits: spec.limits,
         bounds: spec.bounds,
-        sides,
+        sides: sides.map(Arc::new),
         next_run: control.next_run,
         next_output: control.next_output,
         match_limit_failures: control.match_limit_failures,

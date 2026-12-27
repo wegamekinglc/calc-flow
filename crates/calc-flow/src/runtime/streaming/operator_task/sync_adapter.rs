@@ -47,21 +47,22 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
                 inputs, operator,
             )));
         }
-        CompiledStreamOperator::Rolling(operator) => {
-            let use_owned_lanes = inputs.checkpoint.is_some()
-                && operator.prefers_owned_numeric_lanes(inputs.context.job());
-            if operator.supports_sync() && !use_owned_lanes {
-                inputs.operator = CompiledStreamOperator::SyncRolling(Box::new(make_sync_node(
-                    inputs,
-                    operator.into_sync(),
-                )));
-            } else {
-                inputs.operator = CompiledStreamOperator::Rolling(operator);
-            }
-        }
+        CompiledStreamOperator::Rolling(operator) => prepare_rolling_adapter(inputs, operator),
         _ => unreachable!("sync preparation only accepts Expression, NativeSequence or Rolling"),
     }
     Ok(())
+}
+
+fn prepare_rolling_adapter(inputs: &mut OperatorTaskInputs, operator: crate::RollingOperator) {
+    let use_owned_lanes = operator.prefers_owned_numeric_lanes(inputs.context.job());
+    if operator.supports_sync() && !use_owned_lanes {
+        inputs.operator = CompiledStreamOperator::SyncRolling(Box::new(make_sync_node(
+            inputs,
+            operator.into_sync(),
+        )));
+    } else {
+        inputs.operator = CompiledStreamOperator::Rolling(operator);
+    }
 }
 
 pub(super) fn install_prepared_expression(

@@ -35,6 +35,7 @@ use crate::{
 };
 
 const CHUNK_ROWS: usize = 8192;
+const SUM_PARALLEL_CHUNK_ROWS: usize = 65_536;
 const RETRACT: &str = "retract";
 const UPSERT: &str = "upsert";
 
@@ -1832,13 +1833,15 @@ impl IncrementalSql {
         let keyed = self.keyed_sum.as_ref().expect("keyed SUM plan");
         let (reservation, workspace) = self.input_workspace(batch.num_rows(), name)?;
         let mut transaction = keyed.begin(self.compact_budget)?;
-        let rows = self.update_keyed_records(
-            batch.table_payload()?.batches(),
-            &mut transaction,
-            (&reservation, workspace),
-            context,
-            name,
-        )?;
+        let rows = self
+            .update_keyed_records(
+                batch.table_payload()?.batches(),
+                &mut transaction,
+                (&reservation, workspace),
+                context,
+                name,
+            )
+            .await?;
         #[cfg(not(test))]
         let _ = rows;
         let prepared = match self.output_mode {
@@ -1875,7 +1878,23 @@ impl IncrementalSql {
         })
     }
 
-    fn update_keyed_records(
+    fn keyed_chunk_rows(&self, rows: usize, context: &StreamOperatorContext<'_>) -> usize {
+        let parallel_min = self
+            .keyed_sum
+            .as_ref()
+            .map_or(usize::MAX, keyed_sum::KeyedSum::parallel_min_rows);
+        let allow_large = self.predicate.is_none()
+            && self.variable_columns.is_empty()
+            && context.job().morsel_owner().is_some()
+            && context.job().morsel_worker_count() >= 2;
+        if allow_large && rows >= parallel_min {
+            SUM_PARALLEL_CHUNK_ROWS
+        } else {
+            MORSEL_ROWS
+        }
+    }
+
+    async fn update_keyed_records(
         &self,
         records: &[RecordBatch],
         transaction: &mut keyed_sum::Transaction,
@@ -1886,9 +1905,10 @@ impl IncrementalSql {
         let mut processed = 0;
         context.check_cancelled()?;
         for record in records {
-            for offset in (0..record.num_rows()).step_by(MORSEL_ROWS) {
+            let chunk_rows = self.keyed_chunk_rows(record.num_rows(), context);
+            for offset in (0..record.num_rows()).step_by(chunk_rows) {
                 context.check_cancelled()?;
-                let chunk = record.slice(offset, MORSEL_ROWS.min(record.num_rows() - offset));
+                let chunk = record.slice(offset, chunk_rows.min(record.num_rows() - offset));
                 self.update_keyed_chunk(
                     &chunk,
                     transaction,
@@ -1896,14 +1916,15 @@ impl IncrementalSql {
                     workspace.1,
                     context,
                     name,
-                )?;
+                )
+                .await?;
                 processed += chunk.num_rows();
             }
         }
         Ok(processed)
     }
 
-    fn update_keyed_chunk(
+    async fn update_keyed_chunk(
         &self,
         chunk: &RecordBatch,
         transaction: &mut keyed_sum::Transaction,
@@ -1926,13 +1947,15 @@ impl IncrementalSql {
             return Ok(());
         }
         let input = self.chunk_input(chunk, name)?;
-        transaction.apply(
-            &input.keys,
-            &input.arguments[0][0],
-            selection,
-            input.filters.first().and_then(Option::as_ref),
-            &mut || context.check_cancelled(),
-        )
+        transaction
+            .apply_managed(
+                &input.keys,
+                &input.arguments[0][0],
+                selection,
+                input.filters.first().and_then(Option::as_ref),
+                context,
+            )
+            .await
     }
 
     fn prepare_sum_changes(

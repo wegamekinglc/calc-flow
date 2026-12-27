@@ -408,3 +408,143 @@ async fn test_keyed_float_uint_changelog_emits_typed_retractions_and_upserts() {
     // Both groups change (`a` updates sums/avg/min/max/counts; `b` increments `rows` count).
     assert_eq!(second_rows.len(), 4);
 }
+
+fn typed_merge_fixture() -> (Arc<Schema>, Batch, Batch) {
+    use datafusion::arrow::{
+        array::{
+            BooleanArray, Float32Array, Int8Array, Int16Array, Int32Array, UInt8Array, UInt16Array,
+            UInt32Array,
+        },
+        datatypes::{DataType, Field, Schema},
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, true),
+        Field::new("i8v", DataType::Int8, true),
+        Field::new("i16v", DataType::Int16, true),
+        Field::new("i32v", DataType::Int32, true),
+        Field::new("u8v", DataType::UInt8, true),
+        Field::new("u16v", DataType::UInt16, true),
+        Field::new("u32v", DataType::UInt32, true),
+        Field::new("f32v", DataType::Float32, true),
+        Field::new("bv", DataType::Boolean, true),
+    ]));
+    let batch1 = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("a")])) as ArrayRef,
+                    Arc::new(Int8Array::from(vec![Some(-5), None, Some(3)])),
+                    Arc::new(Int16Array::from(vec![Some(-100), None, Some(250)])),
+                    Arc::new(Int32Array::from(vec![Some(0b1101), None, Some(0b1011)])),
+                    Arc::new(UInt8Array::from(vec![Some(0x0f), None, Some(0x33)])),
+                    Arc::new(UInt16Array::from(vec![Some(0x00f0), None, Some(0x0f00)])),
+                    Arc::new(UInt32Array::from(vec![Some(10), None, Some(20)])),
+                    Arc::new(Float32Array::from(vec![
+                        Some(-0.0_f32),
+                        None,
+                        Some(1.5_f32),
+                    ])),
+                    Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let batch2 = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")])) as ArrayRef,
+                    Arc::new(Int8Array::from(vec![Some(-10), Some(7), None])),
+                    Arc::new(Int16Array::from(vec![Some(500), Some(-1), None])),
+                    Arc::new(Int32Array::from(vec![Some(0b1001), Some(6), None])),
+                    Arc::new(UInt8Array::from(vec![Some(0x55), Some(1), None])),
+                    Arc::new(UInt16Array::from(vec![Some(0x0001), Some(2), None])),
+                    Arc::new(UInt32Array::from(vec![Some(5), Some(42), None])),
+                    Arc::new(Float32Array::from(vec![
+                        Some(f32::NAN),
+                        Some(0.0_f32),
+                        None,
+                    ])),
+                    Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    (schema, batch1, batch2)
+}
+
+#[tokio::test]
+async fn test_keyed_typed_merge_kernels_cover_narrow_ints_f32_bool_bitops_and_avg_null() {
+    const TYPED_SQL: &str = "SELECT key, \
+        MIN(i8v) AS min_i8, MAX(i16v) AS max_i16, MIN(i32v) AS min_i32, \
+        MAX(u8v) AS max_u8, MIN(u16v) AS min_u16, MAX(u32v) AS max_u32, \
+        MIN(f32v) AS min_f32, MAX(f32v) AS max_f32, \
+        MIN(bv) AS min_b, MAX(bv) AS max_b, \
+        BIT_AND(i32v) AS band_i32, BIT_OR(u16v) AS bor_u16, BIT_XOR(u8v) AS bxor_u8, \
+        AVG(i32v) AS avg_i32, COUNT(i32v) AS cnt_i32 \
+        FROM events GROUP BY key";
+
+    let (schema, batch1, batch2) = typed_merge_fixture();
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let mut plan = plan_for(&runtime, &batch1, TYPED_SQL).await;
+    let job = context();
+    let ctx = StreamOperatorContext::new(&job, "keyed-state", None);
+    let mut history = batch1.table_payload().unwrap().batches().to_vec();
+
+    let tx1 = plan.update(&batch1, &ctx, "keyed-state").await.unwrap();
+    assert_eq!(
+        rows(&tx1.records),
+        oracle_sql(&runtime, TYPED_SQL, &history).await
+    );
+    plan.commit(tx1);
+    let before = plan.export_native_state("keyed-state", || Ok(())).unwrap();
+
+    let discarded = plan.update(&batch2, &ctx, "keyed-state").await.unwrap();
+    drop(discarded);
+    assert_eq!(
+        before.records(),
+        plan.export_native_state("keyed-state", || Ok(()))
+            .unwrap()
+            .records()
+    );
+
+    history.extend(batch2.table_payload().unwrap().batches().to_vec());
+    let tx2 = plan.update(&batch2, &ctx, "keyed-state").await.unwrap();
+    assert_eq!(
+        rows(&tx2.records),
+        oracle_sql(&runtime, TYPED_SQL, &history).await
+    );
+    plan.commit(tx2);
+
+    let exported = plan.export_native_state("keyed-state", || Ok(())).unwrap();
+    let mut restored = plan_for(&runtime, &batch1, TYPED_SQL)
+        .await
+        .import_native_state(
+            exported.records(),
+            u64::try_from(batch1.num_rows() + batch2.num_rows()).unwrap(),
+            true,
+            || Ok(()),
+            "keyed-state",
+        )
+        .unwrap();
+    let empty = Batch::table(
+        vec![RecordBatch::new_empty(schema)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let check_tx = restored.update(&empty, &ctx, "keyed-state").await.unwrap();
+    assert_eq!(
+        rows(&check_tx.records),
+        oracle_sql(&runtime, TYPED_SQL, &history).await
+    );
+    restored.commit(check_tx);
+}

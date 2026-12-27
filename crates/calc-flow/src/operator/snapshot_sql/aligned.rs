@@ -113,14 +113,13 @@ impl Alignment {
 }
 
 impl SnapshotSqlOperator {
-    pub(super) async fn process_aligned(
-        &mut self,
+    fn check_aligned_candidate(
+        &self,
+        cut: u64,
         index: usize,
-        batch: Batch,
+        batch: &Batch,
         context: &StreamOperatorContext<'_>,
-        output: &mut dyn StreamCollector,
-    ) -> Result<()> {
-        let cut = cut_id(&batch)?;
+    ) -> Result<(usize, Vec<Option<Arc<Relation>>>)> {
         let alignment = self.alignment.as_ref().expect("aligned mode");
         alignment.validate_candidate(cut, index, self.input_ports(), context)?;
         let rows = alignment
@@ -139,25 +138,71 @@ impl SnapshotSqlOperator {
                 "aligned_snapshot_sql pending relations exceed max_rows",
             ));
         }
-        let reservation = PendingCut::reserve(self, alignment.latest.len())?;
-        let mut slots = alignment.pending.get(&cut).map_or_else(
+        let slots = alignment.pending.get(&cut).map_or_else(
             || vec![None; alignment.latest.len()],
             |pending| pending.slots.clone(),
         );
-        slots[index] = Some(self.relation(batch, &|| context.check_cancelled())?);
+        Ok((alignment.latest.len(), slots))
+    }
+
+    async fn emit_aligned_cut(
+        &mut self,
+        cut: u64,
+        slots: &[Option<Arc<Relation>>],
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        let produced = self.query_relations(slots, context).await?;
+        let metadata = BatchMetadata::new(
+            self.name(),
+            cut,
+            BTreeMap::from([("cut_id".into(), serde_json::json!(cut))]),
+        )?;
+        context.check_cancelled()?;
+        output
+            .emit("output", produced.with_metadata(metadata))
+            .await
+    }
+
+    fn stage_aligned_cut(
+        &self,
+        cut: u64,
+        index: usize,
+        batch: Batch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<(Vec<Option<Arc<Relation>>>, MemoryReservation)> {
+        let (width, mut slots) = self.check_aligned_candidate(cut, index, &batch, context)?;
+        let reservation = PendingCut::reserve(self, width)?;
+        let schema_bytes = self.schema_bytes_for_input(index, &batch)?;
+        slots[index] = Some(self.relation(batch, schema_bytes, &|| context.check_cancelled())?);
+        Ok((slots, reservation))
+    }
+
+    pub(super) async fn process_aligned(
+        &mut self,
+        index: usize,
+        batch: Batch,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        let cut = cut_id(&batch)?;
+        let (slots, reservation) = self.stage_aligned_cut(cut, index, batch, context)?;
         let complete = slots.iter().all(Option::is_some);
         if complete {
-            let produced = self.query_relations(&slots, context).await?;
-            let metadata = BatchMetadata::new(
-                self.name(),
-                cut,
-                BTreeMap::from([("cut_id".into(), serde_json::json!(cut))]),
-            )?;
-            context.check_cancelled()?;
-            output
-                .emit("output", produced.with_metadata(metadata))
-                .await?;
+            self.emit_aligned_cut(cut, &slots, context, output).await?;
         }
+        self.commit_aligned_cut(cut, index, complete, slots, reservation);
+        Ok(())
+    }
+
+    fn commit_aligned_cut(
+        &mut self,
+        cut: u64,
+        index: usize,
+        complete: bool,
+        slots: Vec<Option<Arc<Relation>>>,
+        reservation: MemoryReservation,
+    ) {
         let alignment = self.alignment.as_mut().expect("aligned mode");
         alignment.latest[index] = Some(cut);
         if complete {
@@ -169,7 +214,6 @@ impl SnapshotSqlOperator {
                 .insert(cut, PendingCut::new(slots, reservation));
         }
         self.capture = None;
-        Ok(())
     }
 
     pub(super) fn check_ended_ingress(

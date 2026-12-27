@@ -9,7 +9,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io::Cursor,
     mem::size_of,
     sync::Arc,
@@ -695,14 +695,22 @@ impl BatchOperator for CrossSectionOperator {
     }
 }
 
+#[derive(Clone)]
+struct PendingColumnarChunk {
+    record: RecordBatch,
+    charge: StateCharge,
+}
+
 /// Live stream state owned by one cross-section operator task. Mutation is
 /// confined to this value; input batches stay read-only.
 #[derive(Default)]
 struct CrossSectionStreamState {
     groups: Groups,
     charge: StateCharge,
-    /// One proven canonical batch awaiting a complete-group watermark.
-    pending_columnar: Option<RecordBatch>,
+    /// Ordered proven canonical batches awaiting a complete-group watermark.
+    /// Adjacent chunks have strictly increasing timestamps so no group spans
+    /// two chunks.
+    pending_columnar: VecDeque<PendingColumnarChunk>,
     /// Duplicate evidence for every open identity: one row identity maps to
     /// its owning open group (SCE-00 D11).
     identity_groups: BTreeMap<RowIdentity, GroupKey>,
@@ -949,6 +957,33 @@ impl CrossSectionOperator {
         else {
             return Ok(false);
         };
+        self.append_pending_columnar(incoming, incoming_charge, context)
+    }
+
+    fn append_pending_columnar(
+        &mut self,
+        incoming: RecordBatch,
+        incoming_charge: StateCharge,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
+        let Some(back) = self.state.pending_columnar.back() else {
+            return self.push_pending_columnar(incoming, incoming_charge, context);
+        };
+        let back_last = columnar::last_time(&back.record, &self.compiled);
+        let in_first = columnar::first_time(&incoming, &self.compiled);
+        match back_last.cmp(&in_first) {
+            Ordering::Less => self.push_pending_columnar(incoming, incoming_charge, context),
+            Ordering::Equal => self.join_pending_columnar_boundary(&incoming, context),
+            Ordering::Greater => Ok(false),
+        }
+    }
+
+    fn push_pending_columnar(
+        &mut self,
+        incoming: RecordBatch,
+        incoming_charge: StateCharge,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
         let Ok(charge) = self
             .state
             .charge
@@ -959,19 +994,118 @@ impl CrossSectionOperator {
         if !self.state_budget.allows(charge.rows, charge.bytes) {
             return Ok(false);
         }
-        let record = if let Some(pending) = &self.state.pending_columnar {
-            let Some(joined) = columnar::join_advancing(pending, &incoming, &self.compiled) else {
-                return Ok(false);
-            };
-            joined
-        } else {
-            incoming
-        };
         context.record_window_metrics(0, None, 0)?;
-        self.state.pending_columnar = Some(record);
+        self.state.pending_columnar.push_back(PendingColumnarChunk {
+            record: incoming,
+            charge: incoming_charge,
+        });
         self.state.charge = charge;
         self.install_context_identity(context);
         Ok(true)
+    }
+
+    fn split_back_tail(&self) -> (Option<RecordBatch>, RecordBatch, StateCharge) {
+        let back = self
+            .state
+            .pending_columnar
+            .back()
+            .expect("boundary join requires a pending chunk");
+        let tail_start = columnar::last_group_start(&back.record, &self.compiled);
+        if tail_start == 0 {
+            return (None, back.record.clone(), back.charge);
+        }
+        let head = back.record.slice(0, tail_start);
+        let tail = back
+            .record
+            .slice(tail_start, back.record.num_rows() - tail_start);
+        (Some(head), tail, back.charge)
+    }
+
+    fn charge_pending_chunk(
+        &self,
+        record: RecordBatch,
+        node_id: &str,
+    ) -> Result<Option<PendingColumnarChunk>> {
+        Ok(
+            bounded_pending_columnar_charge(&record, &self.compiled, node_id)?
+                .map(|charge| PendingColumnarChunk { record, charge }),
+        )
+    }
+
+    fn prepare_boundary_chunks(
+        &self,
+        incoming: &RecordBatch,
+        head: Option<RecordBatch>,
+        tail: &RecordBatch,
+        node_id: &str,
+    ) -> Result<Option<(Option<PendingColumnarChunk>, PendingColumnarChunk)>> {
+        let Some(joined) = columnar::join_advancing(tail, incoming, &self.compiled) else {
+            return Ok(None);
+        };
+        let Some(joined_chunk) = self.charge_pending_chunk(joined, node_id)? else {
+            return Ok(None);
+        };
+        let head_chunk = match head {
+            Some(record) => match self.charge_pending_chunk(record, node_id)? {
+                Some(chunk) => Some(chunk),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some((head_chunk, joined_chunk)))
+    }
+
+    fn join_pending_columnar_boundary(
+        &mut self,
+        incoming: &RecordBatch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
+        let node_id = context.operator_id();
+        let (head, tail, replaced) = self.split_back_tail();
+        let Some((head_chunk, joined_chunk)) =
+            self.prepare_boundary_chunks(incoming, head, &tail, node_id)?
+        else {
+            return Ok(false);
+        };
+        let Some(next_charge) = self.boundary_replacement_charge(
+            replaced,
+            head_chunk.as_ref().map(|chunk| chunk.charge),
+            joined_chunk.charge,
+            node_id,
+        )?
+        else {
+            return Ok(false);
+        };
+        context.record_window_metrics(0, None, 0)?;
+        self.state.pending_columnar.pop_back();
+        if let Some(head_chunk) = head_chunk {
+            self.state.pending_columnar.push_back(head_chunk);
+        }
+        self.state.pending_columnar.push_back(joined_chunk);
+        self.state.charge = next_charge;
+        self.install_context_identity(context);
+        Ok(true)
+    }
+
+    fn boundary_replacement_charge(
+        &self,
+        replaced: StateCharge,
+        head: Option<StateCharge>,
+        joined: StateCharge,
+        node_id: &str,
+    ) -> Result<Option<StateCharge>> {
+        let base = self.state.charge.checked_sub(replaced)?;
+        let Ok(with_head) = head.map_or(Ok(base), |charge| base.checked_add(charge, node_id))
+        else {
+            return Ok(None);
+        };
+        let Ok(total) = with_head.checked_add(joined, node_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .state_budget
+            .allows(total.rows, total.bytes)
+            .then_some(total))
     }
 
     fn supports_columnar_input(&self) -> bool {
@@ -1008,17 +1142,29 @@ impl CrossSectionOperator {
             })
     }
 
-    fn materialize_pending_columnar(&mut self, node_id: &str) -> Result<()> {
-        let Some(record) = self.state.pending_columnar.as_ref() else {
-            return Ok(());
-        };
-        let accepted = (0..record.num_rows())
-            .map(|index| {
-                let row = read_row(record, index, &self.compiled, node_id)?;
+    fn read_pending_columnar_rows(&self, node_id: &str) -> Result<AcceptedRows> {
+        let total_rows: usize = self
+            .state
+            .pending_columnar
+            .iter()
+            .map(|chunk| chunk.record.num_rows())
+            .sum();
+        let mut accepted = Vec::with_capacity(total_rows);
+        for chunk in &self.state.pending_columnar {
+            for index in 0..chunk.record.num_rows() {
+                let row = read_row(&chunk.record, index, &self.compiled, node_id)?;
                 let group = self.compiled.group_key(&row, node_id)?;
-                Ok((group, row.identity.clone(), row))
-            })
-            .collect::<Result<AcceptedRows>>()?;
+                accepted.push((group, row.identity.clone(), row));
+            }
+        }
+        Ok(accepted)
+    }
+
+    fn materialize_pending_columnar(&mut self, node_id: &str) -> Result<()> {
+        if self.state.pending_columnar.is_empty() {
+            return Ok(());
+        }
+        let accepted = self.read_pending_columnar_rows(node_id)?;
         let charge = charged_accepted(&accepted, node_id)?;
         self.check_state_budget(charge, node_id)?;
         let pending_charge = std::mem::take(&mut self.state.charge);
@@ -1026,7 +1172,7 @@ impl CrossSectionOperator {
             self.state.charge = pending_charge;
             return Err(error);
         }
-        self.state.pending_columnar = None;
+        self.state.pending_columnar.clear();
         Ok(())
     }
 
@@ -1075,7 +1221,46 @@ impl CrossSectionOperator {
         }
         Ok(())
     }
+    async fn try_emit_pending_watermark(
+        &mut self,
+        watermark: EventTime,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<bool> {
+        if self.state.pending_columnar.is_empty() {
+            return Ok(false);
+        }
+        if self
+            .emit_columnar_prefix(watermark, context, output)
+            .await?
+        {
+            self.install_context_identity(context);
+            self.state.last_input_watermark = Some(watermark);
+            return Ok(true);
+        }
+        self.materialize_pending_columnar(context.operator_id())?;
+        Ok(false)
+    }
+
+    fn decode_and_charge_snapshot(
+        &self,
+        metadata: &CrossSectionSnapshotMetadata,
+        snapshot: &crate::OperatorStateSnapshot,
+    ) -> Result<DecodedCrossSectionState> {
+        let (groups, identity_groups) = self.decode_state(metadata, snapshot)?;
+        let charge = charged_groups(&groups, &self.name)
+            .map_err(|error| checkpoint_mismatch(error.to_string()))?;
+        self.check_state_budget(charge, &self.name)
+            .map_err(|error| checkpoint_mismatch(error.to_string()))?;
+        Ok((groups, identity_groups, charge))
+    }
 }
+
+type DecodedCrossSectionState = (
+    BTreeMap<GroupKey, BTreeMap<RowIdentity, BufferedRow>>,
+    BTreeMap<RowIdentity, GroupKey>,
+    StateCharge,
+);
 
 #[async_trait]
 impl StreamOperator for CrossSectionOperator {
@@ -1109,13 +1294,11 @@ impl StreamOperator for CrossSectionOperator {
                 self.install_stream_data(accepted, metrics, next_metrics, context)
             },
         );
-        if result.is_err()
-            && let Some(record) = pending
-        {
+        if result.is_err() && !pending.is_empty() {
             self.state.groups.clear();
             self.state.identity_groups.clear();
             self.state.charge = pending_charge;
-            self.state.pending_columnar = Some(record);
+            self.state.pending_columnar = pending;
         }
         result
     }
@@ -1142,16 +1325,11 @@ impl StreamOperator for CrossSectionOperator {
                 "input watermark did not advance strictly",
             ));
         }
-        if let Some(record) = self.state.pending_columnar.clone() {
-            if self
-                .emit_columnar_prefix(&record, watermark, context, output)
-                .await?
-            {
-                self.install_context_identity(context);
-                self.state.last_input_watermark = Some(watermark);
-                return Ok(());
-            }
-            self.materialize_pending_columnar(context.operator_id())?;
+        if self
+            .try_emit_pending_watermark(watermark, context, output)
+            .await?
+        {
+            return Ok(());
         }
         let closing = self.take_closing_groups(watermark.as_micros(), context.operator_id())?;
         if let Err(error) = self.emit_groups(&closing, context, output).await {
@@ -1178,9 +1356,17 @@ impl StreamOperator for CrossSectionOperator {
         if self.state.ended {
             return Ok(());
         }
-        if let Some(record) = self.state.pending_columnar.clone() {
-            self.emit_columnar(&record, context, output).await?;
-            self.state.pending_columnar = None;
+        if !self.state.pending_columnar.is_empty() {
+            let records: Vec<RecordBatch> = self
+                .state
+                .pending_columnar
+                .iter()
+                .map(|chunk| chunk.record.clone())
+                .collect();
+            for record in &records {
+                self.emit_columnar(record, context, output).await?;
+            }
+            self.state.pending_columnar.clear();
             self.state.charge = StateCharge::default();
             self.install_context_identity(context);
             self.state.ended = true;
@@ -1275,16 +1461,13 @@ impl StreamOperator for CrossSectionOperator {
             self.spec.late_policy,
             metadata.late_output.as_ref(),
         )?;
-        let (groups, identity_groups) = self.decode_state(&metadata, snapshot)?;
-        let charge = charged_groups(&groups, &self.name)
-            .map_err(|error| checkpoint_mismatch(error.to_string()))?;
-        self.check_state_budget(charge, &self.name)
-            .map_err(|error| checkpoint_mismatch(error.to_string()))?;
+        let (groups, identity_groups, charge) =
+            self.decode_and_charge_snapshot(&metadata, snapshot)?;
         self.state = CrossSectionStreamState {
             groups,
             charge,
             identity_groups,
-            pending_columnar: None,
+            pending_columnar: VecDeque::new(),
             last_input_watermark: metadata.last_input_watermark,
             next_output_sequence: metadata.next_output_sequence,
             next_late_output_sequence,
@@ -1541,34 +1724,83 @@ impl CrossSectionOperator {
         self.emit_record(record, context, output).await
     }
 
+    fn plan_closed_columnar_prefix(
+        &self,
+        watermark: EventTime,
+        node_id: &str,
+    ) -> Result<(Vec<RecordBatch>, usize, Option<PendingColumnarChunk>)> {
+        let mut to_emit = Vec::new();
+        let mut full_closed = 0_usize;
+        let mut partial_tail = None;
+        for chunk in &self.state.pending_columnar {
+            let closed = columnar::closed_rows(&chunk.record, &self.compiled, watermark);
+            if closed == 0 {
+                break;
+            }
+            if closed == chunk.record.num_rows() {
+                to_emit.push(chunk.record.clone());
+                full_closed += 1;
+            } else {
+                let tail = columnar::compact_tail(&chunk.record, closed, node_id)?;
+                let charge = bounded_pending_columnar_charge(&tail, &self.compiled, node_id)?
+                    .expect("a compacted columnar tail has bounded state");
+                to_emit.push(chunk.record.slice(0, closed));
+                partial_tail = Some(PendingColumnarChunk {
+                    record: tail,
+                    charge,
+                });
+                break;
+            }
+        }
+        Ok((to_emit, full_closed, partial_tail))
+    }
+
+    fn commit_closed_columnar_prefix(
+        &mut self,
+        full_closed: usize,
+        partial_tail: Option<PendingColumnarChunk>,
+        node_id: &str,
+    ) -> Result<()> {
+        for _ in 0..full_closed {
+            let popped = self
+                .state
+                .pending_columnar
+                .pop_front()
+                .expect("planned closed chunk exists");
+            self.state.charge = self.state.charge.checked_sub(popped.charge)?;
+        }
+        if let Some(tail) = partial_tail {
+            let front = self
+                .state
+                .pending_columnar
+                .front_mut()
+                .expect("planned partial chunk exists");
+            let base = self.state.charge.checked_sub(front.charge)?;
+            self.state.charge = base.checked_add(tail.charge, node_id)?;
+            *front = tail;
+        }
+        if self.state.pending_columnar.is_empty() {
+            self.state.charge = StateCharge::default();
+        }
+        Ok(())
+    }
+
     async fn emit_columnar_prefix(
         &mut self,
-        input: &RecordBatch,
         watermark: EventTime,
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<bool> {
-        let closed = columnar::closed_rows(input, &self.compiled, watermark);
-        if closed == 0 {
+        let node_id = context.operator_id();
+        let (to_emit, full_closed, partial_tail) =
+            self.plan_closed_columnar_prefix(watermark, node_id)?;
+        if to_emit.is_empty() {
             return Ok(true);
         }
-        if closed == input.num_rows() {
-            self.emit_columnar(input, context, output).await?;
-            self.state.pending_columnar = None;
-            self.state.charge = StateCharge::default();
-            return Ok(true);
+        for record in &to_emit {
+            self.emit_columnar(record, context, output).await?;
         }
-        let Some(tail) =
-            columnar::compact_last_group(input, closed, &self.compiled, context.operator_id())?
-        else {
-            return Ok(false);
-        };
-        let charge = bounded_pending_columnar_charge(&tail, &self.compiled, context.operator_id())?
-            .expect("a compacted columnar group has bounded state");
-        self.emit_columnar(&input.slice(0, closed), context, output)
-            .await?;
-        self.state.pending_columnar = Some(tail);
-        self.state.charge = charge;
+        self.commit_closed_columnar_prefix(full_closed, partial_tail, node_id)?;
         Ok(true)
     }
 
@@ -3911,6 +4143,21 @@ mod tests {
         assert_eq!(means.values().as_ref(), expected);
     }
 
+    fn assert_mean_outputs(output: &mut crate::EdgeCollector, expected: &[f64]) {
+        let mut actual = Vec::new();
+        for msg in output.drain("output") {
+            for record in msg.as_data().unwrap().table_payload().unwrap().batches() {
+                let means = record
+                    .column(5)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                actual.extend_from_slice(means.values());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
     struct RejectOutput;
 
     #[async_trait]
@@ -4052,7 +4299,7 @@ mod tests {
             .process_data("input", mean_batch(input.clone()), &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         assert!(operator.state.groups.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &context, &mut output)
@@ -4071,7 +4318,7 @@ mod tests {
             &Float64Array::from(vec![2.0, 2.0, 5.0, 5.0])
         );
         assert!(Arc::ptr_eq(record.column(1), input.column(1)));
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
     }
 
     #[tokio::test]
@@ -4179,13 +4426,13 @@ mod tests {
             .process_data("input", mean_batch(record.clone()), &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         operator
             .on_watermark(EventTime::from_micros(1), &context, &mut output)
             .await
             .unwrap();
         assert_mean_output(&mut output, &[1.0, 2.0]);
-        let tail = operator.state.pending_columnar.as_ref().unwrap();
+        let tail = &operator.state.pending_columnar.front().unwrap().record;
         assert_eq!(tail.num_rows(), 2);
         let entities = tail
             .column(1)
@@ -4212,7 +4459,7 @@ mod tests {
             .await
             .unwrap();
         assert!(operator.state.groups.is_empty());
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &after_one, &mut output)
             .await
@@ -4311,7 +4558,7 @@ mod tests {
             .process_data("input", mean_batch(record), &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
         assert!(!operator.state.groups.is_empty());
     }
 
@@ -4363,7 +4610,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("state budget"), "{error}");
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
     }
 
     #[tokio::test]
@@ -4387,7 +4634,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("state budget"), "{error}");
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
         assert!(operator.state.groups.is_empty());
     }
 
@@ -4407,7 +4654,7 @@ mod tests {
             .process_data("input", batch, &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &context, &mut output)
             .await
@@ -4434,7 +4681,7 @@ mod tests {
             .process_data("input", mean_batch(record), &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &context, &mut output)
             .await
@@ -4475,7 +4722,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            operator.state.pending_columnar.as_ref().unwrap().num_rows(),
+            operator
+                .state
+                .pending_columnar
+                .front()
+                .unwrap()
+                .record
+                .num_rows(),
             2
         );
         assert!(operator.state.groups.is_empty());
@@ -4505,9 +4758,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         let snapshot = StreamOperator::checkpoint(&mut operator, Epoch::new(1).unwrap()).unwrap();
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
         let mut restored = mean_operator();
         StreamOperator::restore(&mut restored, &snapshot).unwrap();
         restored
@@ -4545,7 +4798,7 @@ mod tests {
                 .to_string()
                 .contains("duplicate row identity")
         );
-        assert!(operator.state.pending_columnar.is_some());
+        assert!(!operator.state.pending_columnar.is_empty());
         assert!(operator.state.groups.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &context, &mut output)
@@ -4576,7 +4829,14 @@ mod tests {
             .process_data("input", batch, &context, &mut output)
             .await
             .unwrap();
-        assert_eq!(operator.state.pending_columnar.as_ref(), Some(&canonical));
+        assert_eq!(
+            operator
+                .state
+                .pending_columnar
+                .front()
+                .map(|chunk| &chunk.record),
+            Some(&canonical)
+        );
         assert!(operator.state.groups.is_empty());
         assert!(output.drain("output").is_empty());
 
@@ -4635,7 +4895,14 @@ mod tests {
             error.to_string().contains("duplicate row identity"),
             "{error}"
         );
-        assert_eq!(operator.state.pending_columnar, Some(record.slice(3, 1)));
+        assert_eq!(
+            operator
+                .state
+                .pending_columnar
+                .front()
+                .map(|chunk| &chunk.record),
+            Some(&record.slice(3, 1))
+        );
         assert!(operator.state.groups.is_empty());
 
         operator
@@ -4647,7 +4914,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let pending = operator.state.pending_columnar.as_ref().unwrap();
+        let pending = &operator.state.pending_columnar.back().unwrap().record;
         assert_eq!(
             pending.column(3).as_ref(),
             &UInt64Array::from(vec![3, 4, 5])
@@ -4677,12 +4944,94 @@ mod tests {
             .process_data("input", mean_batch(shuffled), &context, &mut output)
             .await
             .unwrap();
-        assert!(operator.state.pending_columnar.is_none());
+        assert!(operator.state.pending_columnar.is_empty());
         operator
             .on_watermark(EventTime::from_micros(2), &context, &mut output)
             .await
             .unwrap();
         assert_mean_output(&mut output, &[2.0, 2.0, 5.0, 5.0]);
+    }
+
+    #[tokio::test]
+    async fn pending_columnar_deque_buffers_joins_drains_and_rolls_back() {
+        let make = |times: Vec<i64>, entities: Vec<&str>, seqs: Vec<u64>, vals: Vec<f64>| {
+            let n = times.len();
+            RecordBatch::try_new(
+                Arc::new(input_schema()),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+                    Arc::new(StringArray::from(entities)),
+                    Arc::new(StringArray::from(vec![None::<&str>; n])),
+                    Arc::new(UInt64Array::from(seqs)),
+                    Arc::new(Float64Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+        let mut op = mean_operator();
+        let job = mean_job();
+        let ctx = StreamOperatorContext::new(&job, "features", None);
+        let mut out = crate::EdgeCollector::new(op.output_ports().to_vec());
+
+        // Batch 1: ts=1,2; Batch 2: ts=3,4 -> O(1) push_back without copy.
+        let b1 = make(
+            vec![1, 1, 2],
+            vec!["A", "B", "A"],
+            vec![1, 2, 3],
+            vec![1.0, 3.0, 4.0],
+        );
+        let b2 = make(vec![3, 4], vec!["A", "A"], vec![4, 5], vec![10.0, 20.0]);
+        op.process_data("input", mean_batch(b1.clone()), &ctx, &mut out)
+            .await
+            .unwrap();
+        op.process_data("input", mean_batch(b2.clone()), &ctx, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(op.state.pending_columnar.len(), 2);
+        assert!(Arc::ptr_eq(
+            op.state.pending_columnar[0].record.column(1),
+            b1.column(1)
+        ));
+        assert!(Arc::ptr_eq(
+            op.state.pending_columnar[1].record.column(1),
+            b2.column(1)
+        ));
+
+        // Batch 3 shares boundary ts=4 with back chunk [3,4] -> boundary-only split+join!
+        let b3 = make(vec![4, 5], vec!["B", "A"], vec![6, 7], vec![30.0, 40.0]);
+        op.process_data("input", mean_batch(b3), &ctx, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(op.state.pending_columnar.len(), 3);
+        assert!(op.state.groups.is_empty());
+
+        // Failed watermark emit preserves all queued chunks and state charge.
+        let charge_before = op.state.charge;
+        assert!(
+            op.on_watermark(EventTime::from_micros(3), &ctx, &mut RejectOutput)
+                .await
+                .is_err()
+        );
+        assert_eq!(op.state.pending_columnar.len(), 3);
+        assert_eq!(op.state.charge.rows, charge_before.rows);
+        assert_eq!(op.state.charge.bytes, charge_before.bytes);
+
+        // Watermark at 3 drains chunk 0 (ts=1,2) and chunk 1 (ts=3), leaving chunk 2 (ts=4,5).
+        op.on_watermark(EventTime::from_micros(3), &ctx, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(op.state.pending_columnar.len(), 1);
+        assert_mean_outputs(&mut out, &[2.0, 2.0, 4.0, 10.0]);
+
+        // Checkpoint & restore of remaining pending chunk (ts=4,5) matches exact output.
+        let snap = StreamOperator::checkpoint(&mut op, Epoch::new(1).unwrap()).unwrap();
+        assert!(op.state.pending_columnar.is_empty());
+        let mut restored = mean_operator();
+        StreamOperator::restore(&mut restored, &snap).unwrap();
+        let after_three =
+            StreamOperatorContext::new(&job, "features", Some(EventTime::from_micros(3)));
+        restored.on_end(&after_three, &mut out).await.unwrap();
+        assert_mean_output(&mut out, &[25.0, 25.0, 40.0]);
     }
 
     #[tokio::test]

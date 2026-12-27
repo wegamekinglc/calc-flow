@@ -60,6 +60,7 @@ mod batch_parallel;
 mod kernels;
 mod keys;
 mod periodic_slab;
+mod periodic_slab_columns;
 mod periodic_sum;
 #[path = "window/recovery.rs"]
 mod recovery;
@@ -346,7 +347,7 @@ type WindowMap = BTreeMap<WindowKey, AccumulatorRow>;
 #[derive(Default)]
 struct WindowState {
     accumulators: WindowMap,
-    periodic_slab: Option<periodic_slab::PeriodicSumSlab>,
+    periodic_slab: Option<periodic_slab::PeriodicSlab>,
     accumulator_bytes: u64,
     last_input_watermark: Option<EventTime>,
     next_output_sequence: u64,
@@ -1315,7 +1316,7 @@ impl WindowAggregateOperator {
             self.state
                 .periodic_slab
                 .as_ref()
-                .map_or(0, periodic_slab::PeriodicSumSlab::live_rows),
+                .map_or(0, periodic_slab::PeriodicSlab::live_rows),
         )
     }
 
@@ -1576,32 +1577,209 @@ impl WindowAggregateOperator {
         context: &WindowInputContext<'_>,
     ) -> Result<InputBatchUpdate> {
         let table = batch.table_payload()?;
+        let single_record = table.batches().len() == 1;
         let mut scratch = self.new_columnar_scratch();
         for record in table.batches() {
-            context.check_cancelled()?;
-            let columns =
-                RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
-            let layout = group_tile_layout(&columns, self.compiled.geometry.overlap);
-            if table.batches().len() == 1
-                && let Some(layout) = &layout
-                && let Some(update) = self.periodic_sum(&columns, layout, context)?
+            if let Some(update) =
+                self.prepare_record_columnar(record, single_record, context, &mut scratch)?
             {
                 return Ok(update);
             }
-            let mut pairs = std::mem::take(&mut scratch.pairs);
-            pairs.clear();
-            pairs.reserve(record.num_rows());
-            self.prepare_record_slots(
-                &columns,
-                layout.as_ref(),
-                context,
-                &mut scratch,
-                &mut pairs,
-            )?;
-            Self::update_record_slots(&mut scratch, &columns, &pairs, context.operator_id())?;
-            scratch.pairs = pairs;
         }
         Ok(scratch.into_update())
+    }
+
+    fn is_ungrouped_tumbling(&self) -> bool {
+        self.spec.group_by.is_empty() && self.compiled.geometry.overlap == 1
+    }
+
+    fn prepare_record_columnar<'a>(
+        &'a self,
+        record: &'a RecordBatch,
+        single_record: bool,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+    ) -> Result<Option<InputBatchUpdate>> {
+        context.check_cancelled()?;
+        let columns =
+            RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
+        if self.is_ungrouped_tumbling() {
+            self.prepare_ungrouped_tumbling_record(&columns, context, scratch)?;
+            return Ok(None);
+        }
+        let layout = group_tile_layout(&columns, self.compiled.geometry.overlap);
+        if let Some(update) =
+            self.try_periodic_slab(single_record, &columns, layout.as_ref(), context)?
+        {
+            return Ok(Some(update));
+        }
+        self.prepare_grouped_record_slots(&columns, layout.as_ref(), context, scratch)?;
+        Ok(None)
+    }
+
+    fn try_periodic_slab(
+        &self,
+        single_record: bool,
+        columns: &RecordColumns<'_>,
+        layout: Option<&partitioned::Utf8Tiles<'_>>,
+        context: &WindowInputContext<'_>,
+    ) -> Result<Option<InputBatchUpdate>> {
+        if !single_record {
+            return Ok(None);
+        }
+        match layout {
+            Some(layout) => self.periodic_sum(columns, layout, context),
+            None => Ok(None),
+        }
+    }
+
+    fn prepare_grouped_record_slots<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        layout: Option<&partitioned::Utf8Tiles<'_>>,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+    ) -> Result<()> {
+        let mut pairs = std::mem::take(&mut scratch.pairs);
+        pairs.clear();
+        pairs.reserve(columns.event_time.values.len());
+        self.prepare_record_slots(columns, layout, context, scratch, &mut pairs)?;
+        Self::update_record_slots(scratch, columns, &pairs, context.operator_id())?;
+        scratch.pairs = pairs;
+        Ok(())
+    }
+
+    fn prepare_ungrouped_tumbling_record<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+    ) -> Result<()> {
+        let group = scratch.intern_empty_group();
+        let rows = columns.event_time.values.len();
+        let mut last_raw = None;
+        let mut active_window = None;
+        let mut active_slot = None;
+        for row in 0..rows {
+            if row.is_multiple_of(4_096) {
+                context.check_cancelled()?;
+            }
+            self.advance_ungrouped_streaming_row(
+                columns,
+                row,
+                group,
+                &mut last_raw,
+                &mut active_window,
+                &mut active_slot,
+                context,
+                scratch,
+            )?;
+        }
+        batch_parallel::flush_ungrouped_run(
+            scratch,
+            columns,
+            &mut active_slot,
+            rows,
+            context.operator_id(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_ungrouped_streaming_row<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        row: usize,
+        group: usize,
+        last_raw: &mut Option<i64>,
+        active_window: &mut Option<(EventTime, EventTime)>,
+        active_slot: &mut Option<(usize, usize)>,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+    ) -> Result<()> {
+        let op_id = context.operator_id();
+        if !columns.event_time.is_valid(row) {
+            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
+            *last_raw = None;
+            *active_window = None;
+            return record_null_event_time(&mut scratch.metrics, op_id);
+        }
+        let raw = columns.event_time.values[row];
+        if *last_raw != Some(raw) {
+            self.plan_ungrouped_raw_time(columns, raw, context, scratch)?;
+            *last_raw = Some(raw);
+        }
+        record_planned_late(&mut scratch.metrics, &scratch.assignment_plan, op_id)?;
+        self.apply_ungrouped_open_window(
+            columns,
+            row,
+            group,
+            active_window,
+            active_slot,
+            scratch,
+            op_id,
+        )
+    }
+
+    fn plan_ungrouped_raw_time(
+        &self,
+        columns: &RecordColumns<'_>,
+        raw: i64,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'_>,
+    ) -> Result<()> {
+        let op_id = context.operator_id();
+        let event_time = columns
+            .event_time
+            .normalize(raw, op_id, &self.spec.event_time_column)?;
+        #[cfg(test)]
+        kernel_tests::WINDOW_START_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
+        let latest = latest_window_start(
+            event_time,
+            self.compiled.geometry,
+            &mut scratch.assignment_cache,
+        );
+        plan_assignments(
+            &mut scratch.assignment_plan,
+            latest,
+            self.compiled.geometry,
+            context.input_watermark(),
+            op_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ungrouped_open_window<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        row: usize,
+        group: usize,
+        active_window: &mut Option<(EventTime, EventTime)>,
+        active_slot: &mut Option<(usize, usize)>,
+        scratch: &mut BatchScratch<'a>,
+        op_id: &str,
+    ) -> Result<()> {
+        let Some(&win) = scratch.assignment_plan.open.first() else {
+            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
+            *active_window = None;
+            return Ok(());
+        };
+        if *active_window != Some(win) {
+            batch_parallel::flush_ungrouped_run(scratch, columns, active_slot, row, op_id)?;
+            let slot = self.slot_index_columnar(
+                scratch,
+                WindowSlot {
+                    start: win.0,
+                    end: win.1,
+                    group,
+                },
+                columns,
+                row,
+                op_id,
+            )?;
+            *active_window = Some(win);
+            *active_slot = Some((slot, row));
+        }
+        Ok(())
     }
 
     fn prepare_record_slots<'a>(

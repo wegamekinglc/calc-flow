@@ -204,7 +204,7 @@ async fn insufficient_mean_scratch_keeps_serial_state_and_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
+async fn busy_owner_keeps_mean_serial() {
     let (plan, batch) = fixture(262_144);
     let launches = Arc::new(AtomicU64::default());
     let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
@@ -214,7 +214,7 @@ async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
         let job = job(&owner).with_checkpointing(checkpointing);
         let context =
             StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
-        let held = checkpointing.then(|| owner.reserve_numeric(1, 1).unwrap());
+        let held = owner.reserve_numeric(1, 1).unwrap();
         plan.prepare_managed_slab(&mut state, &batch, &context)
             .await
             .unwrap()
@@ -222,6 +222,50 @@ async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
         drop(held);
         assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_free_job_uses_parallel_mean_lanes_with_rollback() {
+    let (plan, batch) = fixture(262_144);
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(2);
+    let job = job(&owner).with_checkpointing(false);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut serial = RollingKernelState::default();
+    let mut managed = RollingKernelState::default();
+    // Seed slab once so rollback compares against an initialized StateTable snapshot.
+    for state in [&mut serial, &mut managed] {
+        plan.prepare_slab_ordered_stream(state, &batch.slice(0, 16), "r", None)
+            .unwrap()
+            .commit(state);
+    }
+    let before = managed.canonical_state_for_test();
+    let mut reference = plan
+        .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+        .unwrap();
+    let expected = reference.take_columns();
+    reference.commit(&mut serial);
+
+    let mut rolled = plan
+        .prepare_managed_slab(&mut managed, &batch, &context)
+        .await
+        .unwrap();
+    assert!(launches.load(Ordering::SeqCst) >= 2);
+    rolled.rollback(&mut managed);
+    assert_eq!(managed.canonical_state_for_test(), before);
+
+    let mut committed = plan
+        .prepare_managed_slab(&mut managed, &batch, &context)
+        .await
+        .unwrap();
+    assert_eq!(committed.take_columns()[0].to_data(), expected[0].to_data());
+    committed.commit(&mut managed);
+    assert_eq!(
+        managed.canonical_state_for_test(),
+        serial.canonical_state_for_test()
+    );
     owner.close_and_drain().await.unwrap();
 }
 

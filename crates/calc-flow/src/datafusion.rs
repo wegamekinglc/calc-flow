@@ -733,6 +733,18 @@ impl DataFusionRuntime {
         input: SchemaRef,
         node_id: &str,
     ) -> Result<Option<Arc<CompiledExpression>>> {
+        self.compile_stream_expression_for_alias(query, "input", input, node_id)
+            .await
+    }
+
+    /// Plans a row-local stream expression once for a named input alias.
+    pub(crate) async fn compile_stream_expression_for_alias(
+        &self,
+        query: &ValidatedQuery,
+        alias: &str,
+        input: SchemaRef,
+        node_id: &str,
+    ) -> Result<Option<Arc<CompiledExpression>>> {
         self.ensure_open()?;
         #[cfg(test)]
         expression_prepare_observer::record(node_id);
@@ -740,7 +752,7 @@ impl DataFusionRuntime {
             vec![RecordBatch::new_empty(input)],
             BatchMetadata::default(),
         )?;
-        let tables = BTreeMap::from([("input".into(), input)]);
+        let tables = BTreeMap::from([(alias.to_owned(), input)]);
         let context = self.context_for_rows(0, None, "not_evaluated");
         let planned = self
             .prepare_query(context, query, &tables, Some(node_id))

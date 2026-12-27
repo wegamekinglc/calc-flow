@@ -136,7 +136,7 @@ impl RunCore {
         let output = run_output_context(operator, crate::EdgeBudget::default());
         let prepared =
             self.state
-                .prepare_batch(JoinSide::Left, incoming, output, &mut || Ok(()))?;
+                .prepare_batch_sync(JoinSide::Left, incoming, output, &mut || Ok(()))?;
         drop(prepared.commit(&mut self.state)?);
         Ok(())
     }
@@ -557,6 +557,45 @@ impl RunCore {
             .await
     }
 
+    fn record_prepare_failure(
+        &mut self,
+        operator: &mut StreamJoinOperator,
+        cut: crate::operator::keyed::KeyCut,
+        error: crate::CalcFlowError,
+    ) -> crate::CalcFlowError {
+        self.keys.rollback(cut);
+        operator.state.metrics.match_limit_failures = self.state.match_limit_failures();
+        if matches!(
+            &error,
+            crate::CalcFlowError::OperatorReason {
+                reason_code: crate::StreamingFailureReason::JoinStateLimitExceeded,
+                ..
+            }
+        ) {
+            match checked_metric(
+                operator.state.metrics.state_limit_failures,
+                1,
+                &operator.name,
+                "state_limit_failures",
+            ) {
+                Ok(next) => operator.state.metrics.state_limit_failures = next,
+                Err(overflow) => return overflow,
+            }
+        }
+        error
+    }
+
+    fn next_emitted_matches(operator: &StreamJoinOperator, matched_rows: usize) -> Result<u64> {
+        let delta = u64::try_from(matched_rows)
+            .map_err(|_| counter_overflow(&operator.name, "matched rows"))?;
+        checked_metric(
+            operator.state.metrics.emitted_match_rows,
+            delta,
+            &operator.name,
+            "emitted_match_rows",
+        )
+    }
+
     async fn process_admitted(
         &mut self,
         operator: &mut StreamJoinOperator,
@@ -582,52 +621,40 @@ impl RunCore {
                 (batch, &absent_null_ids),
                 context,
             )
+            .await
             .and_then(|prepared| prepared.with_physical_row_frontier(next_row_id));
         drop(admitted);
         let mut prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => {
-                self.keys.rollback(cut);
-                operator.state.metrics.match_limit_failures = self.state.match_limit_failures();
-                if matches!(
-                    &error,
-                    crate::CalcFlowError::OperatorReason {
-                        reason_code: crate::StreamingFailureReason::JoinStateLimitExceeded,
-                        ..
-                    }
-                ) {
-                    operator.state.metrics.state_limit_failures = checked_metric(
-                        operator.state.metrics.state_limit_failures,
-                        1,
-                        &operator.name,
-                        "state_limit_failures",
-                    )?;
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(self.record_prepare_failure(operator, cut, error)),
         };
-        let emitted = match checked_metric(
-            operator.state.metrics.emitted_match_rows,
-            u64::try_from(prepared.matched_rows())
-                .map_err(|_| counter_overflow(&operator.name, "matched rows"))?,
-            &operator.name,
-            "emitted_match_rows",
-        ) {
-            Ok(emitted) => emitted,
-            Err(error) => {
-                self.keys.rollback(cut);
-                return Err(error);
-            }
-        };
-        let delivery = {
-            let layout = run_output_context(operator, context.output_budget());
-            prepared.emit(&self.state, layout, context, output).await
-        };
-        if let Err(error) = delivery {
-            self.keys.rollback(cut);
-            return Err(error);
-        }
-        let side = if plan.incoming_is_left {
+        let emitted = Self::next_emitted_matches(operator, prepared.matched_rows())
+            .inspect_err(|_| self.keys.rollback(cut))?;
+        let layout = run_output_context(operator, context.output_budget());
+        prepared
+            .emit(&self.state, layout, context, output)
+            .await
+            .inspect_err(|_| self.keys.rollback(cut))?;
+        self.commit_admitted_runs(
+            operator,
+            plan.incoming_is_left,
+            metrics,
+            emitted,
+            prepared,
+            context,
+        )
+    }
+
+    fn commit_admitted_runs(
+        &mut self,
+        operator: &mut StreamJoinOperator,
+        incoming_is_left: bool,
+        metrics: SideMetrics,
+        emitted: u64,
+        prepared: PreparedRuns,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<()> {
+        let side = if incoming_is_left {
             JoinSide::Left
         } else {
             JoinSide::Right
@@ -649,7 +676,7 @@ impl RunCore {
         Ok(())
     }
 
-    fn prepare(
+    async fn prepare(
         &mut self,
         operator: &StreamJoinOperator,
         plan: &super::SidePlan,
@@ -700,7 +727,8 @@ impl RunCore {
         #[cfg(feature = "benchmark-internals")]
         let output = output.with_trace(context.job().join_cpu_trace());
         self.state
-            .prepare_batch(side, incoming, output, &mut || context.check_cancelled())
+            .prepare_batch(side, incoming, output, context)
+            .await
     }
 
     pub(super) async fn release_closed(

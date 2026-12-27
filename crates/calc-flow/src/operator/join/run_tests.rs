@@ -148,7 +148,7 @@ fn test_prepared_outputs_release_unretained_input_before_commit() {
     );
     drop(right);
     let prepared = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![input],
             RunOutputContext::new(&output_schema(), Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -178,7 +178,7 @@ fn test_later_morsel_sequence_overflow_fails_before_emission() {
         2,
     );
     let error = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![first, second],
             RunOutputContext::new(
@@ -214,7 +214,7 @@ fn test_stale_unmatched_morsel_cannot_rewind_row_ids() {
             row_id + 1,
         );
         state
-            .prepare_batch(
+            .prepare_batch_sync(
                 JoinSide::Right,
                 vec![input],
                 RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -223,7 +223,7 @@ fn test_stale_unmatched_morsel_cannot_rewind_row_ids() {
             .unwrap()
     };
     let empty = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             Vec::new(),
             RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -253,7 +253,7 @@ fn test_anti_empty_physical_message_can_commit_after_frontier_moves() {
         retained_columns: None,
     });
     let empty = state
-        .prepare_batch(JoinSide::Left, Vec::new(), output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Left, Vec::new(), output, &mut || Ok(()))
         .unwrap();
     state
         .apply(
@@ -276,7 +276,7 @@ fn test_stale_left_semi_witness_cannot_commit_after_left_eviction() {
     let mut output = RunOutputContext::new(&schema, None, 2, EdgeBudget::default());
     output.join_type = super::StreamJoinType::LeftSemi;
     let prepared = state
-        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
         .unwrap();
     assert_eq!(prepared.matched_rows(), 2);
     state.evict_end(JoinSide::Left).unwrap();
@@ -1210,7 +1210,7 @@ fn test_production_morsels_share_one_atomic_match_limit_and_commit() {
     };
     let before = state.snapshot();
     let error = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![make_right(0), make_right(1)],
             RunOutputContext::new(&output_schema(), Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -1244,7 +1244,7 @@ fn test_production_morsels_share_one_atomic_match_limit_and_commit() {
         )
         .unwrap();
     let prepared = accepted
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![make_right(0), make_right(1)],
             RunOutputContext::new(&output_schema(), Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -1285,7 +1285,7 @@ fn test_morsel_preparation_chains_across_unretained_rows() {
         )
     };
     let prepared = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Left,
             vec![
                 make_left(10, 10, 0, true),
@@ -1345,7 +1345,7 @@ fn test_batch_merge_sorts_out_of_order_runs_like_sequential_appends() {
     };
     let mut batched = state(100);
     let prepared = batched
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Left,
             vec![first(), second()],
             RunOutputContext::new(&output_schema(), Some(&[1, 3]), 2, EdgeBudget::default()),
@@ -1445,7 +1445,7 @@ fn test_run_interval_large_batch_emits_every_match() {
     )
     .unwrap();
     let left = batched
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Left,
             make(&mut keys, true),
             RunOutputContext::new(&output_schema(), None, 2, EdgeBudget::default()),
@@ -1462,7 +1462,7 @@ fn test_run_interval_large_batch_emits_every_match() {
     RunState::restore(batched.snapshot()).unwrap();
     reset_run_lookups();
     let prepared = batched
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             make(&mut keys, false),
             RunOutputContext::new(&output_schema(), None, 2, EdgeBudget::default()),
@@ -1704,7 +1704,7 @@ fn test_stream_perf_fanout_prepares_ranges_before_delivery() {
         RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::new(2, 1024).unwrap());
     output.defer_fanout = true;
     let prepared = state
-        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
         .unwrap();
     assert_eq!(prepared.matched_rows(), 5);
     assert!(prepared.outputs().iter().all(Vec::is_empty));
@@ -1750,7 +1750,7 @@ async fn test_run_delivery_refusal_retains_frontiers_and_order_on_retry() {
     let context = crate::StreamOperatorContext::new(&job, "join", None);
     let prepare = |state: &mut RunState| {
         state
-            .prepare_batch(JoinSide::Right, vec![right()], output, &mut || Ok(()))
+            .prepare_batch_sync(JoinSide::Right, vec![right()], output, &mut || Ok(()))
             .unwrap()
     };
     let mut refused = prepare(&mut state);
@@ -1810,7 +1810,7 @@ fn test_run_fanout_rejects_late_oversized_utf8_before_delivery() {
     output.defer_fanout = true;
     let before = state.snapshot().fingerprint();
     let error = state
-        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
         .err()
         .unwrap();
     assert!(error.to_string().contains("output row"), "{error}");
@@ -1849,7 +1849,7 @@ fn fixed_fanout_plan_does_not_allocate_per_output_chunk() {
     let cost = allocation_counter::measure(|| {
         prepared = Some(
             state
-                .prepare_batch(JoinSide::Right, input.take().unwrap(), output, &mut || {
+                .prepare_batch_sync(JoinSide::Right, input.take().unwrap(), output, &mut || {
                     Ok(())
                 })
                 .unwrap(),
@@ -1874,7 +1874,7 @@ fn fixed_fanout_delivery_bounds_temporary_coordinates() {
     );
     output.defer_fanout = true;
     let mut prepared = state
-        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
         .unwrap();
     let job = crate::StreamJobContext::new(
         1,
@@ -1941,7 +1941,7 @@ async fn deferred_fanout_preserves_projected_order_and_partial_chunks() {
         );
         output.defer_fanout = true;
         let mut plan = state
-            .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+            .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
             .unwrap();
         assert!(plan.outputs().is_empty());
         let mut sink = RangeCollector::default();
@@ -1996,7 +1996,7 @@ async fn deferred_utf8_gather_uses_live_right_offsets_after_expiry() {
     let mut output = RunOutputContext::new(&schema, Some(&[3]), 2, EdgeBudget::new(2, 24).unwrap());
     output.defer_fanout = true;
     let mut plan = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Left,
             vec![fanout_input(1, 0, false)],
             output,

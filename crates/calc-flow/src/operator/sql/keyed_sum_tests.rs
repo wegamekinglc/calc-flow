@@ -477,16 +477,21 @@ async fn test_keyed_sum_fixed_partitions_preserve_output_and_owner() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_keyed_sum_parallel_workers_preserve_deterministic_output() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
     let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let owner = JobMorselOwner::new(987, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
     let job = StreamJobContext::new(
         987,
         "keyed-sum",
         JsonMap::new(),
         None,
         CancellationToken::new(),
-    );
+    )
+    .with_morsel_owner(owner.clone());
     let context = StreamOperatorContext::new(&job, "keyed-sum", None);
     let rows = fixture(false);
     let full = record(false, &rows);
@@ -497,20 +502,27 @@ async fn test_keyed_sum_parallel_workers_preserve_deterministic_output() {
 
     let transaction = plan.update(&full, &context, "keyed-sum").await.unwrap();
     assert_eq!(output_rows(&transaction.records), expected(false, &rows));
-    assert!(plan.keyed_sum.as_ref().unwrap().worker_count_for_test() >= 2);
+    assert!(owner.started_workers() >= 2);
+    assert!(plan.keyed_sum.as_ref().unwrap().worker_count_for_test() >= 1);
     plan.commit(transaction);
+    owner.close_and_drain().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_keyed_sum_worker_panic_rolls_back_every_partition() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
     let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let owner = JobMorselOwner::new(988, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
     let job = StreamJobContext::new(
         988,
         "keyed-sum",
         JsonMap::new(),
         None,
         CancellationToken::new(),
-    );
+    )
+    .with_morsel_owner(owner.clone());
     let context = StreamOperatorContext::new(&job, "keyed-sum", None);
     let rows = fixture(false);
     let full = record(false, &rows);
@@ -521,6 +533,7 @@ async fn test_keyed_sum_worker_panic_rolls_back_every_partition() {
     let transaction = plan.update(&initial, &context, "keyed-sum").await.unwrap();
     plan.commit(transaction);
     let before = plan.export_native_state("keyed-sum", || Ok(())).unwrap();
+    let before_leases = plan.keyed_sum.as_ref().unwrap().lease_counts();
     plan.keyed_sum
         .as_ref()
         .unwrap()
@@ -538,6 +551,9 @@ async fn test_keyed_sum_worker_panic_rolls_back_every_partition() {
     );
     let after = plan.export_native_state("keyed-sum", || Ok(())).unwrap();
     assert_eq!(before.records(), after.records());
+    let after_leases = plan.keyed_sum.as_ref().unwrap().lease_counts();
+    assert_eq!(after_leases, before_leases);
+    assert!(after_leases.iter().all(|&c| c == 1));
 
     plan.keyed_sum.as_ref().unwrap().clear_panic_for_test();
     let transaction = plan
@@ -546,6 +562,64 @@ async fn test_keyed_sum_worker_panic_rolls_back_every_partition() {
         .unwrap();
     assert_eq!(output_rows(&transaction.records), expected(false, &rows));
     plan.commit(transaction);
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_keyed_sum_parallel_is_reachable_on_large_batches_without_test_hook() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let rows = 20_000_usize;
+    let data = RecordBatch::try_from_iter(vec![
+        (
+            "k",
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|r| i64::try_from(r % 128).unwrap()),
+            )) as ArrayRef,
+        ),
+        (
+            "v",
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|r| i64::try_from((r % 17) + 1).unwrap()),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let batch = Batch::table(vec![data.clone()], crate::BatchMetadata::default()).unwrap();
+    let query =
+        crate::expression::parse_select_query("SELECT k, SUM(v) AS total FROM events GROUP BY k")
+            .unwrap();
+
+    let mut par_plan = IncrementalSql::plan(&runtime, &query, "events", data.schema(), "par")
+        .await
+        .unwrap()
+        .unwrap();
+    partitioned(&mut par_plan, 2);
+    let owner = JobMorselOwner::new(989, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
+    let par_job = StreamJobContext::new(989, "par", JsonMap::new(), None, CancellationToken::new())
+        .with_morsel_owner(owner.clone());
+    let par_ctx = StreamOperatorContext::new(&par_job, "par", None);
+    let par_tx = par_plan.update(&batch, &par_ctx, "par").await.unwrap();
+    assert!(owner.started_workers() >= 2);
+    assert!(par_plan.keyed_sum.as_ref().unwrap().worker_count_for_test() >= 1);
+
+    let mut ser_plan = IncrementalSql::plan(&runtime, &query, "events", data.schema(), "ser")
+        .await
+        .unwrap()
+        .unwrap();
+    let ser_job = StreamJobContext::new(990, "ser", JsonMap::new(), None, CancellationToken::new());
+    let ser_ctx = StreamOperatorContext::new(&ser_job, "ser", None);
+    let ser_tx = ser_plan.update(&batch, &ser_ctx, "ser").await.unwrap();
+    assert_eq!(
+        ser_plan.keyed_sum.as_ref().unwrap().worker_count_for_test(),
+        0
+    );
+    assert_eq!(output_rows(&par_tx.records), output_rows(&ser_tx.records));
+    par_plan.commit(par_tx);
+    ser_plan.commit(ser_tx);
+    owner.close_and_drain().await.unwrap();
 }
 
 #[tokio::test]

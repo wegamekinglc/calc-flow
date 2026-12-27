@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::{Arc, Mutex},
+};
 
 use datafusion::{
     arrow::{
@@ -13,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use super::aligned::{Alignment, AlignmentControl, MAX_PENDING_CUTS, PendingCut, cut_id};
 use super::{
-    Relation, SnapshotSqlOperator, add, backing_bytes, check_rows, engine_error, ipc, metadata,
-    state_error,
+    LazySqlMetadata, Relation, SnapshotSqlOperator, add, backing_bytes, check_rows, engine_error,
+    ipc, metadata, state_error,
 };
 use crate::{Batch, DataFusionConfig, JsonMap, OperatorMetadata, OperatorStateSnapshot, Result};
 use crate::{BatchMetadata, StateSegment};
@@ -292,9 +296,10 @@ impl SnapshotSqlOperator {
             let scratch = self.runtime.runtime()?.incremental_reservation(&name);
             let data =
                 ipc::encode_with_owner(&relation.batch, scratch, Some(self.reservation()), check)?;
+            let encoded_metadata = relation.encoded_metadata(check)?;
             relations.push(RelationDescriptor {
                 data_sha256: data.segment.sha256().into(),
-                metadata_sha256: relation.metadata.segment.sha256().into(),
+                metadata_sha256: encoded_metadata.segment.sha256().into(),
                 rows: relation.batch.num_rows(),
             });
             segments.insert(
@@ -308,7 +313,7 @@ impl SnapshotSqlOperator {
             segments.insert(
                 format!("metadata-{index}"),
                 tag_segment(
-                    relation.metadata.segment.clone(),
+                    encoded_metadata.segment.clone(),
                     self.pool.as_ref().expect("pool"),
                     None,
                 ),
@@ -637,7 +642,7 @@ impl SnapshotSqlOperator {
         check()?;
         Ok(Arc::new(Relation {
             batch,
-            metadata,
+            metadata: Mutex::new(LazySqlMetadata::Encoded(metadata)),
             backing: Arc::new(backing),
         }))
     }

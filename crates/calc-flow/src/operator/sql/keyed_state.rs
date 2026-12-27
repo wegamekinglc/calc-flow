@@ -6,17 +6,24 @@ use super::{
 };
 use crate::StateBudget;
 use crate::operator::keyed::{ExportValue, GroupId, KeyCut, KeySchema, KeyStore, MORSEL_ROWS};
-use datafusion::arrow::{array::Array, datatypes::FieldRef};
+use datafusion::arrow::array::Array;
 use datafusion::execution::memory_pool::MemoryReservation;
 use sha2::{Digest, Sha256};
 use std::{
-    borrow::Cow,
     mem::size_of,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 #[path = "keyed_state_changelog.rs"]
 mod changelog;
+
+#[path = "keyed_state_columns.rs"]
+mod columns;
+
+#[path = "keyed_state_merge.rs"]
+mod merge;
+
+use columns::StateColumn;
 
 #[cfg(test)]
 pub(super) type StateSnapshot = (Vec<ScalarValue>, Vec<Vec<ScalarValue>>, Vec<ScalarValue>);
@@ -54,19 +61,6 @@ struct AggregateState {
     states: Vec<StateColumn>,
     result: StateColumn,
     initialized: Vec<bool>,
-}
-
-// Store signed/unsigned 64-bit integer and Float64 state/results at their nullable native width.
-// Reservations still use the conservative ScalarValue charge, including
-// for the materialized values retained by transaction undo.
-enum StateColumn {
-    Int64(Vec<Option<i64>>),
-    UInt64(Vec<Option<u64>>),
-    Float64(Vec<Option<f64>>),
-    Scalars {
-        null: ScalarValue,
-        values: Vec<ScalarValue>,
-    },
 }
 
 pub(super) struct Transaction {
@@ -145,21 +139,6 @@ impl<'a> AggregateChunk<'a> {
             variable,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct RankMerge<'a> {
-    index: usize,
-    arrays: &'a [ArrayRef],
-    rank: usize,
-}
-
-struct MergeChunkCtx<'a> {
-    partial: &'a PartialGroups,
-    aggregates: &'a [Arc<AggregateFunctionExpr>],
-    count_flags: &'a [bool],
-    states: &'a [Vec<ArrayRef>],
-    name: &'a str,
 }
 
 pub(super) struct Committed {
@@ -665,27 +644,66 @@ impl Transaction {
             Self::seed_integer_history(&state, &mut partial, name)?;
         }
         let states = partial.emit_states(name)?;
-        let count_flags: Vec<bool> = aggregates
-            .iter()
-            .map(|expr| is_direct_count(expr))
-            .collect();
+        let kernels = Self::compile_finish_kernels(aggregates, &partial);
         let total = partial.slots.len();
         for chunk_start in (0..total).step_by(128) {
             Self::finish_checkpoint(chunk_start, check).await?;
             let chunk_end = (chunk_start + 128).min(total);
-            let ctx = MergeChunkCtx {
-                partial: &partial,
+            self.merge_finish_chunk(
                 aggregates,
-                count_flags: &count_flags,
-                states: &states,
+                &partial,
+                &states,
+                &kernels,
+                chunk_start,
+                chunk_end,
                 name,
-            };
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            for rank in chunk_start..chunk_end {
-                let slot = partial.slots[rank];
-                Self::merge_emitted_rank_locked(&mut state, &ctx, slot, rank)?;
+            )?;
+            for _ in chunk_start..chunk_end {
                 progress();
             }
+        }
+        Ok(())
+    }
+
+    fn compile_finish_kernels(
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        partial: &PartialGroups,
+    ) -> Vec<merge::MergeKernel> {
+        aggregates
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| {
+                let is_sequential =
+                    partial.sequential[index] || partial.accumulators[index].integer_sum();
+                merge::compile_merge_kernel(expr, is_sequential)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_finish_chunk(
+        &self,
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        partial: &PartialGroups,
+        states: &[Vec<ArrayRef>],
+        kernels: &[merge::MergeKernel],
+        chunk_start: usize,
+        chunk_end: usize,
+        name: &str,
+    ) -> Result<()> {
+        let slots = &partial.slots[chunk_start..chunk_end];
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for (index, &kernel) in kernels.iter().enumerate() {
+            let ctx = merge::MergeSliceCtx {
+                partial,
+                expression: aggregates[index].as_ref(),
+                index,
+                arrays: &states[index],
+                slots,
+                rank_start: chunk_start,
+                name,
+            };
+            merge::merge_chunk(&mut state, kernel, &ctx)?;
         }
         Ok(())
     }
@@ -701,33 +719,6 @@ impl Transaction {
             tokio::task::yield_now().await;
         }
         check()
-    }
-
-    fn merge_emitted_rank_locked(
-        state: &mut State,
-        ctx: &MergeChunkCtx<'_>,
-        slot: usize,
-        rank: usize,
-    ) -> Result<()> {
-        let group = GroupId::new(slot)?;
-        for (index, arrays) in ctx.states.iter().enumerate() {
-            if ctx.count_flags[index] && try_merge_direct_count(state, index, group, arrays, rank) {
-                continue;
-            }
-            Self::merge_rank(
-                state,
-                ctx.partial,
-                ctx.aggregates[index].as_ref(),
-                group,
-                RankMerge {
-                    index,
-                    arrays,
-                    rank,
-                },
-                ctx.name,
-            )?;
-        }
-        Ok(())
     }
 
     pub(super) fn group_count(&self) -> usize {
@@ -928,26 +919,7 @@ impl Transaction {
         partial.check_size(name)
     }
 
-    fn merge_rank(
-        state: &mut State,
-        partial: &PartialGroups,
-        expression: &AggregateFunctionExpr,
-        group: GroupId,
-        merge: RankMerge<'_>,
-        name: &str,
-    ) -> Result<()> {
-        let RankMerge {
-            index,
-            arrays,
-            rank,
-        } = merge;
-        if partial.sequential[index] || partial.accumulators[index].integer_sum() {
-            return Self::merge_sequential_rank(state, partial, index, group, arrays, rank, name);
-        }
-        Self::merge_accumulator_rank(state, expression, index, group, arrays, rank, name)
-    }
-
-    fn merge_sequential_rank(
+    fn merge_sequential_rank_fallback(
         state: &mut State,
         partial: &PartialGroups,
         index: usize,
@@ -957,11 +929,6 @@ impl Transaction {
         name: &str,
     ) -> Result<()> {
         if arrays.iter().all(Array::is_empty) {
-            return Ok(());
-        }
-        if !partial.accumulators[index].ordered_last()
-            && try_merge_sequential_typed(state, index, group, arrays, rank)
-        {
             return Ok(());
         }
         let values = scalars(arrays, rank, name)?;
@@ -1207,295 +1174,6 @@ impl AggregateState {
         }
         self.result.truncate(groups);
         self.initialized.truncate(groups);
-    }
-}
-
-impl StateColumn {
-    fn new(field: &FieldRef) -> Result<Self> {
-        let null = ScalarValue::try_from(field.data_type())
-            .map_err(|error| df_error("keyed aggregate", error))?;
-        Ok(match null {
-            ScalarValue::Int64(_) => Self::Int64(Vec::new()),
-            ScalarValue::UInt64(_) => Self::UInt64(Vec::new()),
-            ScalarValue::Float64(_) => Self::Float64(Vec::new()),
-            _ => Self::Scalars {
-                null,
-                values: Vec::new(),
-            },
-        })
-    }
-
-    fn empty_like(&self) -> Self {
-        match self {
-            Self::Int64(_) => Self::Int64(Vec::new()),
-            Self::UInt64(_) => Self::UInt64(Vec::new()),
-            Self::Float64(_) => Self::Float64(Vec::new()),
-            Self::Scalars { null, .. } => Self::Scalars {
-                null: null.clone(),
-                values: Vec::new(),
-            },
-        }
-    }
-
-    fn grow(&mut self, groups: usize) {
-        match self {
-            Self::Int64(values) => values.resize(groups, None),
-            Self::UInt64(values) => values.resize(groups, None),
-            Self::Float64(values) => values.resize(groups, None),
-            Self::Scalars { null, values } => values.resize(groups, null.clone()),
-        }
-    }
-
-    fn truncate(&mut self, groups: usize) {
-        match self {
-            Self::Int64(values) => values.truncate(groups),
-            Self::UInt64(values) => values.truncate(groups),
-            Self::Float64(values) => values.truncate(groups),
-            Self::Scalars { values, .. } => values.truncate(groups),
-        }
-    }
-
-    fn get(&self, slot: usize) -> Cow<'_, ScalarValue> {
-        match self {
-            Self::Int64(values) => Cow::Owned(ScalarValue::Int64(values[slot])),
-            Self::UInt64(values) => Cow::Owned(ScalarValue::UInt64(values[slot])),
-            Self::Float64(values) => Cow::Owned(ScalarValue::Float64(values[slot])),
-            Self::Scalars { values, .. } => Cow::Borrowed(&values[slot]),
-        }
-    }
-
-    fn set(&mut self, slot: usize, value: ScalarValue) -> bool {
-        match (self, value) {
-            (Self::Int64(values), ScalarValue::Int64(value)) => values[slot] = value,
-            (Self::UInt64(values), ScalarValue::UInt64(value)) => values[slot] = value,
-            (Self::Float64(values), ScalarValue::Float64(value)) => values[slot] = value,
-            (Self::Scalars { null, values }, value) if value.data_type() == null.data_type() => {
-                values[slot] = value;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn push_from(&mut self, src: &Self, slot: usize) {
-        match (self, src) {
-            (Self::Int64(dst), Self::Int64(src)) => dst.push(src[slot]),
-            (Self::UInt64(dst), Self::UInt64(src)) => dst.push(src[slot]),
-            (Self::Float64(dst), Self::Float64(src)) => dst.push(src[slot]),
-            (Self::Scalars { values: dst, .. }, Self::Scalars { values: src, .. }) => {
-                dst.push(src[slot].clone());
-            }
-            _ => unreachable!("undo column matches state column type"),
-        }
-    }
-
-    fn restore_slot(&self, undo_idx: usize, dst: &mut Self, dst_slot: usize) {
-        match (self, dst) {
-            (Self::Int64(src), Self::Int64(dst)) => dst[dst_slot] = src[undo_idx],
-            (Self::UInt64(src), Self::UInt64(dst)) => dst[dst_slot] = src[undo_idx],
-            (Self::Float64(src), Self::Float64(dst)) => dst[dst_slot] = src[undo_idx],
-            (Self::Scalars { values: src, .. }, Self::Scalars { values: dst, .. }) => {
-                dst[dst_slot] = src[undo_idx].clone();
-            }
-            _ => unreachable!("undo column matches state column type"),
-        }
-    }
-
-    fn eq_slot(&self, a: usize, other: &Self, b: usize) -> bool {
-        match (self, other) {
-            (Self::Int64(l), Self::Int64(r)) => l[a] == r[b],
-            (Self::UInt64(l), Self::UInt64(r)) => l[a] == r[b],
-            (Self::Float64(l), Self::Float64(r)) => {
-                ScalarValue::Float64(l[a]) == ScalarValue::Float64(r[b])
-            }
-            (Self::Scalars { values: l, .. }, Self::Scalars { values: r, .. }) => l[a] == r[b],
-            _ => false,
-        }
-    }
-
-    pub(super) fn visible_eq_slot(&self, a: usize, other: &Self, b: usize) -> bool {
-        match (self, other) {
-            (Self::Int64(l), Self::Int64(r)) => l[a] == r[b],
-            (Self::UInt64(l), Self::UInt64(r)) => l[a] == r[b],
-            (Self::Float64(l), Self::Float64(r)) => f64_bits_eq(l[a], r[b]),
-            (Self::Scalars { values: l, .. }, Self::Scalars { values: r, .. }) => {
-                super::visible_scalar_eq(&l[a], &r[b])
-            }
-            _ => false,
-        }
-    }
-
-    fn is_present(&self, slot: usize) -> bool {
-        match self {
-            Self::Int64(values) => values[slot].is_some(),
-            Self::UInt64(values) => values[slot].is_some(),
-            Self::Float64(values) => values[slot].is_some(),
-            Self::Scalars { values, .. } => !values[slot].is_null(),
-        }
-    }
-
-    fn scalar_size(&self, slot: usize) -> usize {
-        match self {
-            Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => size_of::<ScalarValue>(),
-            Self::Scalars { values, .. } => values[slot].size(),
-        }
-    }
-
-    fn export_value(&self, slot: usize) -> ExportValue<'_> {
-        match self.get(slot) {
-            Cow::Borrowed(ScalarValue::Utf8(value)) => ExportValue::Utf8(value.as_deref()),
-            Cow::Borrowed(ScalarValue::LargeUtf8(value)) => {
-                ExportValue::LargeUtf8(value.as_deref())
-            }
-            value => ExportValue::Scalar(value.into_owned()),
-        }
-    }
-
-    fn fixed_output_charge(&self) -> Option<usize> {
-        let charge = size_of::<ScalarValue>() + OUTPUT_SCALAR_OVERHEAD;
-        let Self::Scalars { null, .. } = self else {
-            return Some(charge);
-        };
-        // These ScalarValue variants charge only their inline size for present values and nulls.
-        matches!(
-            null,
-            ScalarValue::Null
-                | ScalarValue::Boolean(_)
-                | ScalarValue::Int8(_)
-                | ScalarValue::Int16(_)
-                | ScalarValue::Int32(_)
-                | ScalarValue::Int64(_)
-                | ScalarValue::UInt8(_)
-                | ScalarValue::UInt16(_)
-                | ScalarValue::UInt32(_)
-                | ScalarValue::UInt64(_)
-                | ScalarValue::Float16(_)
-                | ScalarValue::Float32(_)
-                | ScalarValue::Float64(_)
-                | ScalarValue::Decimal32(..)
-                | ScalarValue::Decimal64(..)
-                | ScalarValue::Decimal128(..)
-                | ScalarValue::Decimal256(..)
-        )
-        .then_some(charge)
-    }
-
-    fn array(&self, groups: &[GroupId]) -> Result<ArrayRef> {
-        match self {
-            Self::Int64(values) => Ok(Arc::new(
-                groups
-                    .iter()
-                    .map(|group| values[group.index()])
-                    .collect::<datafusion::arrow::array::Int64Array>(),
-            )),
-            Self::UInt64(values) => Ok(Arc::new(
-                groups
-                    .iter()
-                    .map(|group| values[group.index()])
-                    .collect::<datafusion::arrow::array::UInt64Array>(),
-            )),
-            Self::Float64(values) => Ok(Arc::new(
-                groups
-                    .iter()
-                    .map(|group| values[group.index()])
-                    .collect::<datafusion::arrow::array::Float64Array>(),
-            )),
-            Self::Scalars { null, .. } if groups.is_empty() => {
-                Ok(datafusion::arrow::array::new_empty_array(&null.data_type()))
-            }
-            Self::Scalars { values, .. } => {
-                ScalarValue::iter_to_array(groups.iter().map(|group| values[group.index()].clone()))
-                    .map_err(|error| df_error("keyed aggregate", error))
-            }
-        }
-    }
-
-    fn seed_array(&self, slots: &[usize]) -> Result<ArrayRef> {
-        match self {
-            Self::Int64(values) => Ok(Arc::new(
-                slots
-                    .iter()
-                    .map(|&slot| values[slot])
-                    .collect::<datafusion::arrow::array::Int64Array>(),
-            )),
-            Self::UInt64(values) => Ok(Arc::new(
-                slots
-                    .iter()
-                    .map(|&slot| values[slot])
-                    .collect::<datafusion::arrow::array::UInt64Array>(),
-            )),
-            Self::Float64(values) => Ok(Arc::new(
-                slots
-                    .iter()
-                    .map(|&slot| values[slot])
-                    .collect::<datafusion::arrow::array::Float64Array>(),
-            )),
-            Self::Scalars { values, .. } => {
-                ScalarValue::iter_to_array(slots.iter().map(|&slot| values[slot].clone()))
-                    .map_err(|error| df_error("keyed aggregate", error))
-            }
-        }
-    }
-
-    pub(super) fn version_array(
-        &self,
-        undo: Option<&Self>,
-        versions: &[(GroupId, Option<usize>)],
-    ) -> Result<ArrayRef> {
-        match self {
-            Self::Int64(cur) => Ok(Arc::new(
-                versions
-                    .iter()
-                    .map(|&(g, u)| pick_version(cur, undo.and_then(Self::as_i64), g, u))
-                    .collect::<datafusion::arrow::array::Int64Array>(),
-            )),
-            Self::UInt64(cur) => Ok(Arc::new(
-                versions
-                    .iter()
-                    .map(|&(g, u)| pick_version(cur, undo.and_then(Self::as_u64), g, u))
-                    .collect::<datafusion::arrow::array::UInt64Array>(),
-            )),
-            Self::Float64(cur) => Ok(Arc::new(
-                versions
-                    .iter()
-                    .map(|&(g, u)| pick_version(cur, undo.and_then(Self::as_f64), g, u))
-                    .collect::<datafusion::arrow::array::Float64Array>(),
-            )),
-            Self::Scalars { .. } => self.scalar_version_array(undo, versions),
-        }
-    }
-
-    fn as_i64(&self) -> Option<&[Option<i64>]> {
-        match self {
-            Self::Int64(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<&[Option<u64>]> {
-        match self {
-            Self::UInt64(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<&[Option<f64>]> {
-        match self {
-            Self::Float64(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn scalar_version_array(
-        &self,
-        undo: Option<&Self>,
-        versions: &[(GroupId, Option<usize>)],
-    ) -> Result<ArrayRef> {
-        let iter = versions.iter().map(|&(g, u)| {
-            u.and_then(|idx| undo.map(|col| col.get(idx).into_owned()))
-                .unwrap_or_else(|| self.get(g.index()).into_owned())
-        });
-        ScalarValue::iter_to_array(iter).map_err(|error| df_error("keyed aggregate", error))
     }
 }
 
@@ -1812,174 +1490,6 @@ impl UndoLog {
     }
 }
 
-fn is_direct_count(expression: &AggregateFunctionExpr) -> bool {
-    expression.fun().name() == "count"
-        && !expression.is_distinct()
-        && expression.order_bys().is_empty()
-        && expression.field().data_type() == &datafusion::arrow::datatypes::DataType::Int64
-}
-
-#[inline]
-fn f64_bits_eq(left: Option<f64>, right: Option<f64>) -> bool {
-    match (left, right) {
-        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-#[inline]
-fn pick_version<T: Copy>(
-    cur: &[Option<T>],
-    prev: Option<&[Option<T>]>,
-    group: GroupId,
-    undo_idx: Option<usize>,
-) -> Option<T> {
-    undo_idx
-        .and_then(|idx| prev.map(|p| p[idx]))
-        .unwrap_or(cur[group.index()])
-}
-
-fn direct_count_delta(arrays: &[ArrayRef], rank: usize) -> Option<i64> {
-    let [array] = arrays else {
-        return None;
-    };
-    let deltas = array
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::Int64Array>()?;
-    (rank < deltas.len() && deltas.is_valid(rank)).then(|| deltas.value(rank))
-}
-
-fn try_merge_direct_count(
-    state: &mut State,
-    index: usize,
-    group: GroupId,
-    arrays: &[ArrayRef],
-    rank: usize,
-) -> bool {
-    let Some(delta) = direct_count_delta(arrays, rank) else {
-        return false;
-    };
-    let slot = group.index();
-    let agg = &mut state.aggregates[index];
-    let ([StateColumn::Int64(state_vals)], StateColumn::Int64(result_vals)) =
-        (agg.states.as_mut_slice(), &mut agg.result)
-    else {
-        return false;
-    };
-    let base = if agg.initialized[slot] {
-        state_vals[slot].unwrap_or(0)
-    } else {
-        0
-    };
-    let Some(total) = base.checked_add(delta) else {
-        return false;
-    };
-    state_vals[slot] = Some(total);
-    result_vals[slot] = Some(total);
-    agg.initialized[slot] = true;
-    true
-}
-
-fn try_merge_sequential_typed(
-    state: &mut State,
-    index: usize,
-    group: GroupId,
-    arrays: &[ArrayRef],
-    rank: usize,
-) -> bool {
-    let slot = group.index();
-    let agg = &mut state.aggregates[index];
-    match arrays {
-        [arr] => merge_single_typed_state(agg, slot, arr, rank),
-        [cnt_arr, sum_arr] => merge_avg_f64_state(agg, slot, cnt_arr, sum_arr, rank),
-        _ => false,
-    }
-}
-
-fn merge_single_typed_state(
-    agg: &mut AggregateState,
-    slot: usize,
-    arr: &ArrayRef,
-    rank: usize,
-) -> bool {
-    if let ([StateColumn::Float64(st)], StateColumn::Float64(res), Some(vals)) = (
-        agg.states.as_mut_slice(),
-        &mut agg.result,
-        arr.as_any()
-            .downcast_ref::<datafusion::arrow::array::Float64Array>(),
-    ) {
-        let val = vals.is_valid(rank).then_some(vals.value(rank));
-        st[slot] = val;
-        res[slot] = val;
-        agg.initialized[slot] = true;
-        return true;
-    }
-    if let ([StateColumn::Int64(st)], StateColumn::Int64(res), Some(vals)) = (
-        agg.states.as_mut_slice(),
-        &mut agg.result,
-        arr.as_any()
-            .downcast_ref::<datafusion::arrow::array::Int64Array>(),
-    ) {
-        let val = vals.is_valid(rank).then_some(vals.value(rank));
-        st[slot] = val;
-        res[slot] = val;
-        agg.initialized[slot] = true;
-        return true;
-    }
-    if let ([StateColumn::UInt64(st)], StateColumn::UInt64(res), Some(vals)) = (
-        agg.states.as_mut_slice(),
-        &mut agg.result,
-        arr.as_any()
-            .downcast_ref::<datafusion::arrow::array::UInt64Array>(),
-    ) {
-        let val = vals.is_valid(rank).then_some(vals.value(rank));
-        st[slot] = val;
-        res[slot] = val;
-        agg.initialized[slot] = true;
-        return true;
-    }
-    false
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "AVG(Float64) divides Float64 sum by UInt64 count per DataFusion semantics"
-)]
-fn merge_avg_f64_state(
-    agg: &mut AggregateState,
-    slot: usize,
-    cnt_arr: &ArrayRef,
-    sum_arr: &ArrayRef,
-    rank: usize,
-) -> bool {
-    let (
-        [StateColumn::UInt64(cnt_st), StateColumn::Float64(sum_st)],
-        StateColumn::Float64(res),
-        Some(cnts),
-        Some(sums),
-    ) = (
-        agg.states.as_mut_slice(),
-        &mut agg.result,
-        cnt_arr
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::UInt64Array>(),
-        sum_arr
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::Float64Array>(),
-    )
-    else {
-        return false;
-    };
-    let cnt = cnts.is_valid(rank).then_some(cnts.value(rank));
-    let sum = sums.is_valid(rank).then_some(sums.value(rank));
-    cnt_st[slot] = cnt;
-    sum_st[slot] = sum;
-    res[slot] = sum.zip(cnt).map(|(s, c)| s / c as f64);
-    agg.initialized[slot] = true;
-    true
-}
-
 fn collect_seed_slots(
     agg: &AggregateState,
     partial: &PartialGroups,
@@ -2112,6 +1622,9 @@ fn restored_result(
     }
     if sequential && grouped_sum::selected(expression) {
         return grouped_sum::result(values, name);
+    }
+    if let Some(result) = merge::try_typed_restored_result(expression, values) {
+        return Ok(result);
     }
     if grouped && expression.fun().name() == "avg" {
         return native_grouped_result(expression, values, name);

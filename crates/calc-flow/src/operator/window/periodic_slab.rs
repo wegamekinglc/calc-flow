@@ -1,17 +1,17 @@
 //! Dense columnar slab and fused 1-pass multi-lane parallel execution for
-//! periodic UTF-8 tumbling `Float64` `SUM` windows (`window_sum` and `group_by`).
+//! periodic UTF-8 tumbling multi-aggregate windows.
 //!
-//! Keeps open windows in flat row-major `CompensatedSum` storage in canonical
-//! `WindowKey` order (`(window_start, window_end, stable_group_key)`), fuses
-//! periodicity/order verification with `SoA` Neumaier summing in one `morsel_pool`
-//! pass, caches the repeated output `StringArray` template, avoids `BTreeMap`
+//! Keeps open windows in flat row-major typed column storage in canonical
+//! `WindowKey` order (`(window_start, window_end, stable_group_key)`), shares
+//! one periodicity/order verification pass across all aggregates on `morsel_pool`,
+//! caches the repeated output `StringArray` template, avoids `BTreeMap`
 //! and per-key `checkpoint_marks` churn between checkpoints, and materializes
 //! identically into `WindowState` before checkpointing or fallback.
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use datafusion::arrow::{
-    array::{Array, ArrayRef, Float64Array, StringArray, TimestampMicrosecondArray},
+    array::{Array, ArrayRef, StringArray, TimestampMicrosecondArray},
     buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{SchemaRef, TimeUnit},
     record_batch::RecordBatch,
@@ -19,25 +19,33 @@ use datafusion::arrow::{
 use futures::future::try_join_all;
 
 use super::{
-    AccumulatorRow, AccumulatorValue, AggregateFunction, AssignmentPlan, Batch, CalcFlowError,
-    CompensatedSum, CompiledWindowGeometry, EventTime, ManagedMorsel, MorselCost, MorselLease,
-    RecordColumns, Result, ScalarValue, StreamCollector, StreamOperatorContext, TypedValues,
-    WINDOW_AGGREGATE_BYTES, WINDOW_ENTRY_BASE_BYTES, WINDOW_GROUP_VALUE_BYTES,
-    WindowAggregateOperator, WindowGeometry, WindowKey, encode_group_key, internal_error,
-    latest_window_start, logical_length, operator_error, plan_assignments,
+    AccumulatorRow, AssignmentPlan, Batch, CalcFlowError, CompensatedSum, CompiledWindowGeometry,
+    EventTime, ManagedMorsel, MorselCost, MorselLease, RecordColumns, Result, ScalarValue,
+    StreamCollector, StreamOperatorContext, TypedValues, WINDOW_AGGREGATE_BYTES,
+    WINDOW_ENTRY_BASE_BYTES, WINDOW_GROUP_VALUE_BYTES, WindowAggregateOperator, WindowGeometry,
+    WindowKey, encode_group_key, internal_error, latest_window_start, logical_length,
+    operator_error,
+    periodic_slab_columns::{
+        SlabColKind, SlabColumnState, assemble_slot_lanes, eval_columns_slot_lane,
+        eval_columns_window_chunk,
+    },
+    plan_assignments,
 };
 use crate::{
     BatchMetadata, EdgeBudget, operator::periodic_utf8,
     runtime::streaming::morsel_pool::ManagedMorselRunner,
 };
 
-const BLOCK_ROWS: usize = 4_096;
+pub(super) const BLOCK_ROWS: usize = 4_096;
 const MIN_PARALLEL_ROWS: usize = 65_536;
 const MAX_WINDOW_LANES: usize = 8;
 const MAX_SLOT_LANES: usize = 4;
 const MAX_CACHED_KEY_ROWS: usize = 262_144;
 const OFFSET_BYTES: usize = size_of::<i32>();
-const FIXED_ROW_BYTES: usize = 3 * size_of::<i64>() + OFFSET_BYTES;
+
+const fn fixed_row_bytes(agg_count: usize) -> usize {
+    (2 + agg_count) * size_of::<i64>() + OFFSET_BYTES
+}
 
 pub(super) struct SlabGroup {
     slot: usize,
@@ -47,22 +55,22 @@ pub(super) struct SlabGroup {
 }
 
 #[derive(Clone, Copy)]
-struct SlabRun {
-    start: EventTime,
-    end: EventTime,
-    pos: usize,
-    rows: usize,
+pub(super) struct SlabRun {
+    pub(super) start: EventTime,
+    pub(super) end: EventTime,
+    pub(super) pos: usize,
+    pub(super) rows: usize,
 }
 
-/// Dense row-major accumulator slab for periodic tumbling `Float64` sums.
-pub(super) struct PeriodicSumSlab {
+/// Dense row-major multi-aggregate accumulator slab for periodic tumbling windows.
+pub(super) struct PeriodicSlab {
     groups: Vec<SlabGroup>,
     cycle_bytes: Vec<u8>,
     cycle_lengths: Vec<i32>,
     cycle_total_bytes: usize,
     bytes_per_window: u64,
     windows: Vec<(EventTime, EventTime)>,
-    sums: Vec<CompensatedSum>,
+    columns: Vec<SlabColumnState>,
     head: usize,
     cached_key_windows: usize,
     cached_keys: Option<ArrayRef>,
@@ -73,8 +81,8 @@ pub(super) enum SlabEmitOutcome {
     NeedsMaterialize,
 }
 
-impl PeriodicSumSlab {
-    fn new(groups: Vec<SlabGroup>) -> Option<Self> {
+impl PeriodicSlab {
+    fn new(groups: Vec<SlabGroup>, specs: &[(usize, SlabColKind)]) -> Option<Self> {
         let mut cycle_bytes = Vec::new();
         let mut cycle_lengths = Vec::with_capacity(groups.len());
         let mut bytes_per_window = 0_u64;
@@ -85,6 +93,7 @@ impl PeriodicSumSlab {
             bytes_per_window = bytes_per_window.saturating_add(group.bytes);
         }
         let cycle_total_bytes = cycle_bytes.len();
+        let columns = specs.iter().map(|&(_, kind)| kind.empty_state()).collect();
         Some(Self {
             groups,
             cycle_bytes,
@@ -92,7 +101,7 @@ impl PeriodicSumSlab {
             cycle_total_bytes,
             bytes_per_window,
             windows: Vec::new(),
-            sums: Vec::new(),
+            columns,
             head: 0,
             cached_key_windows: 0,
             cached_keys: None,
@@ -126,10 +135,12 @@ impl PeriodicSumSlab {
             .flatten()
     }
 
-    fn last_window_sums(&self) -> &[CompensatedSum] {
+    fn last_window_seed(&self) -> Vec<SlabColumnState> {
         let width = self.width();
-        let start = self.sums.len() - width;
-        &self.sums[start..]
+        self.columns
+            .iter()
+            .map(|col| col.last_window_seed(width))
+            .collect()
     }
 
     fn closed_window_count(&self, watermark: Option<EventTime>) -> usize {
@@ -142,8 +153,9 @@ impl PeriodicSumSlab {
 
     fn whole_window_chunk_capacity(&self, budget: EdgeBudget) -> Option<usize> {
         let width = self.width();
+        let row_bytes = fixed_row_bytes(self.columns.len());
         let window_bytes = width
-            .checked_mul(FIXED_ROW_BYTES)?
+            .checked_mul(row_bytes)?
             .checked_add(self.cycle_total_bytes)?;
         let usable_bytes = budget.max_bytes.checked_sub(OFFSET_BYTES)?;
         if width == 0 || window_bytes == 0 || budget.max_rows < width {
@@ -160,16 +172,21 @@ impl PeriodicSumSlab {
         self.head += closed_windows;
         if self.head == self.windows.len() {
             self.windows.clear();
-            self.sums.clear();
+            for col in &mut self.columns {
+                col.clear();
+            }
             self.head = 0;
             return;
         }
         if self.head * 2 >= self.windows.len() {
             let width = self.width();
+            let head_cells = self.head * width;
             self.windows.copy_within(self.head.., 0);
             self.windows.truncate(self.windows.len() - self.head);
-            self.sums.copy_within(self.head * width.., 0);
-            self.sums.truncate(self.windows.len() * width);
+            let live_cells = self.windows.len() * width;
+            for col in &mut self.columns {
+                col.compact_prefix(head_cells, live_cells);
+            }
             self.head = 0;
         }
     }
@@ -177,26 +194,23 @@ impl PeriodicSumSlab {
     fn append_computed(
         &mut self,
         runs: &[SlabRun],
-        computed: &[CompensatedSum],
+        computed: &[SlabColumnState],
         has_continuation: bool,
     ) {
         let width = self.width();
         if self.live_windows() == 0 {
             self.windows.clear();
-            self.sums.clear();
+            for col in &mut self.columns {
+                col.clear();
+            }
             self.head = 0;
         }
-        if has_continuation {
-            let start = self.sums.len() - width;
-            self.sums[start..].copy_from_slice(&computed[..width]);
-            self.sums.extend_from_slice(&computed[width..]);
-            self.windows
-                .extend(runs[1..].iter().map(|run| (run.start, run.end)));
-        } else {
-            self.sums.extend_from_slice(computed);
-            self.windows
-                .extend(runs.iter().map(|run| (run.start, run.end)));
+        for (dst, src) in self.columns.iter_mut().zip(computed) {
+            dst.append_computed(src, width, has_continuation);
         }
+        let new_runs = if has_continuation { &runs[1..] } else { runs };
+        self.windows
+            .extend(new_runs.iter().map(|run| (run.start, run.end)));
     }
 
     pub(super) fn into_materialized(self) -> Vec<(WindowKey, AccumulatorRow)> {
@@ -217,9 +231,14 @@ impl PeriodicSumSlab {
                     end,
                     stable_group_key: Arc::clone(&group.stable_key),
                 };
+                let aggregates = self
+                    .columns
+                    .iter()
+                    .map(|col| col.materialize_at(row_base + g))
+                    .collect();
                 let row = AccumulatorRow {
                     group_values: Arc::clone(&group_values[g]),
-                    aggregates: vec![AccumulatorValue::FloatSum(Some(self.sums[row_base + g]))],
+                    aggregates,
                 };
                 entries.push((key, row));
             }
@@ -239,11 +258,15 @@ impl PeriodicSumSlab {
         let rows = win_count * width;
         let keys = self.build_repeated_string_array(win_count, rows, operator_id)?;
         let win_slice = &self.windows[self.head + win_offset..self.head + win_offset + win_count];
-        let sum_start = (self.head + win_offset) * width;
-        let sum_slice = &self.sums[sum_start..sum_start + rows];
+        let cell_start = (self.head + win_offset) * width;
         let (starts, ends) = build_timestamp_arrays(win_slice, width, rows);
-        let totals: Vec<f64> = sum_slice.iter().map(|sum| sum.total()).collect();
-        let arrays: Vec<ArrayRef> = vec![starts, ends, keys, Arc::new(Float64Array::from(totals))];
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(3 + self.columns.len());
+        arrays.push(starts);
+        arrays.push(ends);
+        arrays.push(keys);
+        for col in &self.columns {
+            arrays.push(col.build_output_array(cell_start, rows));
+        }
         let record = RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|error| {
             operator_error(
                 operator_id,
@@ -252,9 +275,11 @@ impl PeriodicSumSlab {
         })?;
         let metadata = BatchMetadata::new(operator_id, sequence, BTreeMap::new())?;
         let batch = Batch::table(vec![record], metadata)?;
-        let expected = rows * FIXED_ROW_BYTES + win_count * self.cycle_total_bytes + OFFSET_BYTES;
+        let expected = rows * fixed_row_bytes(self.columns.len())
+            + win_count * self.cycle_total_bytes
+            + OFFSET_BYTES;
         if batch.estimated_bytes()? != expected {
-            return Err(internal_error("window SUM output charge mismatch"));
+            return Err(internal_error("window slab output charge mismatch"));
         }
         Ok(batch)
     }
@@ -351,12 +376,12 @@ fn build_timestamp_arrays(
     )
 }
 
-fn slab_group_bytes(key_len: usize, raw_len: usize) -> u64 {
+fn slab_group_bytes(key_len: usize, raw_len: usize, agg_count: usize) -> u64 {
     WINDOW_ENTRY_BASE_BYTES
         .saturating_add(logical_length(key_len))
         .saturating_add(WINDOW_GROUP_VALUE_BYTES)
         .saturating_add(logical_length(raw_len))
-        .saturating_add(WINDOW_AGGREGATE_BYTES)
+        .saturating_add(logical_length(agg_count).saturating_mul(WINDOW_AGGREGATE_BYTES))
 }
 
 fn ordered_times_slice(
@@ -380,6 +405,7 @@ fn build_sorted_groups(
     columns: &RecordColumns<'_>,
     keys: &StringArray,
     period: usize,
+    agg_count: usize,
     operator_id: &str,
     group_names: &[String],
 ) -> Result<Option<Vec<SlabGroup>>> {
@@ -388,7 +414,7 @@ fn build_sorted_groups(
     for slot in 0..period {
         encode_group_key(columns, slot, operator_id, group_names, &mut encoded)?;
         let raw = keys.value(slot);
-        let bytes = slab_group_bytes(encoded.len(), raw.len());
+        let bytes = slab_group_bytes(encoded.len(), raw.len(), agg_count);
         groups.push(SlabGroup {
             slot,
             raw: Box::from(raw),
@@ -431,15 +457,15 @@ fn add_slice_scalar(sums: &mut [f64], corrs: &mut [f64], values: &[f64]) {
     }
 }
 
-struct SoaScratch {
-    sums: Vec<f64>,
-    corrs: Vec<f64>,
+pub(super) struct SoaScratch {
+    pub(super) sums: Vec<f64>,
+    pub(super) corrs: Vec<f64>,
     saved_sums: Vec<f64>,
     saved_corrs: Vec<f64>,
 }
 
 impl SoaScratch {
-    fn new(len: usize) -> Self {
+    pub(super) fn new(len: usize) -> Self {
         Self {
             sums: vec![0.0; len],
             corrs: vec![0.0; len],
@@ -448,19 +474,24 @@ impl SoaScratch {
         }
     }
 
-    fn reset_zero(&mut self) {
+    pub(super) fn reset_zero(&mut self) {
         self.sums.fill(0.0);
         self.corrs.fill(0.0);
     }
 
-    fn seed_slots(&mut self, slots: &[usize], seed: &[CompensatedSum]) {
+    pub(super) fn seed_slots(&mut self, slots: &[usize], seed: &[CompensatedSum]) {
         for (&slot, acc) in slots.iter().zip(seed) {
             self.sums[slot] = acc.sum;
             self.corrs[slot] = acc.correction;
         }
     }
 
-    fn seed_range(&mut self, slot_range: Range<usize>, slots: &[usize], seed: &[CompensatedSum]) {
+    pub(super) fn seed_range(
+        &mut self,
+        slot_range: Range<usize>,
+        slots: &[usize],
+        seed: &[CompensatedSum],
+    ) {
         self.reset_zero();
         for (&slot, acc) in slots.iter().zip(seed) {
             if slot_range.contains(&slot) {
@@ -492,7 +523,7 @@ impl SoaScratch {
         }
     }
 
-    fn add_cycles(
+    pub(super) fn add_cycles(
         &mut self,
         prices: &[f64],
         width: usize,
@@ -506,65 +537,6 @@ impl SoaScratch {
         }
         Ok(())
     }
-}
-
-fn eval_window_chunk(
-    prices: &[f64],
-    runs: &[SlabRun],
-    slots: &[usize],
-    first_seed: Option<&[CompensatedSum]>,
-    check: &impl Fn() -> Result<()>,
-) -> Result<Vec<CompensatedSum>> {
-    let width = slots.len();
-    let mut scratch = SoaScratch::new(width);
-    let mut out = Vec::with_capacity(runs.len() * width);
-    for (idx, run) in runs.iter().enumerate() {
-        if idx == 0
-            && let Some(seed) = first_seed
-        {
-            scratch.seed_slots(slots, seed);
-        } else {
-            scratch.reset_zero();
-        }
-        scratch.add_cycles(&prices[run.pos..run.pos + run.rows], width, 0..width, check)?;
-        for &slot in slots {
-            out.push(CompensatedSum {
-                sum: scratch.sums[slot],
-                correction: scratch.corrs[slot],
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn eval_slot_lane(
-    prices: &[f64],
-    run: SlabRun,
-    slots: &[usize],
-    slot_range: Range<usize>,
-    first_seed: Option<&[CompensatedSum]>,
-    check: &impl Fn() -> Result<()>,
-) -> Result<Vec<CompensatedSum>> {
-    let width = slots.len();
-    let lane_width = slot_range.len();
-    let mut scratch = SoaScratch::new(lane_width);
-    if let Some(seed) = first_seed {
-        scratch.seed_range(slot_range.clone(), slots, seed);
-    }
-    scratch.add_cycles(
-        &prices[run.pos..run.pos + run.rows],
-        width,
-        slot_range,
-        check,
-    )?;
-    let mut out = Vec::with_capacity(lane_width);
-    for i in 0..lane_width {
-        out.push(CompensatedSum {
-            sum: scratch.sums[i],
-            correction: scratch.corrs[i],
-        });
-    }
-    Ok(out)
 }
 
 fn resolve_window_bounds(
@@ -697,7 +669,7 @@ struct FusedSliceCommon {
     record: RecordBatch,
     key_col: usize,
     time_col: usize,
-    price_col: usize,
+    agg_specs: Arc<[(usize, SlabColKind)]>,
     period: usize,
     displacement: i32,
     geometry: CompiledWindowGeometry,
@@ -707,7 +679,7 @@ struct FusedSliceCommon {
 }
 
 impl FusedSliceCommon {
-    fn columns(&self) -> (&StringArray, &[i64], &[f64]) {
+    fn key_and_time(&self) -> (&StringArray, &[i64]) {
         let keys = self
             .record
             .column(self.key_col)
@@ -721,14 +693,7 @@ impl FusedSliceCommon {
             .downcast_ref::<TimestampMicrosecondArray>()
             .expect("validated TimestampMicrosecond column")
             .values();
-        let prices = self
-            .record
-            .column(self.price_col)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("validated Float64 price column")
-            .values();
-        (keys, times, prices)
+        (keys, times)
     }
 
     fn verify_slice(
@@ -748,17 +713,19 @@ impl FusedSliceCommon {
     }
 }
 
+type ComputedSlab = (Vec<SlabRun>, Vec<SlabColumnState>);
+
 struct FusedWindowLane {
     common: FusedSliceCommon,
     range: Range<usize>,
-    first_seed: Option<Vec<CompensatedSum>>,
+    first_seed: Option<Vec<SlabColumnState>>,
 }
 
 fn run_fused_window_lane(
     job: FusedWindowLane,
     lease: &MorselLease,
-) -> Result<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>> {
-    let (keys, times, prices) = job.common.columns();
+) -> Result<Option<ComputedSlab>> {
+    let (keys, times) = job.common.key_and_time();
     let check = || lease.check();
     if !job.common.verify_slice(keys, times, &job.range, &check)? {
         return Ok(None);
@@ -775,26 +742,31 @@ fn run_fused_window_lane(
     else {
         return Ok(None);
     };
-    let sums = eval_window_chunk(
-        prices,
+    let Some(cols) = eval_columns_window_chunk(
+        &job.common.record,
+        &job.common.agg_specs,
         &runs,
         &job.common.slots,
         job.first_seed.as_deref(),
         &check,
-    )?;
-    Ok(Some((runs, sums)))
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((runs, cols)))
 }
 
 async fn execute_fused_windows_parallel(
     common: FusedSliceCommon,
     cuts: &[usize],
-    first_seed: Option<Vec<CompensatedSum>>,
+    first_seed: Option<Vec<SlabColumnState>>,
     context: &StreamOperatorContext<'_>,
-) -> Result<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>> {
+) -> Result<Option<ComputedSlab>> {
     let lanes = cuts.len() - 1;
     let runner = ManagedMorselRunner::new(context.job(), Some(lanes))?;
     let operator_id = context.operator_id();
     let task_id = context.task_id();
+    let agg_count = common.agg_specs.len();
     let mut seed = first_seed;
     let mut futures = Vec::with_capacity(lanes);
     for pair in cuts.windows(2) {
@@ -807,8 +779,8 @@ async fn execute_fused_windows_parallel(
         };
         let cost = MorselCost {
             rows,
-            scratch_bytes: common.period * 32,
-            output_bytes: rows / common.period * size_of::<CompensatedSum>(),
+            scratch_bytes: common.period * 32 * agg_count,
+            output_bytes: rows / common.period * size_of::<CompensatedSum>() * agg_count,
         };
         let morsel = ManagedMorsel::new(work, cost, run_fused_window_lane);
         futures.push(runner.execute(operator_id, task_id, morsel, |error| {
@@ -819,22 +791,26 @@ async fn execute_fused_windows_parallel(
     Ok(combine_window_lane_results(parts))
 }
 
-fn combine_window_lane_results(
-    parts: Vec<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>>,
-) -> Option<(Vec<SlabRun>, Vec<CompensatedSum>)> {
+fn combine_window_lane_results(parts: Vec<Option<ComputedSlab>>) -> Option<ComputedSlab> {
     let mut all_runs: Vec<SlabRun> = Vec::new();
-    let mut all_sums = Vec::new();
+    let mut all_cols: Vec<SlabColumnState> = Vec::new();
     for part in parts {
-        let (runs, sums) = part?;
+        let (runs, cols) = part?;
         if let (Some(prev), Some(next)) = (all_runs.last(), runs.first())
             && prev.end > next.start
         {
             return None;
         }
         all_runs.extend(runs);
-        all_sums.extend(sums);
+        if all_cols.is_empty() {
+            all_cols = cols;
+        } else {
+            for (dst, src) in all_cols.iter_mut().zip(cols) {
+                dst.extend_from(src);
+            }
+        }
     }
-    Some((all_runs, all_sums))
+    Some((all_runs, all_cols))
 }
 
 struct FusedSingleWindowLane {
@@ -843,14 +819,14 @@ struct FusedSingleWindowLane {
     slot_range: Range<usize>,
     window: (EventTime, EventTime),
     total_rows: usize,
-    first_seed: Option<Arc<[CompensatedSum]>>,
+    first_seed: Option<Arc<[SlabColumnState]>>,
 }
 
 fn run_fused_single_window_lane(
     job: FusedSingleWindowLane,
     lease: &MorselLease,
-) -> Result<Option<Vec<CompensatedSum>>> {
-    let (keys, times, prices) = job.common.columns();
+) -> Result<Option<Vec<SlabColumnState>>> {
+    let (keys, times) = job.common.key_and_time();
     let check = || lease.check();
     if !job
         .common
@@ -870,28 +846,29 @@ fn run_fused_single_window_lane(
         pos: 0,
         rows: job.total_rows,
     };
-    let sums = eval_slot_lane(
-        prices,
+    eval_columns_slot_lane(
+        &job.common.record,
+        &job.common.agg_specs,
         run,
         &job.common.slots,
         job.slot_range,
         job.first_seed.as_deref(),
         &check,
-    )?;
-    Ok(Some(sums))
+    )
 }
 
 async fn execute_fused_single_window_parallel(
     common: FusedSliceCommon,
     window: (EventTime, EventTime),
     total_rows: usize,
-    first_seed: Option<Vec<CompensatedSum>>,
+    first_seed: Option<Vec<SlabColumnState>>,
     lanes: usize,
     context: &StreamOperatorContext<'_>,
-) -> Result<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>> {
+) -> Result<Option<ComputedSlab>> {
     let width = common.period;
+    let agg_count = common.agg_specs.len();
     let runner = ManagedMorselRunner::new(context.job(), Some(lanes))?;
-    let shared_seed: Option<Arc<[CompensatedSum]>> = first_seed.map(Arc::from);
+    let shared_seed: Option<Arc<[SlabColumnState]>> = first_seed.map(Arc::from);
     let total_cycles = total_rows / width;
     let operator_id = context.operator_id();
     let task_id = context.task_id();
@@ -913,8 +890,8 @@ async fn execute_fused_single_window_parallel(
         };
         let cost = MorselCost {
             rows: (row_end - row_start).max(1),
-            scratch_bytes: slot_range.len() * 32,
-            output_bytes: slot_range.len() * size_of::<CompensatedSum>(),
+            scratch_bytes: slot_range.len() * 32 * agg_count,
+            output_bytes: slot_range.len() * size_of::<CompensatedSum>() * agg_count,
         };
         let morsel = ManagedMorsel::new(work, cost, run_fused_single_window_lane);
         slot_ranges.push(slot_range);
@@ -923,7 +900,7 @@ async fn execute_fused_single_window_parallel(
         }));
     }
     let parts = try_join_all(futures).await?;
-    let Some(lane_sums) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+    let Some(lane_cols) = parts.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
     let run = SlabRun {
@@ -934,27 +911,8 @@ async fn execute_fused_single_window_parallel(
     };
     Ok(Some((
         vec![run],
-        assemble_slot_lanes(&common.slots, &slot_ranges, &lane_sums),
+        assemble_slot_lanes(&common.slots, &slot_ranges, lane_cols),
     )))
-}
-
-fn assemble_slot_lanes(
-    slots: &[usize],
-    ranges: &[Range<usize>],
-    parts: &[Vec<CompensatedSum>],
-) -> Vec<CompensatedSum> {
-    let width = slots.len();
-    let mut slot_to_group = vec![0_usize; width];
-    for (group_idx, &slot) in slots.iter().enumerate() {
-        slot_to_group[slot] = group_idx;
-    }
-    let mut combined = vec![CompensatedSum::new(0.0); width];
-    for (range, part) in ranges.iter().zip(parts) {
-        for (offset, &value) in part.iter().enumerate() {
-            combined[slot_to_group[range.start + offset]] = value;
-        }
-    }
-    combined
 }
 
 enum SlabPlacement {
@@ -964,7 +922,7 @@ enum SlabPlacement {
 }
 
 fn classify_slab_placement(
-    existing: Option<&PeriodicSumSlab>,
+    existing: Option<&PeriodicSlab>,
     groups: &[SlabGroup],
     first_window: (EventTime, EventTime),
 ) -> Option<SlabPlacement> {
@@ -992,6 +950,7 @@ struct SlabHeader {
     displacement: i32,
     total_rows: usize,
     groups: Vec<SlabGroup>,
+    agg_specs: Arc<[(usize, SlabColKind)]>,
     first_window: (EventTime, EventTime),
     last_window: (EventTime, EventTime),
     placement: SlabPlacement,
@@ -1003,31 +962,37 @@ impl WindowAggregateOperator {
             && matches!(self.spec.geometry, WindowGeometry::Tumbling { .. })
             && columns.event_time.unit == TimeUnit::Microsecond
             && columns.event_time.nulls.is_none()
-            && self
-                .spec
-                .aggregates
-                .first()
-                .is_some_and(|agg| agg.function == AggregateFunction::Sum)
+            && !self.spec.aggregates.is_empty()
     }
 
-    fn slab_sum_columns<'a>(
+    fn slab_columns<'a>(
         &self,
         columns: &RecordColumns<'a>,
-    ) -> Option<(&'a StringArray, &'a Float64Array)> {
+    ) -> Option<(&'a StringArray, Vec<(usize, SlabColKind)>)> {
         if !self.supports_slab_columns(columns) {
             return None;
         }
-        match (columns.groups.as_slice(), columns.aggregates.as_slice()) {
-            ([(group_col, _)], [(operand, _)]) => match (group_col.values, operand.values) {
-                (TypedValues::Utf8(keys), TypedValues::Float64(prices))
-                    if keys.null_count() == 0 && prices.null_count() == 0 =>
-                {
-                    Some((keys, prices))
-                }
-                _ => None,
-            },
-            _ => None,
+        let [(group_col, _)] = columns.groups.as_slice() else {
+            return None;
+        };
+        let TypedValues::Utf8(keys) = group_col.values else {
+            return None;
+        };
+        if keys.null_count() != 0 {
+            return None;
         }
+        let mut specs = Vec::with_capacity(self.spec.aggregates.len());
+        for ((agg, compiled), (operand, _)) in self
+            .spec
+            .aggregates
+            .iter()
+            .zip(&self.compiled.aggregates)
+            .zip(&columns.aggregates)
+        {
+            let kind = SlabColKind::classify(agg.function, operand)?;
+            specs.push((compiled.input_index, kind));
+        }
+        Some((keys, specs))
     }
 
     fn periodic_key_span(keys: &StringArray) -> Option<(usize, i32)> {
@@ -1050,16 +1015,17 @@ impl WindowAggregateOperator {
         }
         let columns =
             RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
-        let Some((keys, (period, displacement))) = self
-            .slab_sum_columns(&columns)
-            .and_then(|(keys, _)| Self::periodic_key_span(keys).map(|span| (keys, span)))
-        else {
+        let Some((keys, agg_specs)) = self.slab_columns(&columns) else {
+            return Ok(None);
+        };
+        let Some((period, displacement)) = Self::periodic_key_span(keys) else {
             return Ok(None);
         };
         let Some(groups) = build_sorted_groups(
             &columns,
             keys,
             period,
+            agg_specs.len(),
             context.operator_id(),
             &self.spec.group_by,
         )?
@@ -1072,10 +1038,12 @@ impl WindowAggregateOperator {
             period,
             displacement,
             groups,
+            Arc::from(agg_specs),
             context,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_header_bounds(
         &self,
         record: &RecordBatch,
@@ -1083,6 +1051,7 @@ impl WindowAggregateOperator {
         period: usize,
         displacement: i32,
         groups: Vec<SlabGroup>,
+        agg_specs: Arc<[(usize, SlabColKind)]>,
         context: &StreamOperatorContext<'_>,
     ) -> Result<Option<SlabHeader>> {
         let mut cache = None;
@@ -1129,6 +1098,7 @@ impl WindowAggregateOperator {
             displacement,
             total_rows: times.len(),
             groups,
+            agg_specs,
             first_window,
             last_window,
             placement,
@@ -1139,9 +1109,9 @@ impl WindowAggregateOperator {
         &self,
         header: &SlabHeader,
         slots: &[usize],
-        first_seed: Option<&[CompensatedSum]>,
+        first_seed: Option<&[SlabColumnState]>,
         context: &StreamOperatorContext<'_>,
-    ) -> Result<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>> {
+    ) -> Result<Option<ComputedSlab>> {
         let keys = header
             .record
             .column(self.compiled.group_columns[0].index)
@@ -1154,13 +1124,6 @@ impl WindowAggregateOperator {
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .expect("validated TimestampMicrosecond column")
-            .values();
-        let prices = header
-            .record
-            .column(self.compiled.aggregates[0].input_index)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("validated Float64 price column")
             .values();
         let check = || context.check_cancelled();
         if periodic_utf8::repeated_utf8_period(keys) != Some(header.period)
@@ -1180,17 +1143,27 @@ impl WindowAggregateOperator {
         else {
             return Ok(None);
         };
-        let sums = eval_window_chunk(prices, &runs, slots, first_seed, &check)?;
-        Ok(Some((runs, sums)))
+        let Some(cols) = eval_columns_window_chunk(
+            &header.record,
+            &header.agg_specs,
+            &runs,
+            slots,
+            first_seed,
+            &check,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((runs, cols)))
     }
 
     async fn execute_slab_header(
         &self,
         header: &SlabHeader,
         slots: Arc<[usize]>,
-        first_seed: Option<Vec<CompensatedSum>>,
+        first_seed: Option<Vec<SlabColumnState>>,
         context: &StreamOperatorContext<'_>,
-    ) -> Result<Option<(Vec<SlabRun>, Vec<CompensatedSum>)>> {
+    ) -> Result<Option<ComputedSlab>> {
         let lanes = parallel_lanes(header.total_rows, context);
         if lanes < 2 {
             return self.execute_slab_serial(header, &slots, first_seed.as_deref(), context);
@@ -1199,7 +1172,7 @@ impl WindowAggregateOperator {
             record: header.record.clone(),
             key_col: self.compiled.group_columns[0].index,
             time_col: self.compiled.event_time_index,
-            price_col: self.compiled.aggregates[0].input_index,
+            agg_specs: Arc::clone(&header.agg_specs),
             period: header.period,
             displacement: header.displacement,
             geometry: self.compiled.geometry,
@@ -1258,11 +1231,13 @@ impl WindowAggregateOperator {
             .then_some(next_bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_slab_computed(
         &mut self,
         groups: Vec<SlabGroup>,
+        agg_specs: &[(usize, SlabColKind)],
         runs: &[SlabRun],
-        computed: &[CompensatedSum],
+        computed: &[SlabColumnState],
         has_continuation: bool,
         next_bytes: u64,
         context: &StreamOperatorContext<'_>,
@@ -1270,7 +1245,7 @@ impl WindowAggregateOperator {
         let slab = if let Some(slab) = self.state.periodic_slab.as_mut() {
             slab
         } else {
-            let Some(fresh) = PeriodicSumSlab::new(groups) else {
+            let Some(fresh) = PeriodicSlab::new(groups, agg_specs) else {
                 return Ok(false);
             };
             self.state.periodic_slab.insert(fresh)
@@ -1296,8 +1271,7 @@ impl WindowAggregateOperator {
                 .periodic_slab
                 .as_ref()
                 .expect("continuation requires existing slab")
-                .last_window_sums()
-                .to_vec()
+                .last_window_seed()
         });
         let slots: Arc<[usize]> = header.groups.iter().map(|g| g.slot).collect();
         let Some((runs, computed)) = self
@@ -1313,6 +1287,7 @@ impl WindowAggregateOperator {
         };
         self.install_slab_computed(
             header.groups,
+            &header.agg_specs,
             &runs,
             &computed,
             has_continuation,
@@ -1386,5 +1361,278 @@ impl WindowAggregateOperator {
             emitted += count;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::{
+        array::{Float64Array, Int64Array, StringArray, TimestampMicrosecondArray},
+        compute::concat_batches,
+        datatypes::{DataType, Field, Schema, TimeUnit},
+        record_batch::RecordBatch,
+    };
+
+    use crate::{
+        Batch, BatchMetadata, CancellationToken, EdgeCollector, Epoch, EventTime, JsonMap,
+        OperatorMetadata, StreamJobContext, StreamOperator, StreamOperatorContext,
+        operator::window::{
+            AggregateFunction, AggregateSpec, WindowAggregateOperator, WindowGeometry, WindowSpec,
+        },
+        runtime::streaming::{TaskId, morsel_pool::JobMorselOwner},
+    };
+
+    fn multi_agg_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("sym", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("qty", DataType::Int64, false),
+        ]))
+    }
+
+    fn multi_agg_spec(group_by: Vec<String>) -> WindowSpec {
+        WindowSpec {
+            event_time_column: "ts".into(),
+            group_by,
+            geometry: WindowGeometry::Tumbling {
+                size_micros: 1_000_000,
+            },
+            aggregates: vec![
+                AggregateSpec {
+                    function: AggregateFunction::Sum,
+                    column: "price".into(),
+                    output: "sum_p".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Avg,
+                    column: "price".into(),
+                    output: "avg_p".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Min,
+                    column: "price".into(),
+                    output: "min_p".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Max,
+                    column: "price".into(),
+                    output: "max_p".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Sum,
+                    column: "qty".into(),
+                    output: "sum_q".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Min,
+                    column: "qty".into(),
+                    output: "min_q".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Max,
+                    column: "qty".into(),
+                    output: "max_q".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Count,
+                    column: "qty".into(),
+                    output: "cnt".into(),
+                },
+            ],
+        }
+    }
+
+    fn periodic_batch(
+        rows: usize,
+        period: usize,
+        start_micros: i64,
+        step_micros: i64,
+        prices_override: Option<Vec<f64>>,
+        qtys_override: Option<Vec<i64>>,
+    ) -> Batch {
+        let times: Vec<i64> = (0..rows)
+            .map(|r| start_micros + i64::try_from(r / period).unwrap() * step_micros)
+            .collect();
+        let syms: Vec<String> = (0..rows).map(|r| format!("S{:02}", r % period)).collect();
+        let prices: Vec<f64> = prices_override.unwrap_or_else(|| {
+            (0..rows)
+                .map(|r| {
+                    let base = f64::from(u32::try_from((r % 17) + 1).unwrap());
+                    if r % 23 == 0 { -0.0 } else { base * 0.25 }
+                })
+                .collect()
+        });
+        let qtys: Vec<i64> = qtys_override.unwrap_or_else(|| {
+            (0..rows)
+                .map(|r| i64::try_from(r % 19).unwrap() - 7)
+                .collect()
+        });
+        let record = RecordBatch::try_new(
+            multi_agg_schema(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+                Arc::new(StringArray::from(syms)),
+                Arc::new(Float64Array::from(prices)),
+                Arc::new(Int64Array::from(qtys)),
+            ],
+        )
+        .unwrap();
+        Batch::table(vec![record], BatchMetadata::default()).unwrap()
+    }
+
+    fn drain_concat(op: &WindowAggregateOperator, out: &mut EdgeCollector) -> RecordBatch {
+        let schema = op.output_ports()[0].schema().unwrap().clone();
+        let recs: Vec<RecordBatch> = out
+            .drain("output")
+            .into_iter()
+            .flat_map(|m| {
+                m.as_data()
+                    .unwrap()
+                    .table_payload()
+                    .unwrap()
+                    .batches()
+                    .to_vec()
+            })
+            .collect();
+        concat_batches(&schema, &recs).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_agg_periodic_slab_parallel_continuation_and_checkpoint_match_rowwise() {
+        let schema = multi_agg_schema();
+        let spec = multi_agg_spec(vec!["sym".into()]);
+        let mut slab_op =
+            WindowAggregateOperator::new("w", Arc::clone(&schema), spec.clone()).unwrap();
+        let mut ref_op =
+            WindowAggregateOperator::new("w", Arc::clone(&schema), spec.clone()).unwrap();
+        ref_op.force_rowwise = true;
+
+        let fp = "0".repeat(64);
+        let owner = JobMorselOwner::new(9, 2, Arc::default());
+        owner.set_worker_limit_for_test(2);
+        let job = StreamJobContext::new(9, &fp, JsonMap::new(), None, CancellationToken::new())
+            .with_morsel_owner(owner.clone());
+        let ctx = StreamOperatorContext::new(&job, "w", None).with_task_id(Some(TaskId::new(1)));
+        let mut slab_out = EdgeCollector::new(slab_op.output_ports().to_vec());
+        let mut ref_out = EdgeCollector::new(ref_op.output_ports().to_vec());
+
+        // Batch 1: 72,000 rows spanning multiple windows (hits multi-window parallel lane).
+        let b1 = periodic_batch(72_000, 8, 0, 500, None, None);
+        slab_op
+            .process_data("input", b1.clone(), &ctx, &mut slab_out)
+            .await
+            .unwrap();
+        ref_op
+            .process_data("input", b1, &ctx, &mut ref_out)
+            .await
+            .unwrap();
+        assert!(slab_op.state.periodic_slab.is_some());
+        assert!(owner.started_workers() >= 2);
+
+        // Batch 2: 65,536 rows all inside the last open window (hits single-window slot-lane continuation).
+        let b2 = periodic_batch(65_536, 8, 4_000_000, 0, None, None);
+        slab_op
+            .process_data("input", b2.clone(), &ctx, &mut slab_out)
+            .await
+            .unwrap();
+        ref_op
+            .process_data("input", b2, &ctx, &mut ref_out)
+            .await
+            .unwrap();
+        assert!(slab_op.state.periodic_slab.is_some());
+
+        // Partial watermark closes early windows directly from slab.
+        slab_op
+            .on_watermark(EventTime::from_micros(2_000_000), &ctx, &mut slab_out)
+            .await
+            .unwrap();
+        ref_op
+            .on_watermark(EventTime::from_micros(2_000_000), &ctx, &mut ref_out)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_concat(&slab_op, &mut slab_out),
+            drain_concat(&ref_op, &mut ref_out)
+        );
+
+        // Checkpoint & restore open windows: byte-identical state and final output!
+        let snap = slab_op.checkpoint(Epoch::new(1).unwrap()).unwrap();
+        let ref_snap = ref_op.checkpoint(Epoch::new(1).unwrap()).unwrap();
+        assert_eq!(snap.inline_metadata, ref_snap.inline_metadata);
+        let mut restored = WindowAggregateOperator::new("w", schema, spec).unwrap();
+        restored.restore(&snap).unwrap();
+        let mut restored_out = EdgeCollector::new(restored.output_ports().to_vec());
+        let after = StreamOperatorContext::new(&job, "w", Some(EventTime::from_micros(2_000_000)));
+        restored.on_end(&after, &mut restored_out).await.unwrap();
+        ref_op.on_end(&after, &mut ref_out).await.unwrap();
+        assert_eq!(
+            drain_concat(&restored, &mut restored_out),
+            drain_concat(&ref_op, &mut ref_out)
+        );
+        owner.close_and_drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_agg_periodic_slab_i64_overflow_falls_back_to_reference_error() {
+        let schema = multi_agg_schema();
+        let spec = multi_agg_spec(vec!["sym".into()]);
+        let mut op = WindowAggregateOperator::new("w", schema, spec).unwrap();
+        let job = StreamJobContext::new(10, "w", JsonMap::new(), None, CancellationToken::new());
+        let ctx = StreamOperatorContext::new(&job, "w", None);
+        let mut out = EdgeCollector::new(op.output_ports().to_vec());
+        let b = periodic_batch(8, 4, 0, 100, None, Some(vec![i64::MAX; 8]));
+        let err = op
+            .process_data("input", b, &ctx, &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ungrouped_tumbling_streaming_shortcut_matches_rowwise_with_late_rows() {
+        let schema = multi_agg_schema();
+        let spec = multi_agg_spec(vec![]);
+        let mut fast =
+            WindowAggregateOperator::new("w", Arc::clone(&schema), spec.clone()).unwrap();
+        let mut reference = WindowAggregateOperator::new("w", schema, spec).unwrap();
+        reference.force_rowwise = true;
+        let job = StreamJobContext::new(11, "w", JsonMap::new(), None, CancellationToken::new());
+        let mut fast_out = EdgeCollector::new(fast.output_ports().to_vec());
+        let mut ref_out = EdgeCollector::new(reference.output_ports().to_vec());
+
+        // Watermark at 1_000_000 closes [0, 1_000_000); mix late rows (ts < 1s) and open windows.
+        let ctx = StreamOperatorContext::new(&job, "w", Some(EventTime::from_micros(1_000_000)));
+        let b = periodic_batch(
+            64,
+            4,
+            500_000,
+            250_000,
+            Some(
+                (0..64)
+                    .map(|i| if i == 20 { f64::NAN } else { f64::from(i) })
+                    .collect(),
+            ),
+            None,
+        );
+        fast.process_data("input", b.clone(), &ctx, &mut fast_out)
+            .await
+            .unwrap();
+        reference
+            .process_data("input", b, &ctx, &mut ref_out)
+            .await
+            .unwrap();
+        fast.on_end(&ctx, &mut fast_out).await.unwrap();
+        reference.on_end(&ctx, &mut ref_out).await.unwrap();
+        assert_eq!(
+            drain_concat(&fast, &mut fast_out),
+            drain_concat(&reference, &mut ref_out)
+        );
     }
 }
