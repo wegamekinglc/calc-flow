@@ -64,8 +64,13 @@ fn ingress_max_rows(inputs: &OperatorTaskInputs) -> Option<usize> {
 }
 
 fn prepare_rolling_adapter(inputs: &mut OperatorTaskInputs, operator: crate::RollingOperator) {
+    let max_ingress_rows = inputs
+        .checkpoint
+        .is_none()
+        .then(|| ingress_max_rows(inputs))
+        .flatten();
     let use_owned_lanes =
-        operator.prefers_owned_numeric_lanes(inputs.context.job(), ingress_max_rows(inputs));
+        operator.prefers_owned_numeric_lanes(inputs.context.job(), max_ingress_rows);
     if operator.supports_sync() && !use_owned_lanes {
         inputs.operator = CompiledStreamOperator::SyncRolling(Box::new(make_sync_node(
             inputs,
