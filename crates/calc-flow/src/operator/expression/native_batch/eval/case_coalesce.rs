@@ -516,9 +516,16 @@ fn try_fused_f64_nan_to_null(
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Option<(Vec<f64>, Option<NullBuffer>)> {
-    let [(BoolExpr::IsNan(arg), FloatExpr::Null)] = branches else {
+    let [(BoolExpr::IsNan(arg), replacement)] = branches else {
         return None;
     };
+    // Common subexpression elimination can materialize CAST(NULL AS DOUBLE)
+    // once and share its column across several guards.
+    match replacement {
+        FloatExpr::Null => {}
+        FloatExpr::Col(i) if batch.column(*i).null_count() == batch.num_rows() => {}
+        _ => return None,
+    }
     let (FloatExpr::Col(idx), Some(FloatExpr::Col(else_idx))) = (arg.as_ref(), else_expr) else {
         return None;
     };
@@ -650,43 +657,32 @@ fn try_fused_f64_sign(
     Some((out, nulls))
 }
 
-fn match_extremum_cond(cond: &BoolExpr) -> Option<(CmpOp, usize, usize)> {
-    let BoolExpr::CmpFloat { op, left, right } = cond else {
+fn direct_col(expr: &FloatExpr) -> Option<usize> {
+    match expr {
+        FloatExpr::Col(i) => Some(*i),
+        _ => None,
+    }
+}
+
+fn match_extremum_pair(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    column: fn(&FloatExpr) -> Option<usize>,
+) -> Option<(CmpOp, usize, usize)> {
+    let [(BoolExpr::CmpFloat { op, left, right }, then_expr)] = branches else {
         return None;
     };
     if !matches!(op, CmpOp::GtEq | CmpOp::LtEq) {
         return None;
     }
-    Some((
-        *op,
-        match_nan_to_null_col(left)?,
-        match_nan_to_null_col(right)?,
-    ))
-}
-
-fn match_coalesce_pair(else_expr: Option<&FloatExpr>) -> Option<(usize, usize)> {
     let Some(FloatExpr::Coalesce(args)) = else_expr else {
         return None;
     };
     let [first, second] = args.as_slice() else {
         return None;
     };
-    Some((
-        match_nan_to_null_col(first)?,
-        match_nan_to_null_col(second)?,
-    ))
-}
-
-fn match_extremum_pair(
-    branches: &[(BoolExpr, FloatExpr)],
-    else_expr: Option<&FloatExpr>,
-) -> Option<(CmpOp, usize, usize)> {
-    let [(cond, then_expr)] = branches else {
-        return None;
-    };
-    let (op, a, b) = match_extremum_cond(cond)?;
-    let (first, second) = match_coalesce_pair(else_expr)?;
-    (match_nan_to_null_col(then_expr) == Some(a) && first == b && second == a).then_some((op, a, b))
+    let (a, b) = (column(left)?, column(right)?);
+    (column(then_expr)? == a && column(first)? == b && column(second)? == a).then_some((*op, a, b))
 }
 
 #[inline]
@@ -732,7 +728,9 @@ fn try_fused_f64_extremum(
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Option<(Vec<f64>, Option<NullBuffer>)> {
-    let (op, a_idx, b_idx) = match_extremum_pair(branches, else_expr)?;
+    let direct = match_extremum_pair(branches, else_expr, direct_col);
+    let (op, a_idx, b_idx) =
+        direct.or_else(|| match_extremum_pair(branches, else_expr, match_nan_to_null_col))?;
     let col_a = f64_col(batch, a_idx);
     let col_b = f64_col(batch, b_idx);
     if col_a.null_count() != 0 || col_b.null_count() != 0 {
@@ -740,6 +738,22 @@ fn try_fused_f64_extremum(
     }
     let xs = &col_a.values()[range.clone()];
     let ys = &col_b.values()[range.clone()];
+    if direct.is_some() {
+        // Direct columns may come from an earlier NaN guard, but SQL can
+        // also supply raw NaNs. Only an explicit guard turns them into nulls.
+        let values = xs
+            .iter()
+            .zip(ys)
+            .map(|(&a, &b)| {
+                if super::filter::cmp_f64_total(op, a, b) {
+                    a
+                } else {
+                    b
+                }
+            })
+            .collect();
+        return Some((values, None));
+    }
     Some(eval_extremum_nonnull(op, xs, ys))
 }
 
@@ -1135,4 +1149,75 @@ fn finish_utf8_coalesce(
         rem_rows = next_rows;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{ArrayRef, Float64Array};
+
+    use super::{BoolExpr, CmpOp, FloatExpr, RecordBatch, try_fused_f64_special_case};
+
+    #[test]
+    fn shared_nan_guard_uses_the_all_null_column_only_for_null_results() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "x",
+                Arc::new(Float64Array::from(vec![1.0, f64::NAN, -0.0])) as ArrayRef,
+            ),
+            ("missing", Arc::new(Float64Array::new_null(3))),
+        ])
+        .unwrap();
+        let cond = BoolExpr::IsNan(Box::new(FloatExpr::Col(0)));
+        let apply = |index| {
+            try_fused_f64_special_case(
+                &[(cond.clone(), FloatExpr::Col(index))],
+                Some(&FloatExpr::Col(0)),
+                &batch,
+                &(1..3),
+            )
+        };
+        let (values, nulls) = apply(1).expect("fused NaN guard");
+        let valid = nulls.unwrap();
+        assert!(valid.is_null(0) && valid.is_valid(1));
+        assert_eq!(values[1].to_bits(), (-0.0_f64).to_bits());
+        assert!(apply(0).is_none());
+    }
+
+    #[test]
+    fn shared_extremum_columns_preserve_total_order_and_left_ties() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "x",
+                Arc::new(Float64Array::from(vec![9.0, -0.0, f64::NAN, 3.0])) as ArrayRef,
+            ),
+            ("y", Arc::new(Float64Array::from(vec![8.0, 0.0, 1.0, 5.0]))),
+        ])
+        .unwrap();
+        for (op, expected) in [
+            (CmpOp::GtEq, [-0.0, f64::NAN, 5.0]),
+            (CmpOp::LtEq, [-0.0, 1.0, 3.0]),
+        ] {
+            let cond = BoolExpr::CmpFloat {
+                op,
+                left: Box::new(FloatExpr::Col(0)),
+                right: Box::new(FloatExpr::Col(1)),
+            };
+            let branches = [(cond, FloatExpr::Col(0))];
+            let apply = |first| {
+                let other = FloatExpr::Coalesce(vec![FloatExpr::Col(first), FloatExpr::Col(0)]);
+                try_fused_f64_special_case(&branches, Some(&other), &batch, &(1..4))
+            };
+            let (values, nulls) = apply(1).expect("fused extrema over shared columns");
+            assert!(nulls.is_none());
+            assert!(
+                values
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .eq(expected.map(f64::to_bits))
+            );
+            assert!(apply(0).is_none());
+        }
+    }
 }

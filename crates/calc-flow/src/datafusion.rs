@@ -882,7 +882,7 @@ impl DataFusionRuntime {
             return Ok(None);
         };
         let task_ctx = self.lightweight_task_ctx(target_partitions);
-        bind_template_with_ctx(task_ctx, &template, tables, node_id).map(Some)
+        self.bind_template(task_ctx, &template, tables, node_id)
     }
 
     async fn plan_or_bind_query<'a>(
@@ -1121,8 +1121,10 @@ impl DataFusionRuntime {
         if self.input_partitions == 1
             && let Some(partitions) = self.active_partitions()
             && let Some(template) = self.templates.find(query.text(), tables, partitions)
+            && let Some(planned) =
+                self.bind_template(context.task_ctx(), &template, tables, node_id)?
         {
-            return bind_template(context, &template, tables, node_id);
+            return Ok(planned);
         }
         self.plan_query(context, query, tables, node_id, false)
             .await
@@ -1166,8 +1168,10 @@ impl DataFusionRuntime {
         if self.allow_snapshot_scan(tables)
             && let Some(template) = self.templates.find(query.text(), tables, 1)
             && template.is_direct_scan()
+            && let Some(planned) =
+                self.bind_template(context.task_ctx(), &template, tables, node_id)?
         {
-            return bind_template(context, &template, tables, node_id);
+            return Ok(planned);
         }
         self.plan_query(context, query, tables, node_id, true).await
     }
@@ -2097,42 +2101,42 @@ async fn collect_bounded(
     })
 }
 
-fn bind_template<'a>(
-    context: &'a SessionContext,
-    template: &QueryTemplate,
-    tables: &BTreeMap<String, Batch>,
-    node_id: Option<&str>,
-) -> Result<PlannedQuery<'a>> {
-    bind_template_with_ctx(context.task_ctx(), template, tables, node_id)
-}
-
-fn bind_template_with_ctx<'a>(
-    task_ctx: Arc<TaskContext>,
-    template: &QueryTemplate,
-    tables: &BTreeMap<String, Batch>,
-    node_id: Option<&str>,
-) -> Result<PlannedQuery<'a>> {
-    let physical_planning_start = Instant::now();
-    let physical_plan = template
-        .bind(tables)
-        .map_err(|error| datafusion_error(node_id, error))?;
-    Ok(PlannedQuery {
-        task_ctx,
-        physical_plan,
-        logical_plan: template.logical_plan.clone(),
-        logical_plan_string_ns: 0,
-        logical_planning_ns: 0,
-        physical_plan_text: template.physical_plan_text.clone(),
-        physical_plan_string_ns: 0,
-        physical_planning_ns: nanos(physical_planning_start.elapsed()),
-        physical_planning_count: 0,
-        // Reusable plans contain no window functions, so no rewrite ran.
-        rolling_audit: RollingRewriteAuditSnapshot::default(),
-        audit_ns: 0,
-        input_adapter_ns: 0,
-        table_register_ns: 0,
-        _registrations: None,
-    })
+impl DataFusionRuntime {
+    fn bind_template<'a>(
+        &self,
+        task_ctx: Arc<TaskContext>,
+        template: &QueryTemplate,
+        tables: &BTreeMap<String, Batch>,
+        node_id: Option<&str>,
+    ) -> Result<Option<PlannedQuery<'a>>> {
+        let physical_planning_start = Instant::now();
+        let allow_group_by = self.config.enable_rolling_rewrite
+            && self.selected_udfs.is_empty()
+            && self.allow_unordered_native(node_id);
+        let Some(physical_plan) = template
+            .bind(tables, allow_group_by, self.config.batch_size)
+            .map_err(|error| datafusion_error(node_id, error))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PlannedQuery {
+            task_ctx,
+            physical_plan,
+            logical_plan: template.logical_plan.clone(),
+            logical_plan_string_ns: 0,
+            logical_planning_ns: 0,
+            physical_plan_text: template.physical_plan_text.clone(),
+            physical_plan_string_ns: 0,
+            physical_planning_ns: nanos(physical_planning_start.elapsed()),
+            physical_planning_count: 0,
+            // Reusable plans contain no window functions, so no rewrite ran.
+            rolling_audit: RollingRewriteAuditSnapshot::default(),
+            audit_ns: 0,
+            input_adapter_ns: 0,
+            table_register_ns: 0,
+            _registrations: None,
+        }))
+    }
 }
 
 fn require_tables(tables: &BTreeMap<String, Batch>) -> Result<()> {
@@ -2358,7 +2362,7 @@ mod tests {
                 .find(query, &tables, 1)
                 .expect("stream top-k template");
             assert!(template.compiled_expression().is_none());
-            let plan = template.bind(&tables).unwrap();
+            let plan = template.bind(&tables, false, 8192).unwrap().unwrap();
             assert_eq!(plan.downcast_ref::<SortExec>().unwrap().fetch(), Some(2));
             let filter = plan.dynamic_expressions_produced().pop().unwrap();
             if let Some(prior) = previous.replace(Arc::clone(&filter)) {

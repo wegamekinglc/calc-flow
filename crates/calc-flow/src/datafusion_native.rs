@@ -399,32 +399,70 @@ pub(super) async fn plan(
     ))
 }
 
-pub(crate) fn strip_projection_rows(plan: &dyn ExecutionPlan) -> Option<Arc<dyn ExecutionPlan>> {
-    let exec = plan.downcast_ref::<NativeExec>()?;
-    let NativeQuery::Projection(proj) = &exec.spec else {
-        return None;
-    };
-    Some(Arc::new(NativeExec::new(
-        NativeQuery::Projection(proj.without_rows()),
-        Arc::clone(&exec.schema),
-        exec.partitions,
-    )))
+/// Only row-independent instructions survive a run. In particular, the
+/// materialized columns in a native aggregate never enter the template cache.
+pub(crate) struct NativeTemplate {
+    schema: SchemaRef,
+    operation: TemplateOperation,
 }
 
-pub(crate) fn rebind_projection(
-    plan: &dyn ExecutionPlan,
-    tables: &BTreeMap<String, Batch>,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let exec = plan.downcast_ref::<NativeExec>()?;
-    let NativeQuery::Projection(proj) = &exec.spec else {
-        return None;
-    };
-    let bound = proj.rebind(tables)?;
-    Some(Arc::new(NativeExec::new(
-        NativeQuery::Projection(bound),
-        Arc::clone(&exec.schema),
-        exec.partitions,
-    )))
+enum TemplateOperation {
+    Projection(NativeProjection),
+    GroupBy(group_by::GroupBySpec),
+}
+
+impl NativeTemplate {
+    pub(crate) fn capture(
+        plan: &dyn ExecutionPlan,
+        logical: &LogicalPlan,
+        tables: &BTreeMap<String, Batch>,
+    ) -> Option<Self> {
+        let exec = plan.downcast_ref::<NativeExec>()?;
+        let operation = match &exec.spec {
+            NativeQuery::Projection(proj) => TemplateOperation::Projection(proj.without_rows()),
+            NativeQuery::GroupBy(_) => {
+                if tables.values().next()?.num_rows() > group_by::MAX_GROUPS {
+                    return None;
+                }
+                let (spec, _) = NativeGroupBy::spec(logical, tables, &exec.schema)?;
+                TemplateOperation::GroupBy(spec)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            schema: Arc::clone(&exec.schema),
+            operation,
+        })
+    }
+
+    pub(crate) fn bind(
+        &self,
+        tables: &BTreeMap<String, Batch>,
+        allow_group_by: bool,
+        batch_size: usize,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        let spec = match &self.operation {
+            TemplateOperation::Projection(proj) => NativeQuery::Projection(proj.rebind(tables)?),
+            TemplateOperation::GroupBy(group) => {
+                let table = tables.values().next()?;
+                // At most one group per row. Keep synchronous rebinding bounded
+                // and let the planner choose lanes for larger inputs.
+                if !allow_group_by
+                    || table.num_rows() > group_by::MAX_GROUPS
+                    || !suitable_blocks(table, batch_size)
+                {
+                    return None;
+                }
+                NativeQuery::GroupBy(NativeGroupBy::try_new(
+                    group,
+                    table,
+                    1,
+                    &CancellationToken::new(),
+                )?)
+            }
+        };
+        Some(Arc::new(NativeExec::new(spec, Arc::clone(&self.schema), 1)))
+    }
 }
 
 #[derive(Debug)]

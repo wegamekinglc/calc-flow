@@ -202,6 +202,10 @@ and repartitions) over in-memory scans of the registered tables. Joins keep
 planning every run because their build side is chosen from statistics, and
 limited queries keep planning because top-k operators carry execution-updated
 pruning filters.
+For eligible native `GROUP BY` queries with up to 4,096 input rows, a template
+stores the grouping and aggregate rules. Each call checks the current keys
+and computes fresh results. Larger inputs and null keys trigger replanning
+when the native template cannot be used.
 Reuse requires the same query, aliases, exact Arrow schemas including metadata,
 and effective partition count. The compiled graph owns its configuration and
 UDF snapshot. Independent plans forked from that graph share its templates.
