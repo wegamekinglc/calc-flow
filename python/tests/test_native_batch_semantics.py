@@ -17,6 +17,10 @@ def _collect(builder: cf.PipelineBuilder, data: pa.Table) -> pa.Table:
     ("expression", "expected"),
     [
         ("x + (5 / 2)", [3.0, 4.0]),
+        ("x + (abs(-5) / 2)", [3.0, 4.0]),
+        ("x + (coalesce(5, 4) / 2)", [3.0, 4.0]),
+        ("x + ((5 * 2) / 3)", [4.0, 5.0]),
+        ("x + (CASE WHEN x = 1 THEN 3 ELSE 5 END / 2)", [2.0, 4.0]),
         ("x + (9223372036854775807 - 9223372036854775806)", [2.0, 3.0]),
         ("x + (-9223372036854775808 + 9223372036854775807)", [0.0, 1.0]),
         ("x + (9223372036854775809 - 9223372036854775808)", [2.0, 3.0]),
@@ -34,9 +38,21 @@ def test_integer_subexpression_preserves_type_across_projections(expression, exp
         )
         return _collect(builder, data)["answer"].combine_chunks()
 
-    result = project()
-    assert result.equals(pa.array(expected))
-    assert result.equals(project("length(text) AS size"))
+    sql = cf.PipelineBuilder("arithmetic").sql(
+        "calc", f"SELECT {expression} AS answer FROM input"
+    )
+    typed = project("length(text) AS size")
+    assert typed.equals(pa.array(expected))
+    assert _collect(sql, data)["answer"].combine_chunks().equals(typed)
+    assert project().equals(typed)
+
+
+def test_integer_division_stays_integer_in_sql_predicates():
+    builder = cf.PipelineBuilder("math").sql(
+        "calc", "SELECT x FROM input WHERE 5 / 2 = 2"
+    )
+    data = pa.table({"x": [1.0, 2.0]})
+    assert _collect(builder, data).equals(data)
 
 
 def test_integer_divide_by_zero_inside_float_projection():
