@@ -434,7 +434,7 @@ impl V4Store {
     fn create_durable_directories<'a>(
         &mut self,
         directories: impl IntoIterator<Item = &'a Path>,
-        mut sync: impl FnMut(&Path) -> Result<()>,
+        sync: impl Fn(&Path) -> Result<()> + Sync,
     ) -> Result<()> {
         let mut parents = BTreeSet::new();
         for directory in directories {
@@ -447,15 +447,18 @@ impl V4Store {
                 }
             }
         }
-        for parent in parents.into_iter().rev() {
-            let path = if parent.as_os_str().is_empty() {
+        // All directory entries have been created. Settle every worker before
+        // any state file or manifest is installed, including on failed retries.
+        let parents: Vec<_> = parents.into_iter().collect();
+        let workers = if cfg!(unix) { MAX_WORKERS } else { 1 };
+        run_parallel_each(&parents, workers, |parent| {
+            sync(if parent.as_os_str().is_empty() {
                 Path::new(".")
             } else {
                 parent
-            };
-            sync(path)?;
-            self.stats.directory_creation_syncs += 1;
-        }
+            })
+        })?;
+        self.stats.directory_creation_syncs += parents.len() as u64;
         Ok(())
     }
 
@@ -562,7 +565,7 @@ fn run_worker_each<T: Sync>(
     }
 }
 
-fn run_parallel_each<T: Sync>(
+pub(crate) fn run_parallel_each<T: Sync>(
     items: &[T],
     max_workers: usize,
     f: impl Fn(&T) -> Result<()> + Sync,
@@ -750,6 +753,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_batches_parent_syncs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("lineage");
+        let leaf = root.join("epochs/1/op/opaque/id/1");
+        let mut store = V4Store::new(&root);
+        let caller = std::thread::current().id();
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        store
+            .create_durable_directories([leaf.as_path()], |_| {
+                if std::thread::current().id() != caller {
+                    dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(dispatched.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     #[test]
     fn directory_sync_failure_retries_the_full_chain_for_each_epoch() {
         let dir = tempfile::tempdir().unwrap();
@@ -766,10 +789,8 @@ mod tests {
                 .skip(1)
                 .take_while(|path| path.starts_with(dir.path()))
                 .collect();
-            for (index, failed) in expected.iter().enumerate() {
-                let mut paths = Vec::new();
+            for failed in &expected {
                 let result = store.create_durable_directories([leaf.as_path()], |path| {
-                    paths.push(path.to_owned());
                     if path == *failed {
                         Err(super::io_error(
                             path,
@@ -780,11 +801,17 @@ mod tests {
                     }
                 });
                 assert!(result.is_err());
-                assert_eq!(paths, expected[..=index]);
             }
+            let synced = std::sync::Mutex::new(Vec::new());
             store
-                .create_durable_directories([leaf.as_path()], super::sync_directory)
+                .create_durable_directories([leaf.as_path()], |path| {
+                    synced.lock().unwrap().push(path.to_owned());
+                    super::sync_directory(path)
+                })
                 .unwrap();
+            let mut actual = synced.into_inner().unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected.into_iter().rev().collect::<Vec<_>>());
         }
     }
 

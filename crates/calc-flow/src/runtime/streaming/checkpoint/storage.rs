@@ -13,6 +13,8 @@ use std::{
 use fs2::FileExt;
 use parking_lot::Mutex;
 
+#[cfg(unix)]
+use crate::state::v4::store::{MAX_WORKERS, run_parallel_each};
 use crate::{CalcFlowError, CancellationToken, LocalStateBackend};
 
 const STATE_CHILD: &str = "state";
@@ -190,20 +192,17 @@ async fn prepare_managed_root(requested: &Path) -> crate::Result<PathBuf> {
 
 fn prepare_fixed_children(
     lease: &ManagedRootLease,
-    sync: impl FnMut(&File) -> std::io::Result<()>,
+    sync: impl Fn(&File) -> std::io::Result<()> + Sync,
 ) -> crate::Result<(PathBuf, PathBuf)> {
     let state = prepare_fixed_child_blocking(&lease.canonical_root, STATE_CHILD)?;
     let manifests = prepare_fixed_child_blocking(&lease.canonical_root, MANIFEST_CHILD)?;
     // The lease already holds the root and every ancestor. A previous open
-    // can leave any of these entries present but unsynced. Confirm them once
-    // at open, bottom up, including the two fixed children.
+    // can leave any of these entries present but unsynced. The entries
+    // already exist, so only completion of the whole set must precede open.
     #[cfg(unix)]
-    lease
-        .files
-        .iter()
-        .rev()
-        .try_for_each(sync)
-        .map_err(|_| initialization_error())?;
+    run_parallel_each(&lease.files, MAX_WORKERS, |file| {
+        sync(file).map_err(|_| initialization_error())
+    })?;
     #[cfg(not(unix))]
     let _ = sync;
     Ok((state, manifests))
@@ -438,34 +437,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn managed_namespace_batches_parent_syncs() {
+        let directory = tempfile::tempdir().unwrap();
+        let lease =
+            acquire_managed_root_lease_blocking(directory.path().canonicalize().unwrap()).unwrap();
+        let caller = std::thread::current().id();
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        prepare_fixed_children(&lease, |_| {
+            if std::thread::current().id() != caller {
+                dispatched.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(dispatched.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn managed_namespace_retries_every_parent_sync_after_failure() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("nested/root");
         std::fs::create_dir_all(&root).unwrap();
         let lease = acquire_managed_root_lease_blocking(root.clone()).unwrap();
-        let expected = root.ancestors().count();
-        for fail_at in 0..expected {
-            let mut attempted = 0;
-            let result = prepare_fixed_children(&lease, |_| {
+        assert_eq!(lease.files.len(), root.ancestors().count());
+        for failed in &lease.files {
+            let result = prepare_fixed_children(&lease, |file| {
                 assert!(root.join(STATE_CHILD).is_dir());
                 assert!(root.join(MANIFEST_CHILD).is_dir());
-                attempted += 1;
-                if attempted == fail_at + 1 {
+                if std::ptr::eq(file, failed) {
                     Err(std::io::Error::other("injected directory sync failure"))
                 } else {
                     Ok(())
                 }
             });
             assert!(result.is_err());
-            assert_eq!(attempted, fail_at + 1);
         }
-        let mut synced = 0;
+        let synced = std::sync::atomic::AtomicUsize::new(0);
         prepare_fixed_children(&lease, |file| {
-            synced += 1;
+            synced.fetch_add(1, Ordering::Relaxed);
             file.sync_all()
         })
         .unwrap();
-        assert_eq!(synced, expected);
+        assert_eq!(synced.into_inner(), lease.files.len());
     }
 
     #[test]
