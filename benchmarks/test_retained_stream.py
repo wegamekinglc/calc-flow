@@ -288,6 +288,31 @@ def test_interval_small_batches_cover_pipeline_skew_and_recovery(tmp_path, check
         runner.close()
 
 
+def test_recovery_rejects_an_older_epoch_before_replaying_events(monkeypatch, tmp_path):
+    checkpoint_cut = engine_stream._checkpoint_cut
+
+    async def later_cut(*args):
+        started, epoch, tables, rows = await checkpoint_cut(*args)
+        return started, epoch + 1000, tables, rows
+
+    async def unexpected_replay(sources):
+        pytest.fail("recovery fed a source before verifying the acknowledged cut")
+
+    monkeypatch.setattr(engine_stream, "_checkpoint_cut", later_cut)
+    monkeypatch.setattr(engine_stream, "_recovery_pending_events", unexpected_replay)
+    case = next(
+        case
+        for case in stream_variant_cases(10, checkpoint_duration=True)
+        if case["scenario"] == "projection" and case["checkpoint_interval_millis"]
+    )
+    runner = EngineCase(case, tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            runner.sample()
+    finally:
+        runner.close()
+
+
 def test_interval_recovery_can_checkpoint_between_watermarks(monkeypatch, tmp_path):
     # Scale down the capture budget with the fixture to exercise a large
     # retained side without materializing the million-row benchmark in CI.
@@ -305,6 +330,7 @@ def test_interval_recovery_can_checkpoint_between_watermarks(monkeypatch, tmp_pa
     )
     runner = EngineCase(case, tmp_path)
     measure = engine_stream._measure_ready
+    replay_epochs = []
 
     async def checkpoint_before_right_watermark(sources, sink, streams, job):
         pending = {**streams, "right": streams["right"][:-1]}
@@ -312,7 +338,7 @@ def test_interval_recovery_can_checkpoint_between_watermarks(monkeypatch, tmp_pa
         await asyncio.wait_for(
             engine_stream._interval_observation(job, {"left": runner.events}), 30
         )
-        await job.trigger_checkpoint_async()
+        replay_epochs.append(await job.trigger_checkpoint_async())
         await sources["right"].push(streams["right"][-1])
         return result
 
@@ -325,9 +351,8 @@ def test_interval_recovery_can_checkpoint_between_watermarks(monkeypatch, tmp_pa
         assert sample["correctness"]["passed"]
         evidence = sample["stream_evidence"]
         assert evidence["recovery"] == "verified"
-        assert (
-            evidence["resumed_last_completed_epoch"] > evidence["nonterminal_epochs"][0]
-        )
+        restored = evidence["resumed_last_completed_epoch"]
+        assert evidence["nonterminal_epochs"][0] <= restored < replay_epochs[0]
         _assert_bounded_interval_state(evidence, case["batch_rows"])
     finally:
         runner.close()

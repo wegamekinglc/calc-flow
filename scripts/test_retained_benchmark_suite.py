@@ -28,6 +28,7 @@ def checkpoint_sample(case):
         "stream_evidence": {key: case[key] for key in catalog.STREAM_EVIDENCE_FIELDS}
         | {
             "nonterminal_epochs": [1],
+            "resumed_last_completed_epoch": 1,
             "rows_before_checkpoint": 1024,
             "recovery": "verified",
         },
@@ -62,6 +63,62 @@ def baseline_selected_variants(name: str) -> list[dict]:
 
 
 class RetainedBenchmarkSuiteTests(unittest.TestCase):
+    def test_baseline_alias_preserves_stream_pairing(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "scripts/benchmark_suite/catalog.py"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "ROW_SCALES = ('100000',)\n"
+                "SQL_CASES = ('projection', 'sma20')\n"
+                "ROLLING_CASES = ('sma20',)\n"
+                "STREAM_CASES = SQL_CASES\n"
+                "CAPABILITIES = {'calc-flow-stream-1t': STREAM_CASES}\n"
+            )
+            ids = catalog.baseline_case_ids(root, {"family": "engines"})
+            for backend in ("calc-flow-stream", "calc-flow-stream-1t"):
+                self.assertIn(f"engines/100000/{backend}/projection", ids)
+
+    def test_unreadable_declarations_keep_all_paired_cases_gated(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "scripts/benchmark_suite/catalog.py"
+            path.parent.mkdir(parents=True)
+            base = (
+                "ROW_SCALES = ('100000',)\n"
+                "SQL_CASES = ('projection', 'sma20')\n"
+                "ROLLING_CASES = ('sma20',)\n"
+            )
+            path.write_text(base)
+            historical = catalog.baseline_case_ids(root, {"family": "engines"})
+            self.assertIn("engines/100000/calc-flow-stream/sma20", historical)
+            self.assertNotIn("engines/100000/calc-flow-stream/projection", historical)
+            for declaration in (
+                "if True:\n    STREAM_CASES = SQL_CASES",
+                "from benchmark_cases import STREAM_CASES",
+                "from benchmark_cases import OTHER as STREAM_CASES",
+                "STREAM_CASES = tuple(SQL_CASES)",
+                "STREAM_CASES: tuple = load_cases()",
+                "STREAM_CASES = SQL_CASES[::0]",
+                "STREAM_CASES = SQL_CASES['a':]",
+                "STREAM_CASES, OTHER = SQL_CASES, ()",
+                "STREAM_CASES = 'projection'",
+                "SMALL_BATCH_SCENARIOS = get_scenarios()",
+                "CHECKPOINT_ROW_SCALES = get_scales()",
+                "CAPABILITIES = registry()",
+                "STREAM_SCOPE = get_scope()",
+                "BATCH_ROWS = int('1024')",
+                "ROW_SCALES = tuple(10**n for n, m in range(1, 5))",
+                "STREAM_CASES = (",
+            ):
+                with self.subTest(declaration=declaration):
+                    path.write_text(base + declaration + "\n")
+                    ids = catalog.baseline_case_ids(root, {"family": "engines"})
+                    self.assertIsNone(ids)
+                    self.assertEqual(
+                        catalog.comparison_kind(checkpoint_case(), ids), "interleaved"
+                    )
+
     def test_baseline_variant_membership_requires_matching_declared_dimensions(self):
         assignments = (
             "SMALL_BATCH_ROWS = 2048",
@@ -169,6 +226,23 @@ class RetainedBenchmarkSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checkpoint"):
             validate_stream_sample(case, sample)
 
+    def test_recovery_must_reach_the_latest_acknowledged_cut(self):
+        case = checkpoint_case()
+        sample = checkpoint_sample(case)
+        evidence = sample["stream_evidence"]
+        evidence["nonterminal_epochs"] = [3, 1]
+        del evidence["resumed_last_completed_epoch"]
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            validate_stream_sample(case, sample)
+        for restored in (None, 0, 2, 3.0, True, "3"):
+            with self.subTest(restored=restored):
+                evidence["resumed_last_completed_epoch"] = restored
+                with self.assertRaisesRegex(ValueError, "checkpoint"):
+                    validate_stream_sample(case, sample)
+        for restored in (3, 4):
+            evidence["resumed_last_completed_epoch"] = restored
+            validate_stream_sample(case, sample)
+
     def test_round_rejects_mislabeled_stream_samples_and_closes_worker(self):
         for operation in ("prepare", "sample"):
             with self.subTest(operation=operation), TemporaryDirectory() as directory:
@@ -245,6 +319,28 @@ class RetainedBenchmarkSuiteTests(unittest.TestCase):
             for defect in ("incorrect", "nonfinite"):
                 with self.subTest(variant=variant, defect=defect):
                     self.check_invalid_variant_report(variant, defect)
+
+    def test_variant_tables_identify_every_backend_and_thread_configuration(self):
+        variants = [case for case in catalog.engine_cases() if case.get("variant")]
+        text = "\n".join(report._variant_sections([measured(c, 0.2) for c in variants]))
+        expected = {
+            (
+                str(case["rows"]),
+                case["scenario"],
+                case["backend"],
+                str(catalog.worker_thread_count(case)),
+                str(case["batch_rows"]),
+                case["scope"],
+            )
+            for case in variants
+        }
+        observed = []
+        for line in text.splitlines():
+            if line.startswith("| ") and not line.startswith("| Rows"):
+                cells = [cell.strip() for cell in line.split("|")[1:-1]]
+                observed.append((*cells[:-2], cells[-1]))
+        self.assertEqual(len(set(observed)), len(variants))
+        self.assertEqual(set(observed), expected)
 
     def check_invalid_variant_report(self, variant, defect):
         projection = [

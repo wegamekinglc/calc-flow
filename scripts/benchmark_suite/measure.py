@@ -159,8 +159,12 @@ def _valid_checkpoint_epochs(epochs: object) -> bool:
 
 def _validate_checkpoint_proof(case: dict, sample: dict, evidence: dict) -> None:
     rows = evidence.get("rows_before_checkpoint")
+    epochs = evidence.get("nonterminal_epochs")
+    restored = evidence.get("resumed_last_completed_epoch")
     if (
-        not _valid_checkpoint_epochs(evidence.get("nonterminal_epochs"))
+        not _valid_checkpoint_epochs(epochs)
+        or type(restored) is not int
+        or restored < max(epochs)
         or type(rows) is not int
         or not 0 < rows < case["rows"]
         or evidence.get("recovery") != "verified"

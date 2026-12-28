@@ -57,9 +57,7 @@ POLARS_CASES = (
 POLARS_SINGLE_THREAD_CASES = POLARS_CASES[:]
 POLARS_ENGINE = "streaming"
 ROLLING_CASES = ("sma20", "dual_sma")
-# Keep this a literal tuple: the suite resolves baseline case ids by parsing
-# the baseline catalog's declarative forms, and derived assignments fail
-# closed to degraded gating.
+# Keep this declarative so baseline readers can resolve it without running code.
 STREAM_CASES = (
     "projection",
     "filter",
@@ -421,7 +419,26 @@ def shard_cases(shard: dict) -> list[dict]:
     raise ValueError("legacy benchmark cases are discovered from their native runners")
 
 
-_CatalogConstant = tuple[str, ...] | int | str
+_CatalogConstant = tuple[str, ...] | int | str | None
+
+# A missing optional dimension may predate the feature. A declared dimension
+# with an unreadable value cannot establish that a case was absent.
+_OPTIONAL_DIMENSIONS = {
+    "STREAM_CASES": tuple,
+    "POLARS_CASES": tuple,
+    "POLARS_SINGLE_THREAD_CASES": tuple,
+    "FINANCE_CASES": tuple,
+    "CAPABILITIES": tuple,
+    "SMALL_BATCH_SCENARIOS": tuple,
+    "CHECKPOINT_ROW_SCALES": tuple,
+    "INTERVAL_MAX_ROWS": int,
+    "SMALL_BATCH_ROWS": int,
+    "BATCH_ROWS": int,
+    "STREAM_SCOPE": str,
+    "INTERVAL_SCOPE": str,
+    "SMALL_BATCH_SCOPE": str,
+    "CHECKPOINT_SCOPE": str,
+}
 
 
 def _baseline_catalog_constants(
@@ -429,45 +446,72 @@ def _baseline_catalog_constants(
 ) -> dict[str, _CatalogConstant] | None:
     """Read the baseline catalog's declarative constants without executing code.
 
-    Only literal string-tuple, string and integer assignments are accepted, and every
-    required constant must resolve to a string tuple; anything else fails
-    closed so an unparseable baseline keeps every paired case gated.
+    Require typed dimensions and keep every paired case gated if a declaration
+    cannot be resolved from the supported literals or earlier constants.
     """
 
-    constants = _declarative_constants(catalog_path)
+    try:
+        constants = _declarative_constants(catalog_path)
+    except (OSError, SyntaxError, UnicodeError):
+        return None
     required = ("ROW_SCALES", "SQL_CASES", "ROLLING_CASES")
     if any(not isinstance(constants.get(name), tuple) for name in required):
         return None
+    if any(
+        name in constants and type(constants[name]) is not expected
+        for name, expected in _OPTIONAL_DIMENSIONS.items()
+    ):
+        return None
+    if any(not scale.isdecimal() for scale in constants["ROW_SCALES"]):
+        return None
     return constants
+
+
+def _unknown_bindings(node: ast.AST) -> set[str]:
+    """Keep module-level bindings of unsupported forms distinct from absence."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name}
+    names = set()
+    for item in ast.walk(node):
+        if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+            names.add(item.id)
+        elif isinstance(item, ast.alias):
+            if item.name == "*":
+                names.update(_OPTIONAL_DIMENSIONS)
+            else:
+                names.add(item.asname or item.name.split(".")[0])
+    return names
 
 
 def _declarative_constants(path: Path) -> dict[str, _CatalogConstant]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     constants: dict[str, _CatalogConstant] = {}
     for node in tree.body:
-        assigned = _assigned_constant(node, constants)
-        if assigned is not None:
-            constants[assigned[0]] = assigned[1]
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            constants.update(dict.fromkeys(_unknown_bindings(node)))
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and node.value is not None:
+                constants[target.id] = _assigned_constant(
+                    target.id, node.value, constants
+                )
+            else:
+                constants.update(dict.fromkeys(_unknown_bindings(target)))
     return constants
 
 
 def _assigned_constant(
-    node: ast.stmt, constants: dict[str, _CatalogConstant]
-) -> tuple[str, _CatalogConstant] | None:
-    """Return one top-level ``NAME = literal`` assignment, else ``None``."""
+    name: str, node: ast.expr, constants: dict[str, _CatalogConstant]
+) -> _CatalogConstant:
+    """Resolve a top-level value, keeping unknown assignments as ``None``."""
 
-    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-        return None
-    target = node.targets[0]
-    if not isinstance(target, ast.Name):
-        return None
-    if target.id == "CAPABILITIES":
-        backends = _declarative_backend_names(node.value)
-        return None if backends is None else (target.id, backends)
-    value: _CatalogConstant | None = _declarative_tuple(node.value, constants)
-    if value is None:
-        value = _declarative_scalar(node.value)
-    return None if value is None else (target.id, value)
+    if name == "CAPABILITIES":
+        return _declarative_backend_names(node)
+    if isinstance(node, ast.Name):
+        return constants.get(node.id)
+    value = _declarative_tuple(node, constants)
+    return _declarative_scalar(node) if value is None else value
 
 
 def _declarative_backend_names(node: ast.expr) -> tuple[str, ...] | None:
@@ -531,6 +575,8 @@ def _sliced_tuple(
         except ValueError:
             return None
     lower, upper, step = bounds
+    if step == 0 or any(v is not None and type(v) is not int for v in bounds):
+        return None
     return tuple(source[lower:upper:step])
 
 
@@ -544,7 +590,10 @@ def _powers_of_ten_tuple(node: ast.expr) -> tuple[str, ...] | None:
     if power is None:
         return None
     comprehension = generator.generators[0]
-    if power.id != comprehension.target.id:
+    if (
+        not isinstance(comprehension.target, ast.Name)
+        or power.id != comprehension.target.id
+    ):
         return None
     bounds = _constant_range_bounds(comprehension.iter)
     if bounds is None:

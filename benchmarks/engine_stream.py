@@ -963,10 +963,11 @@ async def _checkpoint_pending_prefix(job, sources, streams, case):
     return prefix
 
 
-def _require_checkpoint_ack(job, epoch: int) -> None:
+def _require_checkpoint_ack(job, epoch: int) -> int:
     completed = job.status()["checkpoint"]["last_completed_epoch"]
     if type(completed) is not int or completed < epoch:
         raise RuntimeError("checkpoint acknowledgement lacks durable publication")
+    return completed
 
 
 def _checkpoint_prefix_rows(streams, case):
@@ -1032,14 +1033,14 @@ async def _run_checkpoint_stream(plan_factory, streams, root, expected_rows, cas
             30,
         )
         _require_ready_sources(resumed_sources, resumed_sink)
+        # A later checkpoint during replay could hide a stale restore.
+        resumed_epoch = _require_checkpoint_ack(resumed, epoch)
         mark_phase("ready")
         pending = await _recovery_pending_events(resumed_sources)
         await _measure_ready(resumed_sources, resumed_sink, pending, resumed)
         mark_phase("rows-collected")
         table = pa.concat_tables((*prefix_tables, *resumed_sink.tables))
         seconds = (time.perf_counter_ns() - started) / 1e9
-        # Capture before EOF can advance the terminal checkpoint.
-        resumed_epoch = resumed.status()["checkpoint"]["last_completed_epoch"]
         observation = (
             await asyncio.wait_for(_interval_observation(resumed, streams), 600)
             if case["scenario"] == "interval_join"

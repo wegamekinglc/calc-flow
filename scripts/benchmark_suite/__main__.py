@@ -57,6 +57,8 @@ async def run_shard(args: argparse.Namespace) -> int:
     from scripts.benchmark_suite.release import load_release
 
     shard = get_shard(args.shard)
+    if shard["family"] == CONNECTOR_FAMILY:
+        raise ValueError("use the connectors command with its dedicated services")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {

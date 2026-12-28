@@ -13,8 +13,14 @@ absolute case uses one warmup and ten new worker processes, each pinned
 to one engine CPU. The observer uses a separate CPU. Fixture setup,
 preflight, warmup, checks, and cleanup share a fixed ten-minute budget.
 The optimized binary build is separate. The report records worker CPU,
-peak RSS, first completed output visibility, verified drain, and source,
+peak RSS, worker exit, verified drain, and source,
 fixture, independent query result, and executable hashes.
+
+The observer starts both elapsed timers just before launching the worker.
+`worker_exit_seconds` includes writing the Arrow file, printing the receipt
+and exiting. `verified_drain_seconds` also includes reading the receipt and
+matching all Arrow rows to the oracle. The archived observations below use
+the former key `first_visible_seconds` for the same worker exit measurement.
 
 ## Reproduce
 
@@ -43,9 +49,9 @@ all 1,024 ordered rows from the 16,384-row in-memory table. The initial
 build took 3m 29s, and the incremental build took 23.93 seconds outside
 the measured budget. The collection completed in 2.08 seconds.
 
-| Native collect | First visible | Verified drain | Worker CPU | Peak RSS  |
-|----------------|---------------|----------------|------------|-----------|
-| 95.65 ms       | 114.39 ms     | 114.78 ms      | 35 ms      | 67.53 MiB |
+| Native collect | Worker exit | Verified drain | Worker CPU | Peak RSS  |
+|----------------|-------------|----------------|------------|-----------|
+| 95.65 ms       | 114.39 ms   | 114.78 ms      | 35 ms      | 67.53 MiB |
 
 [Raw observations and provenance](evidence/native-release.json)
 
@@ -57,8 +63,8 @@ independently verified the 1,024 ordered output rows. The sampled checkout
 was `d93658c6`. The incremental build took 36.74 seconds, and collection
 finished in 1.55 seconds.
 
-| Native collect | First visible | Verified drain | Worker CPU | Peak RSS  |
-|----------------|---------------|----------------|------------|-----------|
-| 76.81 ms       | 114.28 ms     | 114.63 ms      | 30 ms      | 67.50 MiB |
+| Native collect | Worker exit | Verified drain | Worker CPU | Peak RSS  |
+|----------------|-------------|----------------|------------|-----------|
+| 76.81 ms       | 114.28 ms   | 114.63 ms      | 30 ms      | 67.50 MiB |
 
 [Raw post-review observations](evidence/native-release-reviewed.json)

@@ -155,7 +155,7 @@ class Worker:
 
 def sample(worker: Worker, target: Path, expected: pa.Table) -> dict:
     target.mkdir()
-    started, visible = worker.run(target)
+    started, worker_exit = worker.run(target)
     receipt = json.loads((target / "stdout.log").read_text())
     if receipt["rows"] != expected.num_rows:
         raise ValueError(f"ClickHouse receipt has the wrong number of rows at {target}")
@@ -168,7 +168,7 @@ def sample(worker: Worker, target: Path, expected: pa.Table) -> dict:
     user, system, rss_kib = (target / "usage.csv").read_text().strip().split(",")
     return {
         "collect_seconds": receipt["collect_seconds"],
-        "first_visible_seconds": visible,
+        "worker_exit_seconds": worker_exit,
         "verified_drain_seconds": verified,
         "engine_cpu_seconds": float(user) + float(system),
         "engine_peak_rss_bytes": int(rss_kib) * 1024,

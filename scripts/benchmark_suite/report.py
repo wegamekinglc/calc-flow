@@ -19,6 +19,7 @@ from scripts.benchmark_suite.catalog import (
     STREAM_JOIN_MAX_ROWS,
     STREAM_SCOPE,
     STREAM_WINDOW_MAX_ROWS,
+    worker_thread_count,
 )
 from scripts.benchmark_suite.cross_section import (
     MAX_RSS_GROWTH_BYTES,
@@ -637,6 +638,8 @@ def _variant_sections(cases: list[dict]) -> list[str]:
                 [
                     case["rows"],
                     case["scenario"],
+                    case["backend"],
+                    worker_thread_count(case),
                     case["batch_rows"],
                     _head_p50_cell(case),
                     case["scope"],
@@ -661,7 +664,16 @@ def _variant_sections(cases: list[dict]) -> list[str]:
                     ),
                     "",
                     table(
-                        ["Rows", "Scenario", "Batch rows", "Head P50 ms", "Scope"], rows
+                        [
+                            "Rows",
+                            "Scenario",
+                            "Backend",
+                            "Tokio workers",
+                            "Batch rows",
+                            "Head P50 ms",
+                            "Scope",
+                        ],
+                        rows,
                     ),
                 ]
             )
