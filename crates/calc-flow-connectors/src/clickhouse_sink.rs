@@ -1,9 +1,7 @@
 //! The `ClickHouse` sink (feature `clickhouse`).
 //!
-//! Writes at-least-once batches with a per-epoch stable
-//! `insert_deduplication_token` derived from the pipeline/output/epoch
-//! identity; the token deduplicates retries, never unconditional
-//! exactly-once.
+//! Writes at-least-once batches. Optional retry deduplication uses a stable
+//! `insert_deduplication_token` derived from the pipeline, output and epoch.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,13 +20,11 @@ use calc_flow::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::clickhouse::{
-    arrow_stream, ch_identifier, fail, redact_url_error, resolve_clickhouse_url,
-};
+use super::clickhouse::{arrow_stream, ch_identifier, fail, resolve_clickhouse_url};
 use crate::options::{required_string, u64_option};
 
 const PREPARED_SEGMENT_ID: &str = "insert-block";
-const PREFLIGHT_RESPONSE_LIMIT: usize = 64 * 1024;
+const SINK_RESPONSE_LIMIT: usize = 64 * 1024;
 const RETAINED_BUF_CAP: usize = 1024 * 1024;
 const IPC_EOS_BYTES: u64 = 8;
 
@@ -165,7 +161,7 @@ pub fn dedup_token(pipeline: &str, output: &str, epoch: u64) -> String {
     format!("calc-flow-{}", hex::encode(&digest[..12]))
 }
 
-/// The at-least-once `ClickHouse` sink with per-epoch dedup tokens.
+/// The at-least-once `ClickHouse` sink with optional per-epoch dedup tokens.
 pub struct ClickHouseSink {
     config: ClickHouseSinkConfig,
     client: reqwest::Client,
@@ -235,6 +231,13 @@ impl StreamSink for OrdinaryClickHouseSink {
     }
 }
 
+fn sink_client_builder() -> reqwest::ClientBuilder {
+    // Following an HTTP redirect can turn the INSERT into a successful GET.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+}
+
 impl ClickHouseSink {
     /// Builds the sink.
     ///
@@ -242,8 +245,7 @@ impl ClickHouseSink {
     ///
     /// Returns the configuration error.
     pub fn new(config: ClickHouseSinkConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+        let client = sink_client_builder()
             .build()
             .map_err(|error| fail("open", &error.to_string()))?;
         Ok(Self {
@@ -505,7 +507,7 @@ impl ClickHouseSink {
         Ok((next_rows, next_bytes))
     }
 
-    /// Writes the staged rows with the epoch's dedup token.
+    /// Stages the batch for the active epoch.
     ///
     /// # Errors
     ///
@@ -523,7 +525,7 @@ impl ClickHouseSink {
         Ok(())
     }
 
-    /// Flushes staged rows with the dedup token to `ClickHouse`.
+    /// Flushes staged rows to `ClickHouse`, using the epoch token when configured.
     ///
     /// # Errors
     ///
@@ -709,32 +711,34 @@ impl ClickHouseSink {
         block: Bytes,
         format: ClickHouseInsertFormat,
     ) -> Result<()> {
+        let mut request = self.client.post(endpoint_url);
+        if self.config.retry_deduplicated {
+            request = request.query(&[("insert_deduplication_token", token)]);
+        }
         let request = match format {
-            ClickHouseInsertFormat::JsonEachRow => self
-                .client
-                .post(endpoint_url)
-                .header("insert_deduplication_token", token)
-                .body(build_insert_body(&self.config.table, &block)),
+            ClickHouseInsertFormat::JsonEachRow => {
+                request.body(build_insert_body(&self.config.table, &block))
+            }
             ClickHouseInsertFormat::ArrowStream => {
                 let query = format!("INSERT INTO {} FORMAT ArrowStream", self.config.table);
-                self.client
-                    .post(endpoint_url)
-                    .query(&[("query", query.as_str())])
-                    .header("insert_deduplication_token", token)
-                    .body(block)
+                request.query(&[("query", query)]).body(block)
             }
         };
-        let response = request
-            .send()
-            .await
-            .map_err(|error| fail(operation, &redact_url_error(&error.to_string())))?;
-        if !response.status().is_success() {
-            return Err(fail(
-                operation,
-                &format!("ClickHouse returned status {}", response.status()),
-            ));
+        let response = sink_response(request, operation).await?;
+        let body = response.trim_ascii();
+        if body.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // ClickHouse can append an exception after sending the HTTP 200 headers.
+        let code = std::str::from_utf8(body)
+            .ok()
+            .and_then(|text| text.strip_prefix("Code: "))
+            .and_then(|text| text.split_once('.'))
+            .and_then(|(code, _)| code.parse::<u32>().ok());
+        Err(match code {
+            Some(code) => fail(operation, &format!("ClickHouse exception code {code}")),
+            None => fail(operation, "unexpected ClickHouse insert response"),
+        })
     }
 
     async fn preflight_target(&self) -> Result<()> {
@@ -744,7 +748,7 @@ impl ClickHouseSink {
                 "the clickhouse sink was not opened through its trusted factory",
             )
         })?;
-        let mut response = self
+        let request = self
             .client
             .post(endpoint_url)
             .query(&[("param_table", self.config.table.as_str())])
@@ -752,32 +756,8 @@ impl ClickHouseSink {
                 "SELECT engine, getSetting('insert_deduplicate') AS insert_deduplicate \
                  FROM system.tables WHERE database = currentDatabase() \
                    AND name = {table:String} FORMAT JSONEachRow",
-            )
-            .send()
-            .await
-            .map_err(|error| fail("open", &redact_url_error(&error.to_string())))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(fail(
-                "open",
-                &format!("ClickHouse returned status {status}"),
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| fail("open", &redact_url_error(&error.to_string())))?
-        {
-            let next_len = body
-                .len()
-                .checked_add(chunk.len())
-                .ok_or_else(|| fail("open", "ClickHouse preflight response exhausted usize"))?;
-            if next_len > PREFLIGHT_RESPONSE_LIMIT {
-                return Err(fail("open", "ClickHouse preflight response exceeds 64 KiB"));
-            }
-            body.extend_from_slice(&chunk);
-        }
+            );
+        let body = sink_response(request, "open").await?;
         let body = std::str::from_utf8(&body)
             .map_err(|_| fail("open", "ClickHouse preflight response is not UTF-8"))?;
         let row: Value = serde_json::from_str(body.trim()).map_err(|_| {
@@ -790,12 +770,12 @@ impl ClickHouseSink {
             .get("engine")
             .and_then(Value::as_str)
             .ok_or_else(|| fail("open", "target table engine is missing"))?;
-        let deduplicate = row
-            .get("insert_deduplicate")
-            .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
-            .unwrap_or(0);
-        if self.config.retry_deduplicated && (!engine.starts_with("Replicated") || deduplicate != 1)
-        {
+        let deduplicate = match row.get("insert_deduplicate") {
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(value) => value.as_u64().or_else(|| value.as_str()?.parse().ok()) == Some(1),
+            None => false,
+        };
+        if self.config.retry_deduplicated && (!engine.starts_with("Replicated") || !deduplicate) {
             return Err(fail(
                 "open",
                 "retry_deduplicated requires a replicated MergeTree target and insert_deduplicate=1",
@@ -803,6 +783,45 @@ impl ClickHouseSink {
         }
         Ok(())
     }
+}
+
+async fn sink_response(request: reqwest::RequestBuilder, operation: &str) -> Result<Vec<u8>> {
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| fail(operation, &error.without_url().to_string()))?;
+    let status = response.status();
+    for header in response.headers().get_all("x-clickhouse-exception-code") {
+        let code = header
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| fail(operation, "invalid ClickHouse exception code"))?;
+        if code != 0 {
+            return Err(fail(
+                operation,
+                &format!("ClickHouse returned status {status} with exception code {code}"),
+            ));
+        }
+    }
+    if !status.is_success() {
+        return Err(fail(
+            operation,
+            &format!("ClickHouse returned status {status}"),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| fail(operation, &error.without_url().to_string()))?
+    {
+        if chunk.len() > SINK_RESPONSE_LIMIT - body.len() {
+            return Err(fail(operation, "ClickHouse response exceeds 64 KiB"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 struct PreparedInsert {
@@ -980,6 +999,8 @@ fn schema_hash(schema: &arrow::datatypes::Schema) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod http;
+
     use std::sync::Arc;
 
     use arrow::array::{Int64Array, StringArray};

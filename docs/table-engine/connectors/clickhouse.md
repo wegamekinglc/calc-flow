@@ -220,10 +220,29 @@ discards its result, and then closes, reopens, or requests the next page.
 
 See the [ClickHouse ArrowStream format](https://clickhouse.com/docs/reference/formats/Arrow/ArrowStream).
 
-Source and sink bindings require the `url` secret slot. A sink may set
-`"retry_deduplicated": true` with stable `pipeline` and `output` options. It
-then persists the exact insert block and token for retry, but the project must
+### Sink inserts and retries
+
+Source and sink bindings require the `url` secret slot. Each sink specifies
+`table`, `pipeline`, and `output`. If you omit `insert_format`, the sink uses
+`arrow_stream` for a nonempty schema whose fields all support ArrowStream and
+`json_each_row` otherwise. Set `"insert_format": "json_each_row"` to force
+JSONEachRow. Explicit `"insert_format": "arrow_stream"` rejects unsupported
+schemas. Recovery reuses the prepared block in its recorded format. Older
+checkpoints without a format contain JSONEachRow.
+
+Ordinary writes omit the retry token. Set `"retry_deduplicated": true` for a
+replicated MergeTree table with `insert_deduplicate=1`. Keep `pipeline` and
+`output` stable across restarts. The sink sends `insert_deduplication_token`
+as an HTTP query setting for both formats. Retries of an epoch reuse its
+token and exact block. Different epochs have different tokens even when
+their rows match. The deduplication window is finite, so the project must
 still request `"delivery": "at_least_once"`.
+
+Use the final endpoint URL because the sink rejects redirects. It confirms
+a write only after reading a complete HTTP 2xx response
+with an empty or whitespace-only body of at most 64 KiB. A server exception,
+a truncated response, or an oversized body fails the write, including during
+recovery.
 
 See the [connector overview](README.md) for shared delivery, secret,
 and recovery rules.
