@@ -575,13 +575,36 @@ pub(crate) fn run_parallel_each<T: Sync>(
     }
     let workers = items.len().min(max_workers);
     let cursor = AtomicUsize::new(0);
-    let results: Vec<Result<()>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| run_worker_each(items, &cursor, &f)))
-            .collect();
-        handles.into_iter().map(join_v4_worker).collect()
-    });
-    results.into_iter().try_for_each(|res| res)
+    let work = || run_worker_each(items, &cursor, &f);
+    std::thread::scope(|scope| {
+        run_scoped_workers(
+            workers,
+            || std::thread::Builder::new().spawn_scoped(scope, work),
+            work,
+        )
+    })
+}
+
+fn run_scoped_workers<'scope>(
+    workers: usize,
+    mut spawn: impl FnMut() -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<()>>>,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut handles = Vec::with_capacity(workers);
+    let mut result = Ok(());
+    for _ in 0..workers {
+        let Ok(handle) = spawn() else {
+            // If the OS cannot start another worker, share the same cursor on
+            // the caller thread. Always settle the workers already running.
+            result = work();
+            break;
+        };
+        handles.push(handle);
+    }
+    for handle in handles {
+        result = result.and(join_v4_worker(handle));
+    }
+    result
 }
 
 fn run_worker_map<T: Sync, R>(
@@ -750,6 +773,33 @@ mod tests {
             object_id: id.into(),
             generation: 1,
             payload: ObjectPayload::Bytes(id.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn checkpoint_worker_limit_falls_back_and_joins_started_workers() {
+        for available in [0, 1] {
+            let mut attempts = 0;
+            let mut took_over = false;
+            let result = std::thread::scope(|scope| {
+                super::run_scoped_workers(
+                    4,
+                    || {
+                        attempts += 1;
+                        if attempts > available {
+                            return Err(std::io::ErrorKind::WouldBlock.into());
+                        }
+                        Ok(scope.spawn(|| Err(super::format_error("worker failed".into()))))
+                    },
+                    || {
+                        took_over = true;
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(attempts, available + 1);
+            assert!(took_over);
+            assert_eq!(result.is_err(), available != 0);
         }
     }
 
