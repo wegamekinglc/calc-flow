@@ -18,6 +18,9 @@ def _collect(builder: cf.PipelineBuilder, data: pa.Table) -> pa.Table:
     [
         ("x + (5 / 2)", [3.0, 4.0]),
         ("x + (abs(-5) / 2)", [3.0, 4.0]),
+        ("x + (round(5) / 2)", [3.0, 4.0]),
+        ("round(5)", [5, 5]),
+        ("round(x) / 2", [0.5, 1.0]),
         ("x + (coalesce(5, 4) / 2)", [3.0, 4.0]),
         ("x + ((5 * 2) / 3)", [4.0, 5.0]),
         ("x + (CASE WHEN x = 1 THEN 3 ELSE 5 END / 2)", [2.0, 4.0]),

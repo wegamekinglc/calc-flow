@@ -798,6 +798,14 @@ fn bind_float_func(func: &Function, input: &Schema) -> Option<(FloatExpr, bool)>
         return Some(guarded);
     }
     let (inner, n) = bind_float(arg, input)?;
+    // Single-argument ROUND preserves integer input types. Keep those calls
+    // in the typed plan, including when a surrounding expression is floating.
+    if name.eq_ignore_ascii_case("round")
+        && !matches!(inner, FloatExpr::Col(_) | FloatExpr::Binary { .. })
+        && bind_int(arg, input).is_some()
+    {
+        return None;
+    }
     Some((wrap_unary_float_func(name, inner)?, n))
 }
 
