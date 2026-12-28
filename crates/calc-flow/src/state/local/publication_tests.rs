@@ -238,7 +238,8 @@ async fn batch_syncs_each_directory_once_after_file_syncs_and_renames() {
 
 #[tokio::test]
 async fn batch_partial_rename_and_persistent_sync_failure_retries() {
-    assert_staging_file_failure().await;
+    assert_staging_file_failure(1).await;
+    assert_staging_file_failure(2).await;
     assert_staging_directory_failure(["left", "left"]).await;
     assert_staging_directory_failure(["left", "right"]).await;
     let directory = tempfile::tempdir().unwrap();
@@ -294,7 +295,9 @@ async fn batch_partial_rename_and_persistent_sync_failure_retries() {
     lineage.publish_segments(&handles).await.unwrap();
 }
 
-async fn assert_staging_file_failure() {
+async fn assert_staging_file_failure(fail_at: usize) {
+    const FAILURE: &str = "injected staging file sync failure";
+
     let directory = tempfile::tempdir().unwrap();
     let backend = LocalStateBackend::new(directory.path()).await.unwrap();
     let key = StateLineageKey::new("staging-file", &digest("pipeline")).unwrap();
@@ -319,19 +322,16 @@ async fn assert_staging_file_failure() {
                     .iter()
                     .filter(|op| **op == Operation::FileSync)
                     .count()
-                    == 2
+                    == fail_at
             {
-                return Err(std::io::Error::other("second staging file sync failed"));
+                return Err(std::io::Error::other(FAILURE));
             }
             Ok(())
         })),
     );
-    assert!(lineage.stage_segments(&entries).await.is_err());
-    assert_eq!(
-        std::fs::read(lineage.managed_paths(&handles[0]).unwrap().staging).unwrap(),
-        b"payload"
-    );
-    assert!(!lineage.managed_paths(&handles[1]).unwrap().staging.exists());
+    let error = lineage.stage_segments(&entries).await.unwrap_err();
+    assert!(matches!(error, CalcFlowError::Io { source, .. } if source.to_string() == FAILURE));
+    assert_one_staged_file(&lineage, &handles);
     assert!(!operations.lock().contains(&Operation::StagingSync));
     set_hook(&lineage, None);
     lineage.stage_segments(&entries).await.unwrap();
@@ -343,6 +343,20 @@ async fn assert_staging_file_failure() {
     let reopened = backend.open_local_lineage(&key).await.unwrap();
     for handle in &handles {
         assert_eq!(reopened.load_segment(handle).await.unwrap(), b"payload");
+    }
+}
+
+fn assert_one_staged_file(lineage: &LocalStateLineageBackend, handles: &[StateHandle; 2]) {
+    // The two workers can reach file sync in either order.
+    let files = handles
+        .each_ref()
+        .map(|handle| std::fs::read(lineage.managed_paths(handle).unwrap().staging));
+    match files {
+        [Ok(bytes), Err(error)] | [Err(error), Ok(bytes)] => {
+            assert_eq!(bytes, b"payload");
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("expected one staged file and one missing file, got {other:?}"),
     }
 }
 
