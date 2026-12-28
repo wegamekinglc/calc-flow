@@ -664,6 +664,19 @@ fn direct_col(expr: &FloatExpr) -> Option<usize> {
     }
 }
 
+fn match_coalesce_pair(
+    expr: Option<&FloatExpr>,
+    column: fn(&FloatExpr) -> Option<usize>,
+) -> Option<(usize, usize)> {
+    let Some(FloatExpr::Coalesce(args)) = expr else {
+        return None;
+    };
+    let [first, second] = args.as_slice() else {
+        return None;
+    };
+    Some((column(first)?, column(second)?))
+}
+
 fn match_extremum_pair(
     branches: &[(BoolExpr, FloatExpr)],
     else_expr: Option<&FloatExpr>,
@@ -675,14 +688,9 @@ fn match_extremum_pair(
     if !matches!(op, CmpOp::GtEq | CmpOp::LtEq) {
         return None;
     }
-    let Some(FloatExpr::Coalesce(args)) = else_expr else {
-        return None;
-    };
-    let [first, second] = args.as_slice() else {
-        return None;
-    };
     let (a, b) = (column(left)?, column(right)?);
-    (column(then_expr)? == a && column(first)? == b && column(second)? == a).then_some((*op, a, b))
+    (column(then_expr) == Some(a) && match_coalesce_pair(else_expr, column) == Some((b, a)))
+        .then_some((*op, a, b))
 }
 
 #[inline]
