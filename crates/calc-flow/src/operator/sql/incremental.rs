@@ -142,6 +142,7 @@ pub(super) struct IncrementalSql {
     keyed_sum: Option<keyed_sum::KeyedSum>,
     keyed_state: Option<keyed_state::KeyedState>,
     output_mode: SqlAggregateOutputMode,
+    projects_group_keys: bool,
     changelog_aggregate_slots: Option<Vec<usize>>,
     schema: SchemaRef,
     ordered_last: bool,
@@ -1025,6 +1026,7 @@ impl IncrementalSql {
     fn from_parts(parts: PlanParts<'_>) -> Self {
         Self {
             output_mode: SqlAggregateOutputMode::Snapshot,
+            projects_group_keys: projects_group_keys(&parts),
             changelog_aggregate_slots: None,
             keyed_sum: parts.keyed_sum,
             keyed_state: parts.keyed_state,
@@ -1370,18 +1372,10 @@ impl IncrementalSql {
             {
                 return Err(changelog_error("changelog reserves the _cf_op field name"));
             }
-            for key in &self.keys {
-                let key_debug = format!("{:?}", key.expression);
-                let matches = self
-                    .projection
-                    .iter()
-                    .filter(|expression| format!("{expression:?}") == key_debug)
-                    .count();
-                if matches != 1 {
-                    return Err(changelog_error(
-                        "every GROUP BY expression must appear exactly once in the projection",
-                    ));
-                }
+            if !self.projects_group_keys {
+                return Err(changelog_error(
+                    "every GROUP BY expression must appear exactly once in the projection",
+                ));
             }
         }
         self.changelog_aggregate_slots = if mode == SqlAggregateOutputMode::Changelog {
@@ -1878,20 +1872,34 @@ impl IncrementalSql {
         })
     }
 
-    fn keyed_chunk_rows(&self, rows: usize, context: &StreamOperatorContext<'_>) -> usize {
+    fn keyed_chunk_workspace(
+        &self,
+        rows: usize,
+        context: &StreamOperatorContext<'_>,
+        workspace: usize,
+        name: &str,
+    ) -> Result<(usize, Option<MemoryReservation>)> {
         let parallel_min = self
             .keyed_sum
             .as_ref()
             .map_or(usize::MAX, keyed_sum::KeyedSum::parallel_min_rows);
-        let allow_large = self.predicate.is_none()
-            && self.variable_columns.is_empty()
-            && context.job().morsel_owner().is_some()
-            && context.job().morsel_worker_count() >= 2;
-        if allow_large && rows >= parallel_min {
-            SUM_PARALLEL_CHUNK_ROWS
-        } else {
-            MORSEL_ROWS
+        if rows < parallel_min
+            || self.predicate.is_some()
+            || !self.variable_columns.is_empty()
+            || context.job().morsel_owner().is_none()
+            || context.job().morsel_worker_count() < 2
+        {
+            return Ok((MORSEL_ROWS, None));
         }
+        // The group IDs and evaluated arguments outlive each routing slice.
+        // Keep the extra credit only while processing this record.
+        let rows = rows.min(SUM_PARALLEL_CHUNK_ROWS);
+        let needed = self.input_workspace_charge(rows, name)?;
+        let extra = self.scratch.new_empty();
+        if extra.try_grow(needed.saturating_sub(workspace)).is_err() {
+            return Ok((MORSEL_ROWS, None));
+        }
+        Ok((rows, Some(extra)))
     }
 
     async fn update_keyed_records(
@@ -1905,7 +1913,8 @@ impl IncrementalSql {
         let mut processed = 0;
         context.check_cancelled()?;
         for record in records {
-            let chunk_rows = self.keyed_chunk_rows(record.num_rows(), context);
+            let (chunk_rows, _extra) =
+                self.keyed_chunk_workspace(record.num_rows(), context, workspace.1, name)?;
             for offset in (0..record.num_rows()).step_by(chunk_rows) {
                 context.check_cancelled()?;
                 let chunk = record.slice(offset, chunk_rows.min(record.num_rows() - offset));
@@ -2375,7 +2384,7 @@ impl IncrementalSql {
             rows
         };
         let reservation = self.scratch.new_empty();
-        let workspace = self.input_workspace_charge(rows, name)?;
+        let workspace = self.input_workspace_charge(rows.min(CHUNK_ROWS), name)?;
         reservation
             .try_grow(workspace)
             .map_err(|error| df_error(name, error))?;
@@ -2396,7 +2405,7 @@ impl IncrementalSql {
             4096,
             [
                 (self.finalizer_bytes, 1),
-                (rows.min(CHUNK_ROWS), width),
+                (rows, width),
                 (self.schema.fields().len(), 256),
             ],
             name,
@@ -2404,10 +2413,7 @@ impl IncrementalSql {
         match &self.predicate {
             Some(predicate) => checked_bytes(
                 workspace,
-                [(
-                    predicate.workspace(rows.min(CHUNK_ROWS), self.aggregates.len(), name)?,
-                    1,
-                )],
+                [(predicate.workspace(rows, self.aggregates.len(), name)?, 1)],
                 name,
             ),
             None => Ok(workspace),
@@ -3899,6 +3905,33 @@ fn shape(
     }
     output_work(projection)?;
     Some((projection, aggregate))
+}
+
+// Group keys occupy the leading aggregate slots. Check the logical
+// projection too because lowering can erase an explicit same-type cast.
+fn projects_group_keys(parts: &PlanParts<'_>) -> bool {
+    if parts.keys.is_empty() {
+        return true;
+    }
+    let Some(projection) = output_order::projection(parts.analyzed) else {
+        return false;
+    };
+    let mut seen = smallvec::SmallVec::<[bool; 8]>::from_elem(false, parts.keys.len());
+    for (index, (logical, physical)) in projection.expr.iter().zip(&parts.projection).enumerate() {
+        if let Expr::Column(_) = unalias(logical)
+            && let Some(column) = physical.downcast_ref::<Column>()
+            && let Some(found) = seen.get_mut(column.index())
+        {
+            if *found
+                || projection.schema.field(index).data_type()
+                    != parts.keys[column.index()].field.data_type()
+            {
+                return false;
+            }
+            *found = true;
+        }
+    }
+    seen.iter().all(|&found| found)
 }
 
 fn unalias(mut expr: &Expr) -> &Expr {

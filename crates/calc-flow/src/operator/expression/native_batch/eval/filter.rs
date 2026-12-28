@@ -14,6 +14,8 @@ use datafusion::arrow::{
     record_batch::RecordBatch,
 };
 
+use crate::batch::{chunk_nulls, has_indirect_validity};
+
 use super::{
     BoolExpr, CmpOp, EvalFallback, Float32Expr, FloatExpr, InListKind, Int32Expr, IntExpr,
     NullCheckTarget, Utf8Expr,
@@ -369,7 +371,7 @@ fn match_non_null_leaf<'a>(
         BoolExpr::IsNull {
             target: NullCheckTarget::Col(idx),
             negated: true,
-        } => Some(LeafPred::IsNotNull(
+        } if !has_indirect_validity(batch.column(*idx).as_ref()) => Some(LeafPred::IsNotNull(
             batch.column(*idx).nulls(),
             range.clone(),
         )),
@@ -697,10 +699,7 @@ fn eval_is_null_slice(
     let len = range.len();
     match target {
         NullCheckTarget::Col(idx) => {
-            let nulls = batch
-                .column(*idx)
-                .nulls()
-                .map(|m| m.slice(range.start, len));
+            let nulls = chunk_nulls(batch.column(*idx).as_ref(), range.start, len);
             Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
         }
         NullCheckTarget::Bool(e) => {
@@ -1073,6 +1072,19 @@ fn eval_is_null_sel(
     match target {
         NullCheckTarget::Col(idx) => {
             let col = batch.column(*idx);
+            if has_indirect_validity(col.as_ref()) {
+                // Selection indices are in input order within a single chunk.
+                let Some((&start, &end)) = sel.first().zip(sel.last()) else {
+                    return Ok(Vec::new());
+                };
+                let nulls = chunk_nulls(col.as_ref(), start, end - start + 1);
+                return Ok(sel
+                    .iter()
+                    .map(|&i| {
+                        u8::from(nulls.as_ref().is_some_and(|m| m.is_null(i - start)) ^ negated)
+                    })
+                    .collect());
+            }
             Ok(sel
                 .iter()
                 .map(|&i| u8::from(col.is_null(i) ^ negated))

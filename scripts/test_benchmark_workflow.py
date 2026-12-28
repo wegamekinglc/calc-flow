@@ -1,16 +1,72 @@
 from __future__ import annotations
 
+import ast
+import asyncio
 import json
 import re
 import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _has_correctness_test(path: Path) -> bool:
+    module = ast.parse(path.read_text(encoding="utf-8"))
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+        and all(arg.arg != "benchmark" for arg in node.args.args)
+        for node in ast.walk(module)
+    )
+
+
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_recovery_preflight_accepts_only_wheel_shards(self):
+        from scripts.benchmark_suite import catalog
+
+        workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text()
+        recovery = workflow.split("  suite-recovery:\n", 1)[1]
+        preflight = recovery.split("- name: Install locked benchmark dependencies")[0]
+        self.assertIn('shard = get_shard(os.environ["BENCHMARK_SHARD"])', preflight)
+        self.assertIn('if shard["family"] not in wheel_families:', preflight)
+        names = preflight.split("wheel_families = ", 1)[1].splitlines()[0]
+        wheel_families = ast.literal_eval(names)
+        accepted = {
+            shard["id"]
+            for shard in catalog.shards()
+            if shard["family"] in wheel_families
+        }
+        self.assertEqual(
+            accepted,
+            {shard["id"] for shard in catalog.shards()}
+            - {"connectors", "lifecycle", "rust"},
+        )
+
+    def test_generic_runner_rejects_connectors_before_loading_wheels(self):
+        from scripts.benchmark_suite.__main__ import run_shard
+
+        with self.assertRaisesRegex(ValueError, "connectors"):
+            asyncio.run(run_shard(SimpleNamespace(shard="connectors")))
+
+    def test_scheduled_pytest_covers_benchmark_correctness_modules(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text()
+        commands = suite.replace("\\\n", " ").splitlines()
+        scheduled = {
+            word
+            for command in commands
+            if "-m pytest " in command and "--benchmark-only" not in command
+            for word in command.split()
+        }
+        required = {
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "benchmarks").rglob("test_*.py")
+            if _has_correctness_test(path)
+        }
+        self.assertEqual(required - scheduled, set())
+
     def test_finite_postgresql_snapshots_run_in_the_scheduled_suite(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -160,7 +216,6 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "matrix.family == 'engines' || matrix.family == 'report-operators'", suite
         )
         self.assertIn("startsWith(inputs.shard, 'report-operators-')", recovery)
-        self.assertIn('shard["family"] not in CATALOG_FAMILIES', recovery)
         self.assertIn("benchmarks/test_report_operator_comparison.py", suite)
 
     def test_recovery_bounds_memory_and_preserves_resource_evidence(self):

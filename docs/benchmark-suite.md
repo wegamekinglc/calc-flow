@@ -12,11 +12,14 @@ adaptive tuning experiments run only by manual dispatch from `benchmarks.yml`;
 they are not required suite shards.
 
 The catalog preparation job runs script tests with only the Python standard
-library. Tests requiring PyArrow, including the Issue 406 event-layout checks,
-run in the `warm-10` controller step after locked benchmark dependencies and
-the candidate wheel are installed. A preparation failure skips builds and
-measurements; the summary then reports missing shards, without establishing a
-performance regression.
+library. It checks that ordinary pytest commands cover the benchmark
+correctness modules. After installing the locked dependencies and candidate
+wheel, `engines-100` checks the engine adapters, cross-section order and
+rolling indicators. The `warm-10` shard checks warm scenarios, decay, P3 and
+the Issue 406 event layout. The connector shard checks the external observer
+and finite ClickHouse timing fields with local fixtures. A preparation failure
+skips builds and measurements. The summary then reports missing shards and
+leaves performance unresolved.
 
 RisingWave isolation checks run during preparation. Its comparison support tests
 run once in `warm-10`, using a separate environment from
@@ -98,6 +101,13 @@ matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
+
+The manual `suite-recovery` mode in
+[`benchmarks.yml`](../.github/workflows/benchmarks.yml) accepts the `python`,
+`engines`, `warm`, `report-operators` and `cross-section-order` wheel shards.
+It validates the requested ID against the candidate catalog before downloading
+the wheels. The connector shard requires the services and dedicated
+`scripts.benchmark_suite connectors` command in the full suite.
 
 The separate [JetStream source profiles](../benchmarks/connectors/jetstream_source/README.md)
 report manually triggered checkpoints and the Python project's periodic
@@ -182,8 +192,10 @@ CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
 
 The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
 measures an absolute batch collection with independently verified Arrow
-output. Its raw samples, source and fixture hashes, and process measurements
-are retained in `benchmark-batch-clickhouse-*` artifacts.
+output. It records native collection, elapsed time through worker exit
+(`worker_exit_seconds`) and elapsed time through Arrow verification
+(`verified_drain_seconds`). The `benchmark-batch-clickhouse-*` artifacts retain
+raw samples, source and fixture hashes, and process measurements.
 
 The [finite CSV connector profiles](../benchmarks/connectors/batch_csv/README.md)
 run in the same schedule. The native profile compares Arrow projection with
@@ -381,12 +393,15 @@ The lifecycle scope
 checkpoint acknowledgement, cancellation, manifest reading, plan recompilation
 and runner restart. Initial input construction, compilation and readiness
 precede timing; final EOF/terminal checkpoint/cleanup and validation follow it.
-Reports show lifecycle variants in a separate table; their duration is not a
-throughput-kernel measurement. Raw evidence must attest batch rows, interval,
-source mode and binding IDs, replay mode, workload, scope, an acknowledged
-nonterminal epoch, and successful recovery. Merely configuring a timer fails
-validation. New variants remain `new-coverage` until a matching baseline
-catalog declares the same dimensions and scope.
+The small-batch and checkpoint tables identify each backend and its configured
+Tokio worker count. The checkpoint table reports the full lifecycle duration.
+Raw evidence must attest batch rows, interval, source mode and binding IDs,
+replay mode, workload, scope, an acknowledged nonterminal epoch and successful
+recovery. Once all resumed sources are ready and before replaying any event,
+the adapter records `resumed_last_completed_epoch`. Both the adapter and
+the report validator require an integer at least as large as the latest
+acknowledged nonterminal epoch. New variants remain `new-coverage` until a
+matching baseline catalog declares the same dimensions and scope.
 Independent NumPy/direct-window oracles check every measured output, all
 payload columns, row counts, warm-up NaNs and finalization. Floating results
 use `rtol=1e-10`, `atol=1e-10`, `equal_nan=True`. Both engine-matrix SMA forms
@@ -650,9 +665,11 @@ table and are not mislabeled as milliseconds.
 Cases the baseline catalog never declared — a newly added engine/warm case or
 suite-block benchmark — are measured on the candidate build alone and
 reported with the `new-coverage` verdict instead of the paired gate; cases
-the baseline declared keep the full interleaved gate. The baseline's case ids
-are resolved from the baseline source's declarative catalog forms, and a
-baseline file outside those forms fails closed to full gating. With the
+the baseline declared keep the full interleaved gate. The suite resolves
+case IDs from declarative assignments, including aliases of previously
+resolved constants, without executing the baseline catalog. Historical
+defaults apply only to absent declarations. An unreadable declaration of a
+case dimension keeps the full paired gate in force. With the
 scheduled release anchor, cases added since that release therefore carry no
 paired verdict on scheduled runs until the next release's baseline catalog
 declares them.

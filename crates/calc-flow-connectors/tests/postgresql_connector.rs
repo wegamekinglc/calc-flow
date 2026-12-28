@@ -845,6 +845,59 @@ fn append_ids(records: &[&[i64]]) -> calc_flow::Batch {
 
 #[tokio::test]
 #[ignore = "requires the PostgreSQL connector test service"]
+async fn test_incremental_cursor_reopens_after_the_business_sequence_value() {
+    use arrow::array::Int64Array;
+    use calc_flow::{ConnectorSourceFactory as _, SourceEvent};
+    use calc_flow_connectors::postgresql::PostgresSourceFactory;
+
+    if !containers_enabled() {
+        return;
+    }
+    let (client, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let table = format!("cursor_sequence_{}", std::process::id());
+    client
+        .batch_execute(&format!(
+            "DROP TABLE IF EXISTS {table};
+             CREATE TABLE {table} (sequence BIGINT PRIMARY KEY);
+             INSERT INTO {table} VALUES (42), (73);"
+        ))
+        .await
+        .unwrap();
+    let mut options = incremental_options();
+    options.insert("table".into(), json!(table));
+    options.insert("cursor_columns".into(), json!(["sequence"]));
+    options.insert("max_batch_rows".into(), json!(1));
+    let factory = PostgresSourceFactory::new();
+    let mut previous = None;
+    for (sequence, expected) in [(1_u64, 42), (2, 73)] {
+        let mut source = factory.open(&options, &PassUrl).await.unwrap();
+        source.open(previous).await.unwrap();
+        let Some(SourceEvent::Data { batch, cursor }) = source.next().await.unwrap() else {
+            panic!("expected a one-row page");
+        };
+        assert_eq!(cursor.order(), sequence.to_be_bytes());
+        let values = batch.table_payload().unwrap().batches()[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values().as_ref(), &[expected]);
+        previous = Some(cursor);
+        source.close().await.unwrap();
+    }
+    client
+        .batch_execute(&format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
+    drop(client);
+    driver.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL connector test service"]
 async fn incremental_cursor_requires_non_null_complete_unique_index() {
     use calc_flow::ConnectorSourceFactory as _;
     use calc_flow_connectors::postgresql::PostgresSourceFactory;

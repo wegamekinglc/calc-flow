@@ -4,7 +4,7 @@
 
 Calc Flow executes table expressions and SQL with Apache DataFusion 56. The
 default configuration uses one fixed partition. Applications can opt into
-conservative auto parallelism and independently control SQL rolling rewrites
+conservative auto parallelism and independently control native SQL rewrites
 and diagnostic collection.
 
 DataFusion query templates belong to the compiled batch graph. Stateless
@@ -86,7 +86,7 @@ use the original per-column path.
 | `max_partitions`           | `32`      | Requested-partition cap for `auto`, `auto_rows`, and `auto_plan`                                                                                 |
 | `min_rows_per_partition`   | `65536`   | Row-based work cap in every mode, including `fixed`                                                                                              |
 | `small_rows_threshold`     | `10001`   | Smaller automatic-policy workloads remain p1                                                                                                     |
-| `enable_rolling_rewrite`   | `true`    | Enables bounded SQL window rewrites and ordered cumulative AVG                                                                                   |
+| `enable_rolling_rewrite`   | `true`    | Enables bounded windows, ordered cumulative AVG, grouped aggregates and dimension joins                                                          |
 | `collect_diagnostics`      | `true`    | Collects plan strings and physical metric traversal                                                                                              |
 
 The project schema accepts non-negative numeric values for compatibility with
@@ -187,7 +187,9 @@ bindings.
 Set `collect_diagnostics=false` when plan text and recursive physical metrics
 are not required. Planning and execution continue unchanged, while plan strings
 are empty and the expensive traversal is skipped. Set
-`enable_rolling_rewrite=false` to disable rolling and cumulative AVG rewrites.
+`enable_rolling_rewrite=false` to disable native rolling and cumulative AVG rewrites,
+grouped aggregation and dimension joins. Eligible native projections have
+separate admission rules and can still run with this option disabled.
 Set `parallelism_mode="fixed", target_partitions=1` for the
 fixed single-partition execution.
 

@@ -2,10 +2,10 @@
 //! `CalcFlowNativeProjectionExec` (projections + optional `WHERE` filters).
 
 use datafusion::{
-    arrow::datatypes::{DataType, Schema},
-    common::ScalarValue,
+    arrow::datatypes::{DataType, FieldRef, Schema},
+    common::{Column, ExprSchema, ScalarValue},
     logical_expr::{
-        BinaryExpr, Cast, Expr, Operator,
+        BinaryExpr, Cast, Expr, ExprSchemable, Operator,
         expr::{Case, InList, ScalarFunction},
     },
 };
@@ -201,6 +201,17 @@ fn parse_float_col(
     (input_schema.field(idx).data_type() == &DataType::Float64).then_some(FloatExpr::Col(idx))
 }
 
+// A native projection has one scan. Use the same name lookup as column_index
+// to let DataFusion infer types without cloning the schema or reading rows.
+#[derive(Debug)]
+struct ProjectionSchema<'a>(&'a Schema);
+
+impl ExprSchema for ProjectionSchema<'_> {
+    fn field_from_column(&self, col: &Column) -> datafusion::common::Result<&FieldRef> {
+        Ok(&self.0.fields()[self.0.index_of(col.name())?])
+    }
+}
+
 fn parse_float_binary(
     left: &Expr,
     op: Operator,
@@ -211,6 +222,19 @@ fn parse_float_binary(
     let arith = map_bin_arith(op)?;
     let lhs = parse_float_expr(left, scan_projection, input_schema)?;
     let rhs = parse_float_expr(right, scan_projection, input_schema)?;
+    // Integer literals can be converted for a floating parent, but arithmetic
+    // on two integer expressions must use the original integer semantics.
+    // Columns and already-checked binary children prove the common hot path.
+    if !matches!(lhs, FloatExpr::Col(_) | FloatExpr::Binary { .. })
+        && !matches!(rhs, FloatExpr::Col(_) | FloatExpr::Binary { .. })
+    {
+        let schema = ProjectionSchema(input_schema);
+        if left.get_type(&schema).ok()? != DataType::Float64
+            && right.get_type(&schema).ok()? != DataType::Float64
+        {
+            return None;
+        }
+    }
     Some(FloatExpr::Binary {
         op: arith,
         left: Box::new(lhs),
@@ -557,7 +581,8 @@ fn parse_null_target(
 ) -> Option<NullCheckTarget> {
     if let Expr::Column(col) = unwrap_alias(expr) {
         let idx = column_index(col.name(), scan_projection, input_schema)?;
-        return Some(NullCheckTarget::Col(idx));
+        return crate::batch::supports_chunked_nulls(input_schema.field(idx).data_type())
+            .then_some(NullCheckTarget::Col(idx));
     }
     if let Some(e) = parse_float_expr(expr, scan_projection, input_schema) {
         return Some(NullCheckTarget::Float(Box::new(e)));

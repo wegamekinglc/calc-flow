@@ -255,7 +255,7 @@ fn dedup_tokens_are_stable_and_distinct_per_epoch() {
     assert!(first.starts_with("calc-flow-"), "{first}");
     assert!(
         !first.contains(':') && !first.contains('/'),
-        "the token is safe for `ClickHouse` headers: {first}"
+        "the token is safe for `ClickHouse` query settings: {first}"
     );
 }
 
@@ -423,7 +423,7 @@ fn url_only_from_secrets() {
     clippy::too_many_lines,
     reason = "one gated end-to-end flow exercising the full source and sink matrix"
 )]
-fn snapshot_reads_and_dedup_sink_commits() {
+fn snapshot_reads_and_sink_commits() {
     use calc_flow::ConnectorSinkFactory as _;
 
     if !containers_enabled() {
@@ -602,10 +602,71 @@ fn snapshot_reads_and_dedup_sink_commits() {
             .await
             .expect("body");
         let count: i64 = count_text.trim().parse().expect("numeric count");
-        assert_eq!(count, 2, "dedup-token insert landed both rows");
+        assert_eq!(count, 2, "the insert landed both rows");
 
         sink.close().await.expect("closes");
     });
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn test_retry_token_deduplicates_replays_and_preserves_identical_later_epochs() {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::record_batch::RecordBatch;
+    use calc_flow::{Batch, BatchMetadata, Epoch, TransactionalStreamSink as _};
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    let record =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
+            .unwrap();
+    let batch = Batch::table(
+        vec![record],
+        BatchMetadata::new("retry", 1, BTreeMap::new()).unwrap(),
+    )
+    .unwrap();
+    // Direct flush exercises server-side deduplication on the single-server fixture.
+    // Managed retry mode also requires a replicated target at open.
+    for format in ["arrow_stream", "json_each_row"] {
+        let table = format!("ch_retry_{format}_{}", std::process::id());
+        execute_ch(
+            &client,
+            &format!(
+                "CREATE TABLE {table} (id Int64) ENGINE=MergeTree ORDER BY id \
+                 SETTINGS non_replicated_deduplication_window=32"
+            ),
+        )
+        .await;
+        let mut options = sink_options();
+        options.insert("table".into(), json!(table));
+        options.insert("retry_deduplicated".into(), json!(true));
+        options.insert("insert_format".into(), json!(format));
+        let mut sink =
+            ClickHouseSink::new(ClickHouseSinkConfig::from_options(&options).unwrap()).unwrap();
+        let first = Epoch::INITIAL;
+        for (epoch, rows) in [(first, "1"), (first, "1"), (first.next().unwrap(), "2")] {
+            sink.begin_epoch(epoch).await.unwrap();
+            sink.stage_batch(&batch).unwrap();
+            sink.flush_with_secrets(epoch, &PassUrl).await.unwrap();
+            let count = client
+                .post(query_url())
+                .body(format!("SELECT count() FROM {table} FORMAT TabSeparated"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(count.trim(), rows, "{format}, {epoch:?}");
+        }
+        execute_ch(&client, &format!("DROP TABLE {table}")).await;
+    }
 }
 
 async fn execute_ch(client: &reqwest::Client, sql: &str) {

@@ -565,6 +565,80 @@ async fn test_keyed_sum_worker_panic_rolls_back_every_partition() {
     owner.close_and_drain().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_keyed_sum_workspace_tracks_chunk_size_and_falls_back_with_tight_credit() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+    let owner = JobMorselOwner::new(991, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
+    let job = StreamJobContext::new(991, "sum", JsonMap::new(), None, CancellationToken::new())
+        .with_morsel_owner(owner.clone());
+    let ctx = StreamOperatorContext::new(&job, "sum", None);
+    let rows = SUM_PARALLEL_CHUNK_ROWS;
+    let data = RecordBatch::try_from_iter(vec![
+        ("k", Arc::new(Int64Array::from(vec![1; rows])) as ArrayRef),
+        ("v", Arc::new(Int64Array::from(vec![2; rows])) as ArrayRef),
+    ])
+    .unwrap();
+    for (argument, value, len, tight) in [
+        ("1", 1, rows, false),
+        ("v + 1", 3, rows / 2, false),
+        ("v", 2, rows / 2 - 1, false),
+        ("v", 2, rows, false),
+        ("1", 1, rows, true),
+    ] {
+        let pool = Arc::new(crate::state_memory_pool::OwnedStatePool::new(
+            Arc::new(UnboundedMemoryPool::default()),
+            "sum workspace",
+            "quota",
+        ));
+        let runtime =
+            DataFusionRuntime::with_benchmark_pool(DataFusionConfig::default(), pool.clone())
+                .unwrap();
+        let query = crate::expression::parse_select_query(&format!(
+            "SELECT k, SUM({argument}) AS total FROM events GROUP BY k"
+        ))
+        .unwrap();
+        let mut plan = IncrementalSql::plan(&runtime, &query, "events", data.schema(), "sum")
+            .await
+            .unwrap()
+            .unwrap();
+        partitioned(&mut plan, 2);
+        let batch =
+            Batch::table(vec![data.slice(0, len)], crate::BatchMetadata::default()).unwrap();
+        let base = plan.input_workspace_charge(0, "sum").unwrap();
+        let width = plan.input_workspace_charge(1, "sum").unwrap() - base;
+        let before = pool.reserved();
+        let small = before + base + CHUNK_ROWS * width;
+        if tight {
+            pool.set_limit(Some(u64::try_from(small + (1 << 20)).unwrap()))
+                .unwrap();
+        }
+        pool.take_peak();
+        let tx = plan.update(&batch, &ctx, "sum").await.unwrap();
+        let peak = pool.take_peak();
+        let large = !tight && len >= rows / 2;
+        let expected = before + base + if large { len } else { CHUNK_ROWS } * width;
+        assert!(
+            peak >= expected && peak < expected + (1 << 20),
+            "SUM({argument}) rows={len} tight={tight} peak={peak} expected={expected}"
+        );
+        assert!(pool.reserved() < small + (1 << 20));
+        assert_eq!(
+            plan.keyed_sum.as_ref().unwrap().worker_count_for_test() > 0,
+            large
+        );
+        let sums = tx.records[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(sums.value(0), value * i64::try_from(len).unwrap());
+    }
+    owner.close_and_drain().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_keyed_sum_parallel_is_reachable_on_large_batches_without_test_hook() {
     use crate::runtime::streaming::morsel_pool::JobMorselOwner;

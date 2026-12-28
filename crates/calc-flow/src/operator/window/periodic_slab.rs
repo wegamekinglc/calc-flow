@@ -1599,12 +1599,30 @@ mod tests {
         let job = StreamJobContext::new(10, "w", JsonMap::new(), None, CancellationToken::new());
         let ctx = StreamOperatorContext::new(&job, "w", None);
         let mut out = EdgeCollector::new(op.output_ports().to_vec());
-        let b = periodic_batch(8, 4, 0, 100, None, Some(vec![i64::MAX; 8]));
-        let err = op
-            .process_data("input", b, &ctx, &mut out)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("overflow"), "{err}");
+        for rows in [8, 1_024] {
+            let batch = periodic_batch(rows, 4, 0, 100, None, Some(vec![i64::MAX; rows]));
+            assert_eq!(
+                op.inspect_slab_header(&batch, &ctx).unwrap().is_some(),
+                rows == 1_024
+            );
+            assert!(!op.try_periodic_slab_batch(&batch, &ctx).await.unwrap());
+            let err = op
+                .process_data("input", batch, &ctx, &mut out)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::CalcFlowError::Operator { ref message, .. }
+                if message.contains("overflow")),
+                "{err}"
+            );
+            assert_eq!(op.live_row_count(), 0);
+            assert_eq!(op.state.accumulator_bytes, 0);
+            assert!(op.state.periodic_slab.is_none());
+            assert!(out.drain("output").is_empty());
+        }
+        let valid = periodic_batch(1_024, 4, 0, 100, None, None);
+        assert!(op.try_periodic_slab_batch(&valid, &ctx).await.unwrap());
+        assert_eq!(op.live_row_count(), 4);
     }
 
     #[tokio::test]

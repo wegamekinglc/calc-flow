@@ -2560,6 +2560,9 @@ fn cdc_date_array(values: &[Option<CellRef<'_>>]) -> Result<ArrayRef> {
             }
             Some(CellRef::Binary(bytes)) => {
                 let pg_days = i32::from_be_bytes(fixed_be(bytes, "date")?);
+                if matches!(pg_days, i32::MIN | i32::MAX) {
+                    return Err(cdc_error("decode", "infinite binary date unsupported"));
+                }
                 let unix_days = pg_days
                     .checked_add(POSTGRES_EPOCH_UNIX_DAYS)
                     .ok_or_else(|| cdc_error("decode", "binary date out of supported range"))?;
@@ -2784,6 +2787,26 @@ mod tests {
             pg_type: PgType::BOOL,
         };
         assert!(cdc_column_array(&boolean, &[Some(CellRef::Text(b"maybe"))]).is_err());
+    }
+
+    #[test]
+    fn test_cdc_date_rejects_both_infinities_in_text_and_binary() {
+        for (text, days) in [("-infinity", i32::MIN), ("infinity", i32::MAX)] {
+            assert!(cdc_date_array(&[Some(CellRef::Text(text.as_bytes()))]).is_err());
+            assert!(cdc_date_array(&[Some(CellRef::Binary(&days.to_be_bytes()))]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_cdc_binary_date_preserves_finite_postgresql_limits() {
+        // PostgreSQL accepts Julian days in [0, DATE_END_JULIAN).
+        const EPOCH_JULIAN: i32 = 2_451_545;
+        const DATE_END_JULIAN: i32 = 2_147_483_494;
+        for days in [-EPOCH_JULIAN, -1, 0, 1, DATE_END_JULIAN - 1 - EPOCH_JULIAN] {
+            let date = cdc_date_array(&[Some(CellRef::Binary(&days.to_be_bytes()))]).unwrap();
+            let date = date.as_any().downcast_ref::<Date32Array>().unwrap();
+            assert_eq!(date.value(0), days + POSTGRES_EPOCH_UNIX_DAYS);
+        }
     }
 
     #[test]

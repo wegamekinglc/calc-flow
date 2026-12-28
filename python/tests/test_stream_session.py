@@ -958,6 +958,26 @@ def _cross_features():
     )
 
 
+@pytest.mark.parametrize("lifecycle", ["batch", "session"])
+def test_cross_section_mean_and_winsorize_finite_extremes(lifecycle):
+    quotes = _quotes()
+    group = cf.exact_time(quotes["ts"])
+    x = quotes["x"]
+    expr = quotes.select(
+        "seq",
+        winsorized=cf.cs.winsorize(x, group=group, lower=0.25, upper=0.75),
+        mean=cf.cs.mean(x, group=group),
+    )
+    data = _rows((0, "a", 1, -1e308), (0, "b", 2, 1e308))
+    if lifecycle == "batch":
+        result = expr.collect({"quotes": data})
+    else:
+        with expr.session() as session:
+            result = pa.concat_tables([session.push(data), session.finish()])
+    assert result["mean"].to_pylist() == [0.0, 0.0]
+    assert result["winsorized"].to_pylist() == [-5e307, 5e307]
+
+
 def test_cross_section_session_restores_shared_group_before_watermark(tmp_path):
     expr = _cross_features()
     data = _rows((0, "b", 2, 3.0), (0, "a", 1, 1.0), (1, "a", 3, 6.0))

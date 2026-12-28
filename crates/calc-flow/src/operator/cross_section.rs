@@ -3082,8 +3082,13 @@ fn regression_running_mean(mean: f64, value: f64, count: u64) -> f64 {
         mean + difference / count as f64
     } else {
         let weight = 1.0 / count as f64;
-        mean * (1.0 - weight) + value * weight
+        weighted_average(mean, value, weight)
     }
+}
+
+// Opposite finite extremes can have an unrepresentable difference.
+fn weighted_average(left: f64, right: f64, weight: f64) -> f64 {
+    left * (1.0 - weight) + right * weight
 }
 
 #[allow(
@@ -3229,8 +3234,26 @@ fn indexed_quantile(len: usize, value: impl Fn(usize) -> f64, probability: f64) 
     let scaled = probability * (len - 1) as f64;
     let lower_index = scaled.floor() as usize;
     let upper_index = scaled.ceil() as usize;
-    let lower = value(lower_index);
-    let upper = value(upper_index);
+    interpolate_quantile(
+        value(lower_index),
+        value(upper_index),
+        scaled,
+        lower_index,
+        upper_index,
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the position is already in the Float64 quantile domain"
+)]
+fn interpolate_quantile(
+    lower: f64,
+    upper: f64,
+    scaled: f64,
+    lower_index: usize,
+    upper_index: usize,
+) -> f64 {
     if lower_index == upper_index || lower.to_bits() == upper.to_bits() {
         return lower;
     }
@@ -3239,7 +3262,14 @@ fn indexed_quantile(len: usize, value: impl Fn(usize) -> f64, probability: f64) 
         (value, _) if value == f64::NEG_INFINITY && upper == f64::INFINITY => f64::NAN,
         (value, _) if value == f64::NEG_INFINITY => f64::NEG_INFINITY,
         (_, value) if value == f64::INFINITY => f64::INFINITY,
-        _ => lower + fraction * (upper - lower),
+        _ => {
+            let delta = upper - lower;
+            if delta.is_finite() {
+                lower + fraction * delta
+            } else {
+                weighted_average(lower, upper, fraction)
+            }
+        }
     }
 }
 
@@ -3359,7 +3389,12 @@ impl StatisticAccumulator {
         }
         let count = self.count as f64;
         let delta = value - self.mean;
-        self.mean += delta / count;
+        if delta.is_finite() {
+            self.mean += delta / count;
+        } else {
+            let weight = 1.0 / count;
+            self.mean = weighted_average(self.mean, value, weight);
+        }
         if VARIANCE {
             self.m2 += delta * (value - self.mean);
         }
@@ -4076,6 +4111,30 @@ mod tests {
     mod frontier;
     mod late;
     mod optimized;
+
+    #[test]
+    fn finite_extremes_keep_means_and_type_seven_quantiles_in_range() {
+        let values = [-1e308, 1e308];
+        for pair in [values, [values[1], values[0]]] {
+            let mut accumulator = StatisticAccumulator::default();
+            for value in pair {
+                accumulator.add::<true>(value);
+            }
+            assert_eq!(accumulator.classified_mean().to_bits(), 0.0_f64.to_bits());
+            assert_eq!(
+                accumulator.classified_m2().to_bits(),
+                f64::INFINITY.to_bits()
+            );
+        }
+        assert_eq!(
+            type_seven_quantile(&values, 0.25).to_bits(),
+            (-5e307_f64).to_bits()
+        );
+        assert_eq!(
+            type_seven_quantile(&values, 0.75).to_bits(),
+            5e307_f64.to_bits()
+        );
+    }
 
     fn mean_input_record() -> RecordBatch {
         let rows = [

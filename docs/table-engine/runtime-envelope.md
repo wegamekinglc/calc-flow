@@ -807,6 +807,13 @@ opens non-ended sources with their exact cursor, opens sinks, and completes
 transactional recovery before the data gate is released. Ended sources are
 removed before connector ownership.
 
+On Unix, managed storage opens the root under a lease and syncs the root and
+its ancestors after creating the state and manifest directories. Each v4
+checkpoint also syncs the distinct parents of its object and manifest paths.
+Up to eight workers can sync the existing directory entries concurrently.
+Each group must finish successfully before the corresponding files can be
+installed. Retries repeat these checks even when the directories exist.
+
 During managed storage initialization, the state and manifest directories
 each receive a separate write, sync and removal probe. The probes can run
 concurrently on blocking workers. Each worker holds the managed root lease

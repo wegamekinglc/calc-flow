@@ -149,7 +149,11 @@ transaction. Exact incremental polling uses a unique ordered composite cursor:
 Incremental polling requires every cursor column to be `NOT NULL` and the
 cursor to cover every key of a complete, valid, non-partial, non-expression
 unique index. A nullable cursor column or a partial/expression unique index is
-rejected when the source opens.
+rejected when the source opens. A column named `sequence` is supported, even
+in a composite cursor. The connector stores its value separately from the
+batch counter. Older cursors for other column names remain readable. An older
+cursor that used `sequence` lost that column's value and cannot be restored.
+Reconcile the last delivered row with the source before restarting the job.
 
 Logical CDC requires a frozen Arrow schema, an existing publication, and an
 explicit durable slot policy:
@@ -162,6 +166,7 @@ explicit durable slot policy:
     "slot": "calc_flow_orders",
     "publication": "calc_flow_publication",
     "slot_policy": "create_with_snapshot",
+    "binary_protocol": true,
     "require_before": true,
     "columns": [
       {"name": "id", "data_type": "int64", "nullable": false},
@@ -173,6 +178,11 @@ explicit durable slot policy:
   }
 }
 ```
+
+For logical CDC, `binary_protocol` defaults to binary `pgoutput` on PostgreSQL
+14 and later. Set it to `false` to request text. Older servers always use
+text, even when the option is `true`. Both formats reject infinite dates and
+timestamps during decoding.
 
 The connection URL must select `sslmode` explicitly. `sslmode=require` and
 `sslmode=verify-full` both require certificate-chain and hostname verification,

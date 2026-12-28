@@ -250,11 +250,11 @@ impl FusedFloatGraph {
             return None;
         }
         let slices = collect_input_slices(inputs, shape)?;
-        if let Err(err) = check_output_limits(len, shape, execution) {
+        let lanes = parallel::array_lanes(len, MIN_FUSED_PARALLEL);
+        if let Err(err) = check_output_limits(len, shape, self.temp_count, lanes, execution) {
             return Some(Err(err));
         }
         let mut output = vec![0.0_f64; len];
-        let lanes = parallel::array_lanes(len, MIN_FUSED_PARALLEL);
         parallel::for_each_chunk_mut(&mut output, lanes, TILE_LEN, |chunk_start, dst_chunk| {
             self.eval_chunk(&slices, chunk_start, dst_chunk);
         });
@@ -289,13 +289,19 @@ impl FusedFloatGraph {
 fn check_output_limits(
     len: usize,
     shape: &[usize],
+    temp_count: usize,
+    lanes: usize,
     execution: &ArrayExecutionOptions,
 ) -> Result<()> {
     let bytes = len
         .checked_mul(size_of::<f64>())
         .and_then(|v| v.checked_add(size_of_val(shape)))
         .ok_or_else(|| crate::array::invalid("graph.output", "output byte count overflowed"))?;
-    execution.validate_allocation(len, bytes, 0)
+    let scratch = temp_count
+        .checked_mul(size_of::<Tile>())
+        .and_then(|per_lane| per_lane.checked_mul(lanes))
+        .ok_or_else(|| crate::array::invalid("scratch.bytes", "tile byte count overflowed"))?;
+    execution.validate_allocation(len, bytes, scratch)
 }
 
 #[derive(Clone, Copy)]

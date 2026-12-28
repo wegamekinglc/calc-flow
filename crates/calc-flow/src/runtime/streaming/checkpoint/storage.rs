@@ -13,6 +13,8 @@ use std::{
 use fs2::FileExt;
 use parking_lot::Mutex;
 
+#[cfg(unix)]
+use crate::state::v4::store::{MAX_WORKERS, run_parallel_each};
 use crate::{CalcFlowError, CancellationToken, LocalStateBackend};
 
 const STATE_CHILD: &str = "state";
@@ -77,9 +79,12 @@ struct PreparedManagedNamespace {
 
 async fn prepare_managed_namespace(requested: &Path) -> crate::Result<PreparedManagedNamespace> {
     let canonical_root = prepare_managed_root(requested).await?;
-    let lease = Arc::new(acquire_managed_root_lease(canonical_root.clone()).await?);
-    let state_root = prepare_fixed_child(&canonical_root, STATE_CHILD).await?;
-    let manifest_root = prepare_fixed_child(&canonical_root, MANIFEST_CHILD).await?;
+    let lease = Arc::new(acquire_managed_root_lease(canonical_root).await?);
+    let worker_lease = Arc::clone(&lease);
+    let (state_root, manifest_root) =
+        tokio::task::spawn_blocking(move || prepare_fixed_children(&worker_lease, File::sync_all))
+            .await
+            .map_err(|_| initialization_error())??;
     // Both workers must finish cleanup even if the other probe fails.
     let (state, manifests) = tokio::join!(
         preflight_directory(&state_root, Arc::clone(&lease)),
@@ -185,12 +190,22 @@ async fn prepare_managed_root(requested: &Path) -> crate::Result<PathBuf> {
     .map_err(|_| initialization_error())?
 }
 
-async fn prepare_fixed_child(root: &Path, child: &str) -> crate::Result<PathBuf> {
-    let root = root.to_owned();
-    let child = child.to_owned();
-    tokio::task::spawn_blocking(move || prepare_fixed_child_blocking(&root, &child))
-        .await
-        .map_err(|_| initialization_error())?
+fn prepare_fixed_children(
+    lease: &ManagedRootLease,
+    sync: impl Fn(&File) -> std::io::Result<()> + Sync,
+) -> crate::Result<(PathBuf, PathBuf)> {
+    let state = prepare_fixed_child_blocking(&lease.canonical_root, STATE_CHILD)?;
+    let manifests = prepare_fixed_child_blocking(&lease.canonical_root, MANIFEST_CHILD)?;
+    // The lease already holds the root and every ancestor. A previous open
+    // can leave any of these entries present but unsynced. The entries
+    // already exist, so only completion of the whole set must precede open.
+    #[cfg(unix)]
+    run_parallel_each(&lease.files, MAX_WORKERS, |file| {
+        sync(file).map_err(|_| initialization_error())
+    })?;
+    #[cfg(not(unix))]
+    let _ = sync;
+    Ok((state, manifests))
 }
 
 fn prepare_fixed_child_blocking(root: &Path, child: &str) -> crate::Result<PathBuf> {
@@ -419,6 +434,53 @@ fn cancelled_open() -> CalcFlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_namespace_batches_parent_syncs() {
+        let directory = tempfile::tempdir().unwrap();
+        let lease =
+            acquire_managed_root_lease_blocking(directory.path().canonicalize().unwrap()).unwrap();
+        let caller = std::thread::current().id();
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        prepare_fixed_children(&lease, |_| {
+            if std::thread::current().id() != caller {
+                dispatched.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(dispatched.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_namespace_retries_every_parent_sync_after_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("nested/root");
+        std::fs::create_dir_all(&root).unwrap();
+        let lease = acquire_managed_root_lease_blocking(root.clone()).unwrap();
+        assert_eq!(lease.files.len(), root.ancestors().count());
+        for failed in &lease.files {
+            let result = prepare_fixed_children(&lease, |file| {
+                assert!(root.join(STATE_CHILD).is_dir());
+                assert!(root.join(MANIFEST_CHILD).is_dir());
+                if std::ptr::eq(file, failed) {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+        }
+        let synced = std::sync::atomic::AtomicUsize::new(0);
+        prepare_fixed_children(&lease, |file| {
+            synced.fetch_add(1, Ordering::Relaxed);
+            file.sync_all()
+        })
+        .unwrap();
+        assert_eq!(synced.into_inner(), lease.files.len());
+    }
 
     #[test]
     fn abandoned_probe_keeps_the_root_leased_until_worker_cleanup() {

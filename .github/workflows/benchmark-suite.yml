@@ -740,6 +740,7 @@ jobs:
             TOKIO_WORKER_THREADS=4 JAX_PLATFORMS=cpu \
             target/benchmark-venv/bin/python -m pytest \
             benchmarks/test_engine_comparison.py benchmarks/test_engine_stream.py \
+            benchmarks/test_engine_cross_section.py benchmarks/test_rolling_indicator_comparison.py \
             benchmarks/test_retained_stream.py benchmarks/test_sql_operators.py \
             benchmarks/test_polars_operators.py benchmarks/test_report_operator_comparison.py -q
       - name: Verify native Array benchmark scenarios
@@ -765,7 +766,9 @@ jobs:
             scripts.test_issue406_sources \
             scripts.test_interval_acceptance
           PYTHONPATH=target/adapter-site:. JAX_PLATFORMS=cpu \
-            target/benchmark-venv/bin/python -m pytest benchmarks/test_warm_stream.py -q
+            target/benchmark-venv/bin/python -m pytest \
+            benchmarks/test_decay_warm.py benchmarks/test_warm_stream_p3.py \
+            benchmarks/test_warm_stream.py -q
           PYTHONPATH=target/adapter-site:. JAX_PLATFORMS=cpu \
             target/benchmark-venv/bin/python -m pytest \
             scripts/test_profile_warm_stream_p3.py -q
@@ -802,6 +805,8 @@ jobs:
             target/connector-tools "$GITHUB_ENV" \
             2>&1 | tee target/benchmark-results/connectors/dependencies.log
           target/benchmark-venv/bin/python -m unittest scripts.test_benchmark_connector_cleanup
+          target/benchmark-venv/bin/python -m pytest \
+            benchmarks/connectors/test_external.py benchmarks/connectors/test_batch_clickhouse.py -q
       - name: Build native connector adapters
         if: matrix.family == 'connectors'
         shell: bash

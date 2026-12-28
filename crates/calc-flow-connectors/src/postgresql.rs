@@ -33,6 +33,8 @@ use crate::options::{bool_option, required_string, u64_option};
 const PREPARED_SEGMENT_ID: &str = "prepared-rows";
 const TRANSACTION_STATEMENT_ROWS: usize = 256;
 const RETAINED_STAGED_JSON_CAP: usize = 1024 * 1024;
+// The connector's identifier grammar excludes '$'. Keep the legacy counter key.
+const ESCAPED_SEQUENCE_COLUMN: &str = "$sequence";
 
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
@@ -795,7 +797,9 @@ impl PostgresSource {
             .zip(&self.cursor_values)
             .map(|(column, value)| (column.clone(), Value::String(value.clone())))
             .collect();
-        payload.insert("sequence".into(), Value::from(self.sequence));
+        if let Some(value) = payload.insert("sequence".into(), Value::from(self.sequence)) {
+            payload.insert(ESCAPED_SEQUENCE_COLUMN.into(), value);
+        }
         Cursor::unbound(self.sequence.to_be_bytes().to_vec(), payload)
     }
 
@@ -822,12 +826,22 @@ impl PostgresSource {
             .cursor_columns
             .iter()
             .map(|column| {
-                Ok(cursor
-                    .payload()
-                    .get(column)
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| fail("open", "PostgreSQL cursor field is missing"))?
-                    .to_string())
+                let key = if column == "sequence" {
+                    ESCAPED_SEQUENCE_COLUMN
+                } else {
+                    column.as_str()
+                };
+                match cursor.payload().get(key) {
+                    Some(Value::String(value)) => Ok(value.clone()),
+                    None if key == ESCAPED_SEQUENCE_COLUMN => Err(fail(
+                        "open",
+                        "legacy PostgreSQL cursor lost the sequence column and cannot be restored",
+                    )),
+                    _ => Err(fail(
+                        "open",
+                        "PostgreSQL cursor field is missing or invalid",
+                    )),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         self.sequence = sequence;
@@ -2587,6 +2601,63 @@ mod tests {
         );
         assert_eq!(parse_pg_type("double precision"), Type::FLOAT8);
         assert_eq!(parse_pg_type("future(3)"), Type::TEXT);
+    }
+
+    #[test]
+    fn test_incremental_cursor_preserves_a_column_named_sequence() {
+        for (columns, values) in [
+            (vec!["sequence"], vec!["42"]),
+            (vec!["id", "sequence"], vec!["7", "42"]),
+        ] {
+            let mut options = source_options("incremental_query");
+            options.insert("cursor_columns".into(), serde_json::json!(columns));
+            let config = PostgresSourceConfig::from_options(&options).unwrap();
+            let mut source = PostgresSource::new(config).unwrap();
+            source.columns = columns
+                .iter()
+                .map(|name| PgColumn {
+                    name: (*name).into(),
+                    data_type: tokio_postgres::types::Type::INT8,
+                    nullable: false,
+                })
+                .collect();
+            source.validate_cursor_columns().unwrap();
+            source.cursor_values = values.iter().map(|&value| value.to_owned()).collect();
+            source.sequence = 1;
+            let cursor = source.cursor_from_values().unwrap();
+            source.cursor_values.clear();
+            source.sequence = 0;
+            source.restore_cursor(&cursor).unwrap();
+            assert_eq!(source.cursor_values, values);
+            assert_eq!(source.sequence, 1);
+            assert_eq!(cursor.order(), 1_u64.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn test_incremental_cursor_restores_legacy_values_and_rejects_lost_sequence() {
+        let mut options = source_options("incremental_query");
+        options.insert("cursor_columns".into(), serde_json::json!(["id"]));
+        let mut source =
+            PostgresSource::new(PostgresSourceConfig::from_options(&options).unwrap()).unwrap();
+        let payload = BTreeMap::from([
+            ("id".into(), Value::String("42".into())),
+            ("sequence".into(), Value::from(1)),
+        ]);
+        let cursor = Cursor::unbound(1_u64.to_be_bytes().to_vec(), payload.clone()).unwrap();
+        source.restore_cursor(&cursor).unwrap();
+        assert_eq!(source.cursor_values, ["42"]);
+        assert_eq!(source.sequence, 1);
+        assert_eq!(source.cursor_from_values().unwrap().payload(), &payload);
+        let wrong_order = Cursor::unbound(2_u64.to_be_bytes().to_vec(), payload).unwrap();
+        assert!(source.restore_cursor(&wrong_order).is_err());
+
+        source.config.cursor_columns.push("sequence".into());
+        let error = source.restore_cursor(&cursor).unwrap_err();
+        assert!(
+            error.to_string().contains("legacy PostgreSQL cursor"),
+            "{error}"
+        );
     }
 
     #[test]

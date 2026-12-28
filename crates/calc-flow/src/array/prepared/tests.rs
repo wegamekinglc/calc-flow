@@ -551,7 +551,7 @@ fn unary_float64_reuses_last_use_buffer_in_place() {
     // multiply(x, x) allocates 1 vector, add(tmp, 1.0) reuses it in-place,
     // and sqrt(tmp) reuses it in-place.
     let limit = vector_bytes + size_of::<f64>();
-    let plan = PreparedPlan::from_json(
+    let mut plan = PreparedPlan::from_json(
         r#"{
           "inputs": [{"name":"x","dtype":"float64","shape":[null]}],
           "nodes": [
@@ -565,6 +565,9 @@ fn unary_float64_reuses_last_use_buffer_in_place() {
         ArrayExecutionOptions::default().with_max_allocation_bytes(limit),
     )
     .unwrap();
+    // This test targets the step executor's in-place reuse. A fused graph
+    // instead holds intermediate tiles, tested separately below.
+    plan.fused = None;
     let limits = ArrayExecutionOptions::default();
     let one = NativeArray::from_f64(vec![1.0], vec![], None).unwrap();
     let sq = crate::array::multiply(input.view(), input.view(), &limits).unwrap();
@@ -609,16 +612,18 @@ fn fused_float64_graph_matches_stepwise_and_obeys_allocation_limits() {
       "outputs": [{"node":9,"port":0}]
     }"#;
     let vector_bytes = len * size_of::<f64>() + size_of::<usize>();
+    // Five intermediate Float64 tiles are simultaneously live on this lane.
+    let peak_bytes = vector_bytes + 5 * 256 * size_of::<f64>();
     let too_tight = PreparedPlan::from_json(
         doc,
-        ArrayExecutionOptions::default().with_max_allocation_bytes(vector_bytes - 1),
+        ArrayExecutionOptions::default().with_max_allocation_bytes(peak_bytes - 1),
     )
     .unwrap();
     assert!(too_tight.run(&[&x, &y]).is_err());
 
     let exact_fit = PreparedPlan::from_json(
         doc,
-        ArrayExecutionOptions::default().with_max_allocation_bytes(vector_bytes),
+        ArrayExecutionOptions::default().with_max_allocation_bytes(peak_bytes),
     )
     .unwrap();
     assert!(exact_fit.fused.is_some());

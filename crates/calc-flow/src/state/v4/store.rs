@@ -291,7 +291,7 @@ impl V4Store {
         manifest.validate_structure()?;
         let bytes = manifest.canonical_bytes()?;
         let directory = self.root.join("manifests");
-        std::fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        self.create_durable_directories([directory.as_path()], sync_directory)?;
         let temporary = directory.join(format!("epoch-{}.tmp", manifest.epoch));
         let committed = directory.join(format!("epoch-{}.json", manifest.epoch));
         write_and_sync(&temporary, &bytes)?;
@@ -419,20 +419,54 @@ impl V4Store {
     fn prepare_directories(&mut self, objects: &[EncodedObject]) -> Result<()> {
         #[cfg(test)]
         self.record_directory_io(DirectoryIoPhase::Prepare);
+        // Staging uses a different extension in the same directory.
+        let directories: BTreeSet<_> = objects
+            .iter()
+            .map(|object| {
+                let mut directory = self.absolute(&object.handle);
+                directory.pop();
+                directory
+            })
+            .collect();
+        self.create_durable_directories(directories.iter().map(PathBuf::as_path), sync_directory)
+    }
+
+    fn create_durable_directories<'a>(
+        &mut self,
+        directories: impl IntoIterator<Item = &'a Path>,
+        sync: impl Fn(&Path) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let parents = self.create_directories_and_collect_parents(directories)?;
+        // All directory entries have been created. Settle every worker before
+        // any state file or manifest is installed, including on failed retries.
+        let workers = if cfg!(unix) { MAX_WORKERS } else { 1 };
+        run_parallel_each(&parents, workers, |parent| {
+            sync(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+        })?;
+        self.stats.directory_creation_syncs += parents.len() as u64;
+        Ok(())
+    }
+
+    fn create_directories_and_collect_parents<'a>(
+        &self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Vec<&'a Path>> {
         let mut parents = BTreeSet::new();
-        for object in objects {
-            let committed = self.absolute(&object.handle);
-            let staging = staging_path(&committed);
-            for directory in [committed.parent(), staging.parent()].into_iter().flatten() {
-                parents.insert(directory.to_path_buf());
+        for directory in directories {
+            std::fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
+            // Include the lineage entry itself. A previous attempt may have
+            // created the path but failed before syncing one of its parents.
+            for parent in directory.ancestors().skip(1) {
+                if !parents.insert(parent) || Some(parent) == self.root.parent() {
+                    break;
+                }
             }
         }
-        for directory in parents {
-            std::fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
-        }
-        sync_directory(&self.root)?;
-        self.stats.directory_creation_syncs += 1;
-        Ok(())
+        Ok(parents.into_iter().collect())
     }
 
     async fn write_encoded_files(&mut self, objects: &[EncodedObject]) -> Result<()> {
@@ -538,7 +572,7 @@ fn run_worker_each<T: Sync>(
     }
 }
 
-fn run_parallel_each<T: Sync>(
+pub(crate) fn run_parallel_each<T: Sync>(
     items: &[T],
     max_workers: usize,
     f: impl Fn(&T) -> Result<()> + Sync,
@@ -548,13 +582,36 @@ fn run_parallel_each<T: Sync>(
     }
     let workers = items.len().min(max_workers);
     let cursor = AtomicUsize::new(0);
-    let results: Vec<Result<()>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| run_worker_each(items, &cursor, &f)))
-            .collect();
-        handles.into_iter().map(join_v4_worker).collect()
-    });
-    results.into_iter().try_for_each(|res| res)
+    let work = || run_worker_each(items, &cursor, &f);
+    std::thread::scope(|scope| {
+        run_scoped_workers(
+            workers,
+            || std::thread::Builder::new().spawn_scoped(scope, work),
+            work,
+        )
+    })
+}
+
+fn run_scoped_workers<'scope>(
+    workers: usize,
+    mut spawn: impl FnMut() -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<()>>>,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut handles = Vec::with_capacity(workers);
+    let mut result = Ok(());
+    for _ in 0..workers {
+        let Ok(handle) = spawn() else {
+            // If the OS cannot start another worker, share the same cursor on
+            // the caller thread. Always settle the workers already running.
+            result = work();
+            break;
+        };
+        handles.push(handle);
+    }
+    for handle in handles {
+        result = result.and(join_v4_worker(handle));
+    }
+    result
 }
 
 fn run_worker_map<T: Sync, R>(
@@ -726,6 +783,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checkpoint_worker_limit_falls_back_and_joins_started_workers() {
+        for available in [0, 1] {
+            let mut attempts = 0;
+            let mut took_over = false;
+            let result = std::thread::scope(|scope| {
+                super::run_scoped_workers(
+                    4,
+                    || {
+                        attempts += 1;
+                        if attempts > available {
+                            return Err(std::io::ErrorKind::WouldBlock.into());
+                        }
+                        Ok(scope.spawn(|| Err(super::format_error("worker failed".into()))))
+                    },
+                    || {
+                        took_over = true;
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(attempts, available + 1);
+            assert!(took_over);
+            assert_eq!(result.is_err(), available != 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_batches_parent_syncs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("lineage");
+        let leaf = root.join("epochs/1/op/opaque/id/1");
+        let mut store = V4Store::new(&root);
+        let caller = std::thread::current().id();
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        store
+            .create_durable_directories([leaf.as_path()], |_| {
+                if std::thread::current().id() != caller {
+                    dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(dispatched.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn directory_sync_failure_retries_the_full_chain_for_each_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        for child in [
+            "manifests",
+            "epochs/1/op/opaque/id/1",
+            "epochs/2/op/opaque/id/2",
+        ] {
+            let leaf = root.join(child);
+            let expected: Vec<_> = leaf
+                .ancestors()
+                .skip(1)
+                .take_while(|path| path.starts_with(dir.path()))
+                .collect();
+            for failed in &expected {
+                let result = store.create_durable_directories([leaf.as_path()], |path| {
+                    if path == *failed {
+                        Err(super::io_error(
+                            path,
+                            std::io::Error::other("injected failure"),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(result.is_err());
+            }
+            let synced = std::sync::Mutex::new(Vec::new());
+            store
+                .create_durable_directories([leaf.as_path()], |path| {
+                    synced.lock().unwrap().push(path.to_owned());
+                    super::sync_directory(path)
+                })
+                .unwrap();
+            let mut actual = synced.into_inner().unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected.into_iter().rev().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn manifest_only_checkpoint_syncs_both_new_parent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(dir.path().join("lineage"));
+        let manifest = super::V4Manifest::from_bytes(include_bytes!(
+            "../../../tests/fixtures/checkpoint-v4/manifest-v4.json"
+        ))
+        .unwrap();
+        store.publish_manifest(&manifest).unwrap();
+        assert_eq!(store.stats().directory_creation_syncs, 2);
+        assert_eq!(store.stats().manifest_root_syncs, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn installed_manifest_with_failed_parent_sync_requires_recovery() {
@@ -870,7 +1029,7 @@ mod tests {
         );
         assert_eq!(
             store.stats().directory_creation_syncs,
-            before.directory_creation_syncs + 1
+            before.directory_creation_syncs * 2
         );
         assert_eq!(store.stats().file_syncs, before.file_syncs + 1);
         assert_eq!(
@@ -962,7 +1121,8 @@ mod tests {
             .persist_epoch_batch(vec![native, opaque], 1, 1)
             .await
             .unwrap();
-        assert_eq!(store.stats().directory_creation_syncs, 1);
+        // Four shared parents through the epoch directory, then three per owner.
+        assert_eq!(store.stats().directory_creation_syncs, 10);
         assert_eq!(store.stats().content_hashes, 1);
         assert_eq!(store.stats().opaque_blocks, 1);
         assert_eq!(store.stats().file_syncs, 2);

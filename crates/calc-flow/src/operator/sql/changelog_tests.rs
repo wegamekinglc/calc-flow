@@ -627,9 +627,29 @@ async fn test_changelog_restore_has_no_bootstrap_and_diffs_from_committed_state(
 }
 
 #[tokio::test]
+async fn test_changelog_projects_reordered_and_computed_group_columns() {
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "changes", None);
+    let data = input(&[Some("a"), Some("a")], &[Some(1), Some(1)]);
+    for (key, expected) in [("value", 1), ("value + 1", 2)] {
+        let mut operator = changelog(&format!(
+            "SELECT SUM(value) AS total, {key} AS k, key AS label FROM events GROUP BY {key}, key"
+        ));
+        let actual = process(&mut operator, data.clone(), &context).await;
+        assert_eq!(
+            actual,
+            [vec![int(2), int(expected), text("a"), text("upsert")]]
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_changelog_rejects_non_compact_and_invalid_visible_shapes() {
     for query in [
         "SELECT SUM(value) AS total FROM events GROUP BY key",
+        "SELECT key, key AS k, SUM(value) AS total FROM events GROUP BY key",
+        "SELECT CAST(value AS VARCHAR) AS k, SUM(value) AS total FROM events GROUP BY value",
+        "SELECT CAST(value AS BIGINT) AS k, SUM(value) AS total FROM events GROUP BY value",
         "SELECT key, SUM(value) AS total FROM events GROUP BY key ORDER BY key",
         "SELECT key, SUM(value) AS total FROM events GROUP BY key LIMIT 1",
         "SELECT key AS _cf_op, SUM(value) AS total FROM events GROUP BY key",

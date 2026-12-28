@@ -58,6 +58,8 @@ impl RunOutputContext<'_> {
     }
 }
 
+pub(super) type GatherWave = smallvec::SmallVec<[(usize, Range<usize>, u64); 8]>;
+
 pub(super) struct PlannedOutput {
     pub(super) pieces: Arc<[Prepared]>,
     ranges: Vec<ChunkRanges>,
@@ -102,14 +104,15 @@ impl PlannedOutput {
         &self,
         state: &RunState,
         layout: &RunOutputContext<'_>,
+        total_rows: usize,
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
         if state.finite_parallel_workers >= 2 || super::stream_parallel::has_stream_pool(context) {
-            let jobs = self.collect_parallel_jobs();
-            let total_rows: usize = jobs.iter().map(|(_, range, _)| range.len()).sum();
-            let stream_lanes =
-                super::stream_parallel::stream_lanes(context, jobs.len(), total_rows);
+            context.check_cancelled()?;
+            let chunks = usize::try_from(self.next_output - self.metadata.sequence())
+                .map_err(|_| run_error("planned Join chunk count overflowed"))?;
+            let stream_lanes = super::stream_parallel::stream_lanes(context, chunks, total_rows);
             if stream_lanes >= 2 {
                 let target = super::stream_parallel::PlannedEmitTarget {
                     pieces: &self.pieces,
@@ -119,7 +122,7 @@ impl PlannedOutput {
                 return Box::pin(super::stream_parallel::emit_planned_stream_parallel(
                     state,
                     target,
-                    &jobs,
+                    self.parallel_waves(stream_lanes),
                     stream_lanes,
                     context,
                     output,
@@ -127,11 +130,10 @@ impl PlannedOutput {
                 .await;
             }
             if state.finite_parallel_workers >= 2
-                && jobs.len() >= 2
+                && chunks >= 2
                 && total_rows >= super::finite_parallel::MIN_PARALLEL_ROWS
             {
-                return Box::pin(self.emit_jobs_parallel(state, layout, context, output, &jobs))
-                    .await;
+                return Box::pin(self.emit_jobs_parallel(state, layout, context, output)).await;
             }
         }
         self.emit_ranges_serial(state, layout, context, output)
@@ -174,17 +176,19 @@ impl PlannedOutput {
         Ok(())
     }
 
-    fn collect_parallel_jobs(&self) -> Vec<(usize, Range<usize>, u64)> {
-        let total: usize = self.ranges.iter().map(ChunkRanges::len).sum();
-        let mut jobs = Vec::with_capacity(total);
-        let mut sequence = self.metadata.sequence();
-        for (piece_idx, ranges) in self.ranges.iter().enumerate() {
-            for range in ranges.iter() {
-                jobs.push((piece_idx, range, sequence));
-                sequence += 1;
-            }
-        }
-        jobs
+    fn parallel_waves(&self, lanes: usize) -> impl Iterator<Item = GatherWave> {
+        let ranges = self
+            .ranges
+            .iter()
+            .enumerate()
+            .flat_map(|(piece, ranges)| ranges.iter().map(move |range| (piece, range)));
+        let mut jobs = ranges
+            .zip(self.metadata.sequence()..self.next_output)
+            .map(|((piece, range), sequence)| (piece, range, sequence));
+        std::iter::from_fn(move || {
+            let wave: GatherWave = jobs.by_ref().take(lanes).collect();
+            (!wave.is_empty()).then_some(wave)
+        })
     }
 
     fn gather_wave(
@@ -232,12 +236,10 @@ impl PlannedOutput {
         layout: &RunOutputContext<'_>,
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
-        jobs: &[(usize, Range<usize>, u64)],
     ) -> Result<()> {
-        let wave_size = state.finite_parallel_workers;
-        for wave in jobs.chunks(wave_size) {
+        for wave in self.parallel_waves(state.finite_parallel_workers) {
             context.check_cancelled()?;
-            let batches = self.gather_wave(state, layout, wave)?;
+            let batches = self.gather_wave(state, layout, &wave)?;
             for batch in batches {
                 context.check_cancelled()?;
                 output.emit("output", batch).await?;
@@ -408,7 +410,8 @@ impl PreparedRuns {
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
         if let Some(plan) = &self.planned {
-            plan.emit_ranges(state, &layout, context, output).await?;
+            plan.emit_ranges(state, &layout, self.matched_rows(), context, output)
+                .await?;
             self.planned = None;
             return Ok(());
         }
