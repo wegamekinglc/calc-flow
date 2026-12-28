@@ -812,6 +812,76 @@ mod checkpoint_cut_tests {
     }
 
     #[tokio::test]
+    async fn queued_submit_charges_the_drained_receipt_across_sources() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[source("left"), source("right")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let budget = EdgeBudget {
+            max_rows: 4,
+            max_bytes: 1 << 20,
+        };
+        let (left_sender, mut left_receiver) = edge_channel("left", budget).unwrap();
+        let (right_sender, mut right_receiver) = edge_channel("right", budget).unwrap();
+        let coord = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([
+                ("left".into(), vec![left_sender]),
+                ("right".into(), vec![right_sender]),
+            ]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let one = batch(0);
+        let four = Batch::table(
+            vec![
+                RecordBatch::try_from_iter(vec![(
+                    "value",
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as _,
+                )])
+                .unwrap(),
+            ],
+            BatchMetadata::new("left", 1, BTreeMap::new()).unwrap(),
+        )
+        .unwrap();
+        let calculate = |b: &Batch| {
+            super::EnvelopeCost::of_message(&crate::StreamMessage::data(b.clone())).unwrap()
+        };
+        let cost_one = calculate(&one);
+        let cost_four = calculate(&four);
+
+        let active_drive = coord.0.drive_serial.lock().await;
+        let mut first =
+            Box::pin(coord.submit_data_with_cost(binding("left"), one.clone(), cost_one, exact(1)));
+        let mut waiting =
+            Box::pin(coord.submit_data_with_cost(binding("right"), one, cost_one, exact(1)));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(active_drive);
+        first.await.unwrap();
+        for receiver in [&mut left_receiver, &mut right_receiver] {
+            let message = receiver.recv().await.unwrap().unwrap();
+            assert_eq!(message.as_data().unwrap().num_rows(), 1);
+        }
+        let mut next =
+            Box::pin(coord.submit_data_with_cost(binding("left"), four, cost_four, exact(2)));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        waiting.await.unwrap();
+        next.await.unwrap();
+        let metrics = left_receiver.metrics();
+        assert_eq!(metrics.charged_rows, cost_four.rows());
+        assert_eq!(metrics.charged_bytes, cost_four.bytes());
+        let message = left_receiver.recv().await.unwrap().unwrap();
+        assert_eq!(message.as_data().unwrap().num_rows(), 4);
+        assert_eq!(left_receiver.metrics().charged_rows, 0);
+        assert_eq!(left_receiver.metrics().charged_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn backpressured_submit_publishes_queued_admission_before_drain() {
         let prepared = Arc::new(
             prepare_stream_job(
@@ -1081,6 +1151,7 @@ pub(crate) struct CommittedRawInput {
 }
 
 pub(crate) struct RawCommitReceipt {
+    sequence: ReceiptSequence,
     settled: oneshot::Receiver<Result<CommittedRawInput>>,
     unsettled_after_accept: usize,
 }
@@ -1408,6 +1479,7 @@ fn commit_accepted_envelope_after_attempt(
         .next_inbox_sequence
         .allocate()
         .expect("the inbox successor was probed");
+    let sequence = identity.receipt_sequence;
     binding_state.accepted.push_back(RawIngressEnvelope {
         identity,
         event: Some(event),
@@ -1415,6 +1487,7 @@ fn commit_accepted_envelope_after_attempt(
     });
     state.unsettled_receipts += 1;
     RawCommitReceipt {
+        sequence,
         settled,
         unsettled_after_accept: state.unsettled_receipts,
     }
@@ -4423,8 +4496,11 @@ impl LiveProgressCoordinator {
         let _drive = self.acquire_drive_serial_observing_queue().await;
         // One snapshot includes this receipt unless an earlier turn settled it.
         // Timers that become due during dispatch can run in a later turn.
-        self.drive_once_with_cost(data_cost, &self.0.cancellation)
-            .await?;
+        self.drive_once_with_cost(
+            data_cost.map(|cost| (receipt.sequence, cost)),
+            &self.0.cancellation,
+        )
+        .await?;
         let settlement = receipt.wait_settled().await;
         self.0
             .status
@@ -4684,7 +4760,7 @@ impl LiveProgressCoordinator {
 
     async fn drive_once_with_cost(
         &self,
-        data_cost: Option<EnvelopeCost>,
+        submitted: Option<(ReceiptSequence, EnvelopeCost)>,
         cancellation: &crate::CancellationToken,
     ) -> Result<()> {
         let (drain, should_wake) = {
@@ -4700,9 +4776,13 @@ impl LiveProgressCoordinator {
             self.notify_wake();
         }
         let drain = drain?;
-        let data_cost = (drain.committed_inputs.len() == 1)
-            .then_some(data_cost)
-            .flatten();
+        // An earlier lock holder may already have drained this submitter's batch.
+        let data_cost = submitted.and_then(|(sequence, cost)| {
+            let [input] = drain.committed_inputs.as_slice() else {
+                return None;
+            };
+            (input.accepted_identity.receipt_sequence == sequence).then_some(cost)
+        });
         self.dispatch_with_cost(drain.emissions, data_cost, cancellation)
             .await
     }

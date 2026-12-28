@@ -291,7 +291,7 @@ impl V4Store {
         manifest.validate_structure()?;
         let bytes = manifest.canonical_bytes()?;
         let directory = self.root.join("manifests");
-        std::fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        self.create_durable_directories([directory.as_path()], sync_directory)?;
         let temporary = directory.join(format!("epoch-{}.tmp", manifest.epoch));
         let committed = directory.join(format!("epoch-{}.json", manifest.epoch));
         write_and_sync(&temporary, &bytes)?;
@@ -419,19 +419,43 @@ impl V4Store {
     fn prepare_directories(&mut self, objects: &[EncodedObject]) -> Result<()> {
         #[cfg(test)]
         self.record_directory_io(DirectoryIoPhase::Prepare);
+        // Staging uses a different extension in the same directory.
+        let directories: BTreeSet<_> = objects
+            .iter()
+            .map(|object| {
+                let mut directory = self.absolute(&object.handle);
+                directory.pop();
+                directory
+            })
+            .collect();
+        self.create_durable_directories(directories.iter().map(PathBuf::as_path), sync_directory)
+    }
+
+    fn create_durable_directories<'a>(
+        &mut self,
+        directories: impl IntoIterator<Item = &'a Path>,
+        mut sync: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
         let mut parents = BTreeSet::new();
-        for object in objects {
-            let committed = self.absolute(&object.handle);
-            let staging = staging_path(&committed);
-            for directory in [committed.parent(), staging.parent()].into_iter().flatten() {
-                parents.insert(directory.to_path_buf());
+        for directory in directories {
+            std::fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
+            // Include the lineage entry itself. A previous attempt may have
+            // created the path but failed before syncing one of its parents.
+            for parent in directory.ancestors().skip(1) {
+                if !parents.insert(parent) || Some(parent) == self.root.parent() {
+                    break;
+                }
             }
         }
-        for directory in parents {
-            std::fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        for parent in parents.into_iter().rev() {
+            let path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            sync(path)?;
+            self.stats.directory_creation_syncs += 1;
         }
-        sync_directory(&self.root)?;
-        self.stats.directory_creation_syncs += 1;
         Ok(())
     }
 
@@ -726,6 +750,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn directory_sync_failure_retries_the_full_chain_for_each_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        for child in [
+            "manifests",
+            "epochs/1/op/opaque/id/1",
+            "epochs/2/op/opaque/id/2",
+        ] {
+            let leaf = root.join(child);
+            let expected: Vec<_> = leaf
+                .ancestors()
+                .skip(1)
+                .take_while(|path| path.starts_with(dir.path()))
+                .collect();
+            for (index, failed) in expected.iter().enumerate() {
+                let mut paths = Vec::new();
+                let result = store.create_durable_directories([leaf.as_path()], |path| {
+                    paths.push(path.to_owned());
+                    if path == *failed {
+                        Err(super::io_error(
+                            path,
+                            std::io::Error::other("injected failure"),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(result.is_err());
+                assert_eq!(paths, expected[..=index]);
+            }
+            store
+                .create_durable_directories([leaf.as_path()], super::sync_directory)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_only_checkpoint_syncs_both_new_parent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(dir.path().join("lineage"));
+        let manifest = super::V4Manifest::from_bytes(include_bytes!(
+            "../../../tests/fixtures/checkpoint-v4/manifest-v4.json"
+        ))
+        .unwrap();
+        store.publish_manifest(&manifest).unwrap();
+        assert_eq!(store.stats().directory_creation_syncs, 2);
+        assert_eq!(store.stats().manifest_root_syncs, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn installed_manifest_with_failed_parent_sync_requires_recovery() {
@@ -870,7 +945,7 @@ mod tests {
         );
         assert_eq!(
             store.stats().directory_creation_syncs,
-            before.directory_creation_syncs + 1
+            before.directory_creation_syncs * 2
         );
         assert_eq!(store.stats().file_syncs, before.file_syncs + 1);
         assert_eq!(
@@ -962,7 +1037,8 @@ mod tests {
             .persist_epoch_batch(vec![native, opaque], 1, 1)
             .await
             .unwrap();
-        assert_eq!(store.stats().directory_creation_syncs, 1);
+        // Four shared parents through the epoch directory, then three per owner.
+        assert_eq!(store.stats().directory_creation_syncs, 10);
         assert_eq!(store.stats().content_hashes, 1);
         assert_eq!(store.stats().opaque_blocks, 1);
         assert_eq!(store.stats().file_syncs, 2);

@@ -672,8 +672,6 @@ pub(super) async fn persist_epoch(
     previous_opaque: &OpaqueHandleMap,
     cancellation: &crate::CancellationToken,
 ) -> Result<(PublishedEpochSizes, OpaqueHandleMap)> {
-    #[cfg(not(test))]
-    let _ = cancellation;
     let mut store = V4Store::new(store_root(checkpoint));
     let mut batch = EpochEncodedBatch::default();
     let mut opaque_ctx = EpochOpaqueContext::new(previous_opaque);
@@ -687,7 +685,8 @@ pub(super) async fn persist_epoch(
     store
         .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
         .await?;
-    let sizes = publish_manifest_durable(checkpoint, store, manifest, cancellation).await?;
+    let sizes =
+        publish_manifest_durable(checkpoint, store, manifest, job.job_id(), cancellation).await?;
     publish_rolling_pages(rolling_pages);
     Ok((sizes, opaque_ctx.next))
 }
@@ -696,8 +695,16 @@ async fn spawn_manifest_publication(
     pipeline_name: &str,
     mut store: V4Store,
     manifest: V4Manifest,
+    job_id: u64,
+    cancellation: crate::CancellationToken,
 ) -> Result<PublishedEpochSizes> {
     tokio::task::spawn_blocking(move || -> Result<PublishedEpochSizes> {
+        // State writes have settled. Also observe cancellations while this worker was queued.
+        if cancellation.is_cancelled() {
+            return Err(CalcFlowError::Cancelled {
+                run_id: job_id.to_string(),
+            });
+        }
         store.publish_manifest(&manifest)?;
         Ok(PublishedEpochSizes {
             state_bytes: store.stats().object_bytes_written,
@@ -715,14 +722,19 @@ async fn publish_manifest_durable(
     checkpoint: &OpenedCheckpointRuntime,
     #[cfg_attr(not(all(test, unix)), allow(unused_mut))] mut store: V4Store,
     manifest: V4Manifest,
+    job_id: u64,
     cancellation: &crate::CancellationToken,
 ) -> Result<PublishedEpochSizes> {
-    #[cfg(not(test))]
-    let _ = cancellation;
     #[cfg(all(test, unix))]
     let real_parent_sync_failure = arm_parent_sync_fault(checkpoint, &mut store);
-    let publication =
-        spawn_manifest_publication(&checkpoint.identity.pipeline_name, store, manifest).await;
+    let publication = spawn_manifest_publication(
+        &checkpoint.identity.pipeline_name,
+        store,
+        manifest,
+        job_id,
+        cancellation.clone(),
+    )
+    .await;
     #[cfg(all(test, unix))]
     record_parent_sync_fault(
         checkpoint,
@@ -1440,6 +1452,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_after_state_io_prevents_manifest_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let lineage = dir.path().join("lineage");
+        let mut store = V4Store::new(&lineage);
+        let encoded = store
+            .write_opaque(
+                1,
+                vec![OpaqueObject {
+                    owner: "op".into(),
+                    object_id: "base".into(),
+                    generation: 1,
+                    sha256: hex::encode(Sha256::digest(b"state")),
+                    bytes: b"state".to_vec().into(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(store.object_exists(&encoded[0].handle));
+        let cancel = crate::CancellationToken::new();
+        cancel.cancel();
+        let manifest = test_manifest(1, BTreeMap::new(), BTreeMap::new());
+        let result = spawn_manifest_publication("carry", store, manifest, 963, cancel).await;
+        assert!(matches!(result, Err(CalcFlowError::Cancelled { .. })));
+        assert!(!lineage.join("manifests/epoch-1.json").exists());
+    }
+
+    #[tokio::test]
     async fn carry_forward_batched_persist_and_retention_preserve_operator_and_sink_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let manifest_root = dir.path().join("manifests");
@@ -1469,7 +1508,8 @@ mod tests {
             &OpaqueHandleMap::new(),
         )
         .await;
-        assert_eq!(store1.stats().directory_creation_syncs, 1);
+        // Four shared state parents and three per owner, plus two for the manifest.
+        assert_eq!(store1.stats().directory_creation_syncs, 4 + 3 * 3 + 2);
         assert_eq!(store1.stats().opaque_blocks, 3);
 
         let seeded = seed_previous_opaque(Some(&m1));
@@ -1488,7 +1528,7 @@ mod tests {
                 .await;
         assert_eq!(store2.stats().carried_objects, 2);
         assert_eq!(store2.stats().opaque_blocks, 1);
-        assert_eq!(store2.stats().directory_creation_syncs, 1);
+        assert_eq!(store2.stats().directory_creation_syncs, 4 + 3 + 2);
 
         let removed = super::super::checkpoint_v4_retention::retain_root(&manifest_root, 1)
             .await

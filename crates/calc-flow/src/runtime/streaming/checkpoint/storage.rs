@@ -77,9 +77,12 @@ struct PreparedManagedNamespace {
 
 async fn prepare_managed_namespace(requested: &Path) -> crate::Result<PreparedManagedNamespace> {
     let canonical_root = prepare_managed_root(requested).await?;
-    let lease = Arc::new(acquire_managed_root_lease(canonical_root.clone()).await?);
-    let state_root = prepare_fixed_child(&canonical_root, STATE_CHILD).await?;
-    let manifest_root = prepare_fixed_child(&canonical_root, MANIFEST_CHILD).await?;
+    let lease = Arc::new(acquire_managed_root_lease(canonical_root).await?);
+    let worker_lease = Arc::clone(&lease);
+    let (state_root, manifest_root) =
+        tokio::task::spawn_blocking(move || prepare_fixed_children(&worker_lease, File::sync_all))
+            .await
+            .map_err(|_| initialization_error())??;
     // Both workers must finish cleanup even if the other probe fails.
     let (state, manifests) = tokio::join!(
         preflight_directory(&state_root, Arc::clone(&lease)),
@@ -185,12 +188,25 @@ async fn prepare_managed_root(requested: &Path) -> crate::Result<PathBuf> {
     .map_err(|_| initialization_error())?
 }
 
-async fn prepare_fixed_child(root: &Path, child: &str) -> crate::Result<PathBuf> {
-    let root = root.to_owned();
-    let child = child.to_owned();
-    tokio::task::spawn_blocking(move || prepare_fixed_child_blocking(&root, &child))
-        .await
-        .map_err(|_| initialization_error())?
+fn prepare_fixed_children(
+    lease: &ManagedRootLease,
+    sync: impl FnMut(&File) -> std::io::Result<()>,
+) -> crate::Result<(PathBuf, PathBuf)> {
+    let state = prepare_fixed_child_blocking(&lease.canonical_root, STATE_CHILD)?;
+    let manifests = prepare_fixed_child_blocking(&lease.canonical_root, MANIFEST_CHILD)?;
+    // The lease already holds the root and every ancestor. A previous open
+    // can leave any of these entries present but unsynced. Confirm them once
+    // at open, bottom up, including the two fixed children.
+    #[cfg(unix)]
+    lease
+        .files
+        .iter()
+        .rev()
+        .try_for_each(sync)
+        .map_err(|_| initialization_error())?;
+    #[cfg(not(unix))]
+    let _ = sync;
+    Ok((state, manifests))
 }
 
 fn prepare_fixed_child_blocking(root: &Path, child: &str) -> crate::Result<PathBuf> {
@@ -419,6 +435,38 @@ fn cancelled_open() -> CalcFlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_namespace_retries_every_parent_sync_after_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("nested/root");
+        std::fs::create_dir_all(&root).unwrap();
+        let lease = acquire_managed_root_lease_blocking(root.clone()).unwrap();
+        let expected = root.ancestors().count();
+        for fail_at in 0..expected {
+            let mut attempted = 0;
+            let result = prepare_fixed_children(&lease, |_| {
+                assert!(root.join(STATE_CHILD).is_dir());
+                assert!(root.join(MANIFEST_CHILD).is_dir());
+                attempted += 1;
+                if attempted == fail_at + 1 {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(attempted, fail_at + 1);
+        }
+        let mut synced = 0;
+        prepare_fixed_children(&lease, |file| {
+            synced += 1;
+            file.sync_all()
+        })
+        .unwrap();
+        assert_eq!(synced, expected);
+    }
 
     #[test]
     fn abandoned_probe_keeps_the_root_leased_until_worker_cleanup() {

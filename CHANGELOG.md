@@ -9,6 +9,17 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-28 — Preserve integer arithmetic and Arrow dictionary nulls in
+  native projections and counts. Fix changelog group projection checks and
+  finite extreme values in cross-section means and winsorization. Account
+  for temporary memory in fused arrays and grouped sums, and bound join
+  delivery metadata by the active work.
+- 2026-12-28 — Charge concurrent source batches to the correct queue
+  entries. Honor cancellation before publishing a checkpoint and sync
+  parent directories for new state paths. Correct ClickHouse insert
+  deduplication and response handling, PostgreSQL incremental cursors
+  named `sequence`, and binary CDC dates at infinity.
+
 - 2026-12-27 — Fix unnecessary fallback when a chain of batch expressions
   projects slices of large fixed-width Arrow arrays. Eligible native `Float64`
   projections can now share arithmetic and output buffers across columns.
