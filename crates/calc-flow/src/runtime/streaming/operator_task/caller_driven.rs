@@ -121,7 +121,7 @@ impl CallerDrivenOperator {
 
     fn dispatch_sync_inner(
         &mut self,
-        ingress: usize,
+        ingress_index: usize,
         message: StreamMessage,
     ) -> Result<Option<Batch>> {
         let Self {
@@ -131,9 +131,9 @@ impl CallerDrivenOperator {
             ingress_names,
             ..
         } = self;
-        let ingress = ingress_names[ingress].as_str();
+        let ingress = ingress_names[ingress_index].as_str();
         match message.kind() {
-            StreamMessageKind::Data => sync_data(inputs, progress, ingress, message),
+            StreamMessageKind::Data => sync_data(inputs, progress, ingress_index, ingress, message),
             StreamMessageKind::Watermark => sync_progress(
                 inputs,
                 progress,
@@ -262,11 +262,12 @@ pub(in crate::runtime::streaming) fn drain_in_order_sync(
 fn sync_data(
     inputs: &mut OperatorTaskInputs,
     progress: &mut OperatorInputProgress,
+    ingress_index: usize,
     ingress: &str,
     message: StreamMessage,
 ) -> Result<Option<Batch>> {
     let watermark = control::evaluate_data(progress, ingress)?;
-    sync_adapter::data_session(inputs, &message, watermark)?;
+    sync_adapter::data_session(inputs, ingress_index, &message, watermark)?;
     Ok(message.into_data())
 }
 

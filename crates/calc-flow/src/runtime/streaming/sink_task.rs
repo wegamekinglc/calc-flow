@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     EdgeReceiver, EnvelopeCost, StreamMessage, StreamMessageKind,
+    channel::TryRecvOutcome,
     context::{StreamTaskContext, wait_for_task_gate},
     failure::panic_message,
     job::ValidatedOrdinarySink,
@@ -516,14 +517,22 @@ async fn next_sink_step(inputs: &mut SinkTaskInputs, task_id: TaskId) -> SinkLoo
 }
 
 async fn receive_sink_message(inputs: &mut SinkTaskInputs) -> Result<Option<StreamMessage>> {
-    let received = tokio::select! {
-        biased;
-        () = inputs.context.job().cancellation().cancelled() => return Ok(None),
-        result = inputs.input.recv() => result,
-    }?;
+    let cancellation = inputs.context.job().cancellation();
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    let received = match inputs.input.try_recv_nonblocking()? {
+        TryRecvOutcome::Message(message) => Some(message),
+        TryRecvOutcome::Closed => None,
+        TryRecvOutcome::Empty => tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(None),
+            result = inputs.input.recv() => result?,
+        },
+    };
     match received {
         Some(message) => Ok(Some(message)),
-        None if inputs.context.job().cancellation().is_cancelled() => Ok(None),
+        None if cancellation.is_cancelled() => Ok(None),
         None => Err(CalcFlowError::EdgeClosed {
             edge: inputs.input.edge().into(),
         }),

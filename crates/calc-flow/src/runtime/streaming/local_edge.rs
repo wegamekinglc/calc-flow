@@ -13,7 +13,8 @@ use parking_lot::Mutex;
 
 use super::{
     ChannelMetrics, EdgeReceiver, EdgeSender, EnvelopeCost, StreamMessage,
-    edge_queue::{Dequeue, EdgeQueueCore, reject_oversize},
+    channel::{TryRecvOutcome, TrySendOutcome},
+    edge_queue::{DequeueOutcome, EdgeQueueCore, reject_oversize},
     metrics::{EdgeMetricsHandle, EdgeTraffic, MetricsRecorder},
 };
 use crate::{
@@ -49,30 +50,68 @@ pub(super) fn local_edge(
 }
 
 impl LocalEdgeSender {
+    pub(crate) fn try_send_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+    ) -> Result<TrySendOutcome> {
+        self.0.core.validate_cost(&cost)?;
+        let mut slot = Some(message);
+        let outcome = self
+            .0
+            .core
+            .try_enqueue_inner(&mut slot, cost, &mut None, &mut None, false, false)?;
+        if outcome.admitted {
+            if outcome.wake_consumer {
+                self.0.consumer.wake();
+            }
+            return Ok(TrySendOutcome::Sent);
+        }
+        Ok(TrySendOutcome::Full(slot.expect(
+            "unadmitted non-blocking local send keeps its message",
+        )))
+    }
+
     async fn send_observed_with_cost(
         &mut self,
         message: StreamMessage,
         cost: EnvelopeCost,
         observation: Option<&RollingMetricsRecorder>,
     ) -> Result<()> {
-        self.0.core.validate_cost(&cost)?;
+        let message = match self.try_send_with_cost(message, cost)? {
+            TrySendOutcome::Sent => return Ok(()),
+            TrySendOutcome::Full(message) => message,
+        };
+        self.send_slow_with_cost(message, cost, observation).await
+    }
+
+    async fn send_slow_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+        observation: Option<&RollingMetricsRecorder>,
+    ) -> Result<()> {
         let mut message = Some(message);
         let mut blocked_since = None;
         let mut metrics_blocked_since = None;
         let mut wait = None;
         poll_fn(|context| {
             self.0.producer.register(context.waker());
-            match self.0.core.try_enqueue(
+            match self.0.core.try_enqueue_inner(
                 &mut message,
                 cost,
                 &mut blocked_since,
                 &mut metrics_blocked_since,
+                true,
+                true,
             ) {
-                Ok(true) => {
-                    self.0.consumer.wake();
+                Ok(outcome) if outcome.admitted => {
+                    if outcome.wake_consumer {
+                        self.0.consumer.wake();
+                    }
                     Poll::Ready(Ok(()))
                 }
-                Ok(false) => {
+                Ok(_) => {
                     if wait.is_none() {
                         wait = observation.map(|recorder| recorder.stage(RollingStage::SendWait));
                     }
@@ -86,16 +125,46 @@ impl LocalEdgeSender {
 }
 
 impl LocalEdgeReceiver {
+    pub(crate) fn try_recv_nonblocking(&mut self) -> Result<TryRecvOutcome> {
+        match self.0.core.try_dequeue_inner(false)? {
+            DequeueOutcome::Message {
+                message,
+                wake_producer,
+            } => {
+                if wake_producer {
+                    self.0.producer.wake();
+                }
+                Ok(TryRecvOutcome::Message(message))
+            }
+            DequeueOutcome::Empty => Ok(TryRecvOutcome::Empty),
+            DequeueOutcome::Closed => Ok(TryRecvOutcome::Closed),
+        }
+    }
+
     async fn recv(&mut self) -> Result<Option<StreamMessage>> {
+        match self.try_recv_nonblocking()? {
+            TryRecvOutcome::Message(message) => return Ok(Some(message)),
+            TryRecvOutcome::Closed => return Ok(None),
+            TryRecvOutcome::Empty => {}
+        }
+        self.recv_slow().await
+    }
+
+    async fn recv_slow(&mut self) -> Result<Option<StreamMessage>> {
         poll_fn(|context| {
             self.0.consumer.register(context.waker());
-            match self.0.core.try_dequeue() {
-                Ok(Dequeue::Message(message)) => {
-                    self.0.producer.wake();
+            match self.0.core.try_dequeue_inner(true) {
+                Ok(DequeueOutcome::Message {
+                    message,
+                    wake_producer,
+                }) => {
+                    if wake_producer {
+                        self.0.producer.wake();
+                    }
                     Poll::Ready(Ok(Some(message)))
                 }
-                Ok(Dequeue::Closed) => Poll::Ready(Ok(None)),
-                Ok(Dequeue::Empty) => Poll::Pending,
+                Ok(DequeueOutcome::Closed) => Poll::Ready(Ok(None)),
+                Ok(DequeueOutcome::Empty) => Poll::Pending,
                 Err(error) => Poll::Ready(Err(error)),
             }
         })
@@ -364,18 +433,30 @@ impl OperatorEdgeSender {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn send(&mut self, message: StreamMessage) -> Result<()> {
-        self.send_observed(message, None).await
+        let cost = EnvelopeCost::of_message(&message)?;
+        self.send_observed_with_cost(message, cost, None).await
     }
 
-    pub(crate) async fn send_observed(
+    pub(crate) fn try_send_with_cost(
         &mut self,
         message: StreamMessage,
-        observation: Option<&RollingMetricsRecorder>,
-    ) -> Result<()> {
-        let cost = EnvelopeCost::of_message(&message)?;
-        self.send_observed_with_cost(message, cost, observation)
-            .await
+        cost: EnvelopeCost,
+    ) -> Result<TrySendOutcome> {
+        match self {
+            Self::Physical(sender) => sender.try_send_with_cost(message, cost),
+            Self::Local(sender) => sender.try_send_with_cost(message, cost),
+            Self::Session(sender) => {
+                sender.check_cost(&cost)?;
+                sender.enqueue(message);
+                Ok(TrySendOutcome::Sent)
+            }
+            Self::Direct(sender) => {
+                sender.handoff(message, cost)?;
+                Ok(TrySendOutcome::Sent)
+            }
+        }
     }
 
     pub(crate) async fn send_observed_with_cost(
@@ -449,6 +530,20 @@ impl OperatorEdgeReceiver {
                 ..ChannelMetrics::default()
             },
             Self::Direct(_) => ChannelMetrics::default(),
+        }
+    }
+
+    pub(crate) fn try_recv_nonblocking(&mut self) -> Result<TryRecvOutcome> {
+        match self {
+            Self::Physical(receiver) => receiver.try_recv_nonblocking(),
+            Self::Local(receiver) => receiver.try_recv_nonblocking(),
+            Self::Session(receiver) => Ok(match receiver.try_recv() {
+                Some(message) => TryRecvOutcome::Message(message),
+                None => TryRecvOutcome::Closed,
+            }),
+            Self::Direct(edge) => Err(CalcFlowError::Internal {
+                message: format!("direct edge {edge:?} requires an owner-local handoff"),
+            }),
         }
     }
 
@@ -577,5 +672,57 @@ mod tests {
             (1, 0, 0, 0, 0)
         );
         assert!(!abandoned.drop_invariant_violated);
+    }
+
+    #[tokio::test]
+    async fn local_edge_try_paths_preserve_wait_metrics_and_wakeup_under_backpressure() {
+        let budget = EdgeBudget::new(1, 1024).unwrap();
+        let metrics = MetricsRecorder::new([("local".into(), budget)], [], [], []);
+        let (mut sender, mut receiver, _owner) =
+            local_edge("local".into(), budget, &metrics).unwrap();
+        let cost = EnvelopeCost::new(1, 0, 0);
+        assert!(matches!(
+            sender
+                .try_send_with_cost(StreamMessage::idle(), cost)
+                .unwrap(),
+            TrySendOutcome::Sent
+        ));
+        assert!(matches!(
+            sender
+                .try_send_with_cost(StreamMessage::idle(), cost)
+                .unwrap(),
+            TrySendOutcome::Full(_)
+        ));
+        assert_eq!(sender.0.core.metrics().blocked_sends, 0);
+        assert!(matches!(
+            receiver.try_recv_nonblocking().unwrap(),
+            TryRecvOutcome::Message(_)
+        ));
+        assert!(matches!(
+            receiver.try_recv_nonblocking().unwrap(),
+            TryRecvOutcome::Empty
+        ));
+
+        let producer = tokio::spawn(async move {
+            for index in 0..100_i64 {
+                sender
+                    .send_observed_with_cost(
+                        StreamMessage::watermark(crate::EventTime::from_micros(index)),
+                        cost,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        for expected in 0..100_i64 {
+            let message = receiver.recv().await.unwrap().unwrap();
+            assert_eq!(
+                message.as_watermark(),
+                Some(crate::EventTime::from_micros(expected))
+            );
+        }
+        producer.await.unwrap();
+        assert!(receiver.recv().await.unwrap().is_none());
     }
 }

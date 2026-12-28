@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use smallvec::SmallVec;
+
 use crate::EventTime;
 
 use super::{
@@ -55,14 +57,15 @@ pub(crate) struct MultiInputProgress {
     next_idle_epoch: CheckedSemanticAllocator,
 }
 
-struct EvaluationRollback {
+#[derive(Clone, Copy)]
+pub(super) struct EvaluationRollback {
     activity: IngressActivity,
     last_emitted_watermark: Option<EventTime>,
     idle_latched: bool,
     idle_epoch: IdleEpoch,
     terminal: bool,
-    next_global_sequence: CheckedSemanticAllocator,
-    next_idle_epoch: CheckedSemanticAllocator,
+    next_global_sequence: u64,
+    next_idle_epoch: u64,
 }
 
 impl MultiInputProgress {
@@ -146,7 +149,16 @@ impl MultiInputProgress {
         &mut self,
         ordinal: BindingOrdinal,
         input: AggregateInput,
-    ) -> Result<Vec<ProgressEmission>, ProgressFailure> {
+    ) -> Result<SmallVec<[ProgressEmission; 2]>, ProgressFailure> {
+        if matches!(input, AggregateInput::Data)
+            && !self.idle_latched
+            && matches!(
+                self.ingresses.get(&ordinal),
+                Some(IngressActivity::Active { .. })
+            )
+        {
+            return Ok(SmallVec::new());
+        }
         let rollback = self.evaluation_rollback(ordinal)?;
         if let Err(error) = self.apply(ordinal, input) {
             self.restore_evaluation(ordinal, rollback);
@@ -161,7 +173,7 @@ impl MultiInputProgress {
         }
     }
 
-    fn evaluation_rollback(
+    pub(super) fn evaluation_rollback(
         &self,
         ordinal: BindingOrdinal,
     ) -> Result<EvaluationRollback, ProgressFailure> {
@@ -177,19 +189,25 @@ impl MultiInputProgress {
             idle_latched: self.idle_latched,
             idle_epoch: self.idle_epoch,
             terminal: self.terminal,
-            next_global_sequence: self.next_global_sequence.clone(),
-            next_idle_epoch: self.next_idle_epoch.clone(),
+            next_global_sequence: self.next_global_sequence.next(),
+            next_idle_epoch: self.next_idle_epoch.next(),
         })
     }
 
-    fn restore_evaluation(&mut self, ordinal: BindingOrdinal, rollback: EvaluationRollback) {
+    pub(super) fn restore_evaluation(
+        &mut self,
+        ordinal: BindingOrdinal,
+        rollback: EvaluationRollback,
+    ) {
         self.ingresses.insert(ordinal, rollback.activity);
         self.last_emitted_watermark = rollback.last_emitted_watermark;
         self.idle_latched = rollback.idle_latched;
         self.idle_epoch = rollback.idle_epoch;
         self.terminal = rollback.terminal;
-        self.next_global_sequence = rollback.next_global_sequence;
-        self.next_idle_epoch = rollback.next_idle_epoch;
+        self.next_global_sequence
+            .set_next_for_restore(rollback.next_global_sequence);
+        self.next_idle_epoch
+            .set_next_for_restore(rollback.next_idle_epoch);
     }
 
     fn apply(
@@ -229,9 +247,9 @@ impl MultiInputProgress {
         Ok(())
     }
 
-    fn derive_emissions(&mut self) -> Result<Vec<ProgressEmission>, ProgressFailure> {
+    fn derive_emissions(&mut self) -> Result<SmallVec<[ProgressEmission; 2]>, ProgressFailure> {
         if self.terminal {
-            return Ok(Vec::new());
+            return Ok(SmallVec::new());
         }
         self.pending_emission_kinds()?
             .into_iter()
@@ -239,8 +257,10 @@ impl MultiInputProgress {
             .collect()
     }
 
-    fn pending_emission_kinds(&mut self) -> Result<Vec<ProgressEmissionKind>, ProgressFailure> {
-        let mut kinds = Vec::new();
+    fn pending_emission_kinds(
+        &mut self,
+    ) -> Result<SmallVec<[ProgressEmissionKind; 2]>, ProgressFailure> {
+        let mut kinds = SmallVec::new();
         if let Some(minimum) = self.next_watermark() {
             self.last_emitted_watermark = Some(minimum);
             kinds.push(ProgressEmissionKind::Watermark(minimum));
@@ -606,5 +626,25 @@ mod tests {
         );
         assert_eq!(progress.last_emitted_watermark(), None);
         assert_eq!(progress.next_global_sequence(), u64::MAX);
+    }
+
+    #[test]
+    fn steady_state_data_and_watermark_evaluate_without_heap_allocations() {
+        let ordinal = BindingOrdinal::new(0);
+        let mut progress = MultiInputProgress::new([ordinal]);
+        let data_cost = allocation_counter::measure(|| {
+            let emissions = progress.evaluate(ordinal, AggregateInput::Data).unwrap();
+            assert!(emissions.is_empty());
+        });
+        assert_eq!(data_cost.count_total, 0);
+
+        let wm_cost = allocation_counter::measure(|| {
+            let emissions = progress
+                .evaluate(ordinal, AggregateInput::Watermark(wm(42)))
+                .unwrap();
+            assert_eq!(emissions.len(), 1);
+            assert_eq!(emissions[0].kind, ProgressEmissionKind::Watermark(wm(42)));
+        });
+        assert_eq!(wm_cost.count_total, 0);
     }
 }

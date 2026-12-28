@@ -4120,26 +4120,29 @@ fn inline_admission(
         && plan.static_input_ids.is_empty()
         && restores.is_empty()
         && checkpoint.is_none()
+        && !plan.nodes.is_empty()
         && plan
             .requirements
             .delivery
             .values()
             .all(|guarantee| *guarantee != crate::DeliveryGuarantee::ExactlyOnce)
-        && !plan.nodes.is_empty()
-        && plan.nodes.iter().all(|node| {
-            node.input_ports.len() == 1
-                && node.ingress_edges.len() == 1
-                && matches!(
-                    node.operator,
-                    crate::pipeline::CompiledStreamOperator::Expression(_)
-                        | crate::pipeline::CompiledStreamOperator::SyncExpression(_)
-                        | crate::pipeline::CompiledStreamOperator::Rolling(_)
-                        | crate::pipeline::CompiledStreamOperator::SyncRolling(_)
-                        | crate::pipeline::CompiledStreamOperator::CrossSection(_)
-                        | crate::pipeline::CompiledStreamOperator::NativeSequence(_)
-                        | crate::pipeline::CompiledStreamOperator::SyncArraySequence(_)
-                )
-        })
+        && plan.nodes.iter().all(inline_admits_node)
+}
+
+fn inline_admits_node(node: &RuntimeStreamNode) -> bool {
+    node.input_ports.len() == 1
+        && node.ingress_edges.len() == 1
+        && matches!(
+            node.operator,
+            crate::pipeline::CompiledStreamOperator::Expression(_)
+                | crate::pipeline::CompiledStreamOperator::SyncExpression(_)
+                | crate::pipeline::CompiledStreamOperator::Rolling(_)
+                | crate::pipeline::CompiledStreamOperator::SyncRolling(_)
+                | crate::pipeline::CompiledStreamOperator::CrossSection(_)
+                | crate::pipeline::CompiledStreamOperator::SyncCrossSection(_)
+                | crate::pipeline::CompiledStreamOperator::NativeSequence(_)
+                | crate::pipeline::CompiledStreamOperator::SyncArraySequence(_)
+        )
 }
 
 fn create_inline_runtime_edges(
@@ -4866,7 +4869,7 @@ fn select_operator_entry_transport(
     } else if checkpoint.is_some_and(|runtime| runtime.managed)
         && sinks.len() == 1
         && sinks.values().all(|bindings| bindings.len() == 1)
-        && admits_small_generated_expression_source(prepared, sources)
+        && admits_expression_chain_source(prepared, sources)
     {
         OperatorEntryTransport::ExpressionChain
     } else {
@@ -4874,22 +4877,25 @@ fn select_operator_entry_transport(
     }
 }
 
-fn admits_small_generated_expression_source(
+fn admits_expression_chain_source(
     prepared: &super::progress::PreparedStreamJob,
     sources: &BTreeMap<String, SourceBinding>,
 ) -> bool {
-    const MAX_CHAIN_BATCH_ROWS: usize = 64;
+    const MAX_MULTI_WORKER_CHAIN_BATCH_ROWS: usize = 64;
     let [binding] = prepared.bindings.as_ref() else {
         return false;
     };
-    binding.normalized_watermark.generates_per_batch()
-        && tokio::runtime::Handle::try_current()
-            .is_ok_and(|handle| handle.metrics().num_workers() == 1)
-        && sources
-            .get(binding.identity.as_str())
-            .is_some_and(|source| {
-                source.sampled_capabilities().max_batch_rows <= MAX_CHAIN_BATCH_ROWS
-            })
+    let Some(workers) = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|handle| handle.metrics().num_workers())
+    else {
+        return false;
+    };
+    let Some(source) = sources.get(binding.identity.as_str()) else {
+        return false;
+    };
+    workers == 1
+        || source.sampled_capabilities().max_batch_rows <= MAX_MULTI_WORKER_CHAIN_BATCH_ROWS
 }
 
 fn can_use_direct_source_progress(

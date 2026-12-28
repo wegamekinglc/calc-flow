@@ -11,12 +11,15 @@ use datafusion::arrow::{
 };
 
 use crate::{
-    Batch, BatchKind, BatchMetadata, CalcFlowError, EventTime, JsonMap, Port, Result, UdfReference,
+    Batch, BatchKind, BatchMetadata, CalcFlowError, Epoch, EventTime, JsonMap,
+    OperatorStateSnapshot, Port, Result, UdfReference,
 };
 
 use super::{
     BatchOperator, BatchOperatorContext, OperatorMetadata, StreamCollector, StreamOperator,
-    StreamOperatorContext, validate_operator_name,
+    StreamOperatorContext,
+    sync_operator::{Emitter, PrepareContext, SyncContext, SyncStreamOperator},
+    validate_operator_name,
 };
 
 /// A multi-ingress forwarding operator (spec S4, API note A2.4).
@@ -225,6 +228,102 @@ impl UnionOperator {
             output_ports: [output],
         })
     }
+
+    pub(crate) fn try_into_sync(
+        self,
+        ingress_names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> std::result::Result<SyncUnionOperator, Self> {
+        let mut sorted_inputs = Vec::new();
+        for name in ingress_names {
+            let name = name.as_ref();
+            let Some(port) = self.input_ports.iter().find(|port| port.name() == name) else {
+                return Err(self);
+            };
+            sorted_inputs.push((port.clone(), format!("{}.{name}", self.name)));
+        }
+        Ok(SyncUnionOperator {
+            inner: self,
+            sorted_inputs,
+        })
+    }
+}
+
+pub(crate) struct SyncUnionOperator {
+    inner: UnionOperator,
+    sorted_inputs: Vec<(Port, String)>,
+}
+
+impl OperatorMetadata for SyncUnionOperator {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn input_ports(&self) -> &[Port] {
+        self.inner.input_ports()
+    }
+
+    fn output_ports(&self) -> &[Port] {
+        self.inner.output_ports()
+    }
+
+    fn configuration(&self) -> JsonMap {
+        self.inner.configuration()
+    }
+
+    fn udf_references(&self) -> Vec<UdfReference> {
+        self.inner.udf_references()
+    }
+}
+
+#[async_trait]
+impl SyncStreamOperator for SyncUnionOperator {
+    async fn prepare(&mut self, context: &PrepareContext<'_>) -> Result<()> {
+        context.check_cancelled()
+    }
+
+    fn on_data(
+        &mut self,
+        ingress: usize,
+        batch: Batch,
+        _cx: &mut SyncContext<'_>,
+        out: &mut Emitter,
+    ) -> Result<()> {
+        let (port, endpoint) =
+            self.sorted_inputs
+                .get(ingress)
+                .ok_or_else(|| CalcFlowError::Operator {
+                    node_id: self.inner.name.clone(),
+                    message: format!("unknown ingress index {ingress}"),
+                })?;
+        port.validate(&batch, endpoint)?;
+        let batch = self.inner.normalize_output(batch)?;
+        out.emit(0, batch)
+    }
+
+    fn on_watermark(
+        &mut self,
+        _watermark: EventTime,
+        _cx: &mut SyncContext<'_>,
+        _out: &mut Emitter,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_end(&mut self, _cx: &mut SyncContext<'_>, _out: &mut Emitter) -> Result<()> {
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, epoch: Epoch) -> Result<OperatorStateSnapshot> {
+        StreamOperator::checkpoint(&mut self.inner, epoch)
+    }
+
+    fn restore(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+        StreamOperator::restore(&mut self.inner, snapshot)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        StreamOperator::reset(&mut self.inner)
+    }
 }
 
 #[async_trait]
@@ -317,4 +416,106 @@ pub(crate) fn normalized_union_schema(schema: &SchemaRef) -> SchemaRef {
             })
             .collect::<Vec<_>>(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::arrow::{
+        array::Int64Array,
+        datatypes::{DataType, Field},
+    };
+
+    use super::*;
+    use crate::{
+        CancellationToken, EdgeBudget, StreamJobContext,
+        operator::LateMetricSink,
+        runtime::streaming::{OperatorEdgeSender, edge_channel},
+    };
+
+    struct NoopLateSink;
+
+    impl LateMetricSink for NoopLateSink {
+        fn record(&self, _delta: crate::operator::LateMetricDelta) -> Result<()> {
+            Ok(())
+        }
+
+        fn prepare(
+            self: Arc<Self>,
+            _delta: crate::operator::LateMetricDelta,
+        ) -> Result<crate::operator::PreparedLateMetrics> {
+            Ok(crate::operator::PreparedLateMetrics::new(|| {}))
+        }
+
+        fn prepare_restore(
+            self: Arc<Self>,
+            _totals: crate::operator::LateMetricDelta,
+        ) -> Result<crate::operator::PreparedLateMetrics> {
+            Ok(crate::operator::PreparedLateMetrics::new(|| {}))
+        }
+    }
+
+    #[test]
+    fn sync_union_routes_unsorted_ports_by_sorted_ingress_index_and_normalizes_schema() {
+        let mut left_meta = HashMap::new();
+        left_meta.insert("origin".into(), "left".into());
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false).with_metadata(left_meta),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        // Deliberately declare "right" before "left" to test BTreeMap index alignment.
+        let ports = vec![
+            Port::with_schema_ref("right", BatchKind::Table, true, Some(right_schema.clone()))
+                .unwrap(),
+            Port::with_schema_ref("left", BatchKind::Table, true, Some(left_schema.clone()))
+                .unwrap(),
+        ];
+        let operator = UnionOperator::new_frontend("merge", ports).unwrap();
+        let mut sync_op = operator
+            .try_into_sync(["left", "right"])
+            .expect("valid ingress names convert to sync union");
+        let job = StreamJobContext::new(1, "fp", BTreeMap::new(), None, CancellationToken::new());
+        let mut cx = SyncContext::new(
+            &job,
+            Arc::from("merge"),
+            EdgeBudget::default(),
+            Arc::new(NoopLateSink),
+        );
+        let (sender, _rx) = edge_channel("out", EdgeBudget::default()).unwrap();
+        let output_ports = BTreeMap::from([("output".into(), sync_op.output_ports()[0].clone())]);
+        let routes = BTreeMap::from([("output".into(), vec![OperatorEdgeSender::from(sender)])]);
+        let mut emitter = Emitter::new(Arc::from("merge"), &output_ports, routes, &BTreeSet::new());
+
+        let left_record =
+            RecordBatch::try_new(left_schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+        let left_batch = Batch::table(vec![left_record], BatchMetadata::default()).unwrap();
+        sync_op
+            .on_data(0, left_batch, &mut cx, &mut emitter)
+            .unwrap();
+        let first = emitter.pop().expect("emitted left batch");
+        assert_eq!(
+            first
+                .message
+                .as_data()
+                .unwrap()
+                .table_payload()
+                .unwrap()
+                .schema(),
+            &normalized_union_schema(&right_schema)
+        );
+
+        let right_record =
+            RecordBatch::try_new(right_schema, vec![Arc::new(Int64Array::from(vec![2]))]).unwrap();
+        let right_batch = Batch::table(vec![right_record], BatchMetadata::default()).unwrap();
+        sync_op
+            .on_data(1, right_batch.clone(), &mut cx, &mut emitter)
+            .unwrap();
+        assert!(emitter.pop().is_some());
+        assert!(
+            sync_op
+                .on_data(2, right_batch, &mut cx, &mut emitter)
+                .is_err()
+        );
+    }
 }

@@ -431,7 +431,8 @@ async fn test_late_expression_chain_rejection_reuses_preparation_on_physical_edg
 }
 
 #[test]
-fn test_managed_generated_expression_chain_keeps_physical_edges_with_four_workers() {
+fn test_managed_generated_expression_chain_keeps_physical_edges_for_large_batches_with_four_workers()
+ {
     let observer = Observer::start();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -439,16 +440,144 @@ fn test_managed_generated_expression_chain_keeps_physical_edges_with_four_worker
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(assert_generated_chain_ends(4, BUDGET.max_rows));
+    runtime.block_on(assert_generated_chain_ends(4, 256));
     assert_physical_chain(&observer);
+    drop(runtime);
+    drop(observer);
+    let large_observer = Observer::start();
+    let large_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .on_thread_start(large_observer.on_thread_start())
+        .enable_all()
+        .build()
+        .unwrap();
+    large_runtime.block_on(assert_generated_chain_ends(4, 4096));
+    assert_physical_chain(&large_observer);
+}
+
+#[test]
+fn test_managed_generated_expression_chain_uses_direct_chain_for_small_batches_with_four_workers() {
+    let observer = Observer::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .on_thread_start(observer.on_thread_start())
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(assert_generated_chain_ends(4, 64));
+    assert_direct_chain(&observer, 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_managed_generated_expression_chain_keeps_physical_edges_for_large_source_declaration()
+async fn test_managed_generated_expression_chain_uses_direct_chain_for_large_batches_on_one_worker()
 {
     let observer = Observer::start();
     assert_generated_chain_ends(1, 4096).await;
-    assert_physical_chain(&observer);
+    assert_direct_chain(&observer, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_managed_disabled_watermark_expression_chain_recovers_without_interior_queues() {
+    let directory = tempfile::tempdir().unwrap();
+    let observer = Observer::start();
+    let (first, mut receive) = start_with_policy(
+        directory.path(),
+        true,
+        &STAGES,
+        4096,
+        WatermarkPolicy::Disabled { idle_timeout: None },
+    )
+    .await;
+    assert_output(&mut receive, 1, [1, -3]).await;
+    assert_output(&mut receive, 2, [3, -5]).await;
+    let epoch = tokio::time::timeout(TIMEOUT, first.trigger_checkpoint())
+        .await
+        .expect("manual checkpoint should finish before source EOF")
+        .unwrap();
+    assert_eq!(epoch, Epoch::INITIAL);
+    let cancelled = tokio::time::timeout(TIMEOUT, first.cancel()).await.unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.completed_epoch, Some(epoch));
+    drop(first);
+
+    let (restored, mut receive) = start_with_policy(
+        directory.path(),
+        false,
+        &STAGES,
+        4096,
+        WatermarkPolicy::Disabled { idle_timeout: None },
+    )
+    .await;
+    assert_output(&mut receive, 3, [5, -7]).await;
+    assert_output(&mut receive, 4, [7, -9]).await;
+    let outcome = tokio::time::timeout(TIMEOUT, restored.wait())
+        .await
+        .unwrap();
+    let terminal = epoch.next().unwrap();
+    assert_eq!(outcome.state, JobState::Completed, "{outcome:?}");
+    assert_eq!(outcome.cause, TerminalCause::NaturalEnd);
+    assert_eq!(outcome.completed_epoch, Some(terminal));
+    assert!(outcome.errors.is_empty());
+    assert!(receive.try_recv().is_err());
+
+    let path = directory
+        .path()
+        .join("manifests/lineage/manifests")
+        .join(format!("epoch-{}.json", terminal.as_u64()));
+    let manifest = V4Manifest::from_bytes(&tokio::fs::read(path).await.unwrap()).unwrap();
+    assert_eq!(
+        manifest
+            .operators()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        STAGES.map(|(name, _)| name),
+    );
+    drop(restored);
+    assert_direct_chain(&observer, 2);
+}
+
+async fn start_with_policy(
+    root: &Path,
+    hold_after_cut: bool,
+    stages: &[(&str, &str)],
+    max_batch_rows: usize,
+    policy: WatermarkPolicy,
+) -> (StreamingJob, mpsc::UnboundedReceiver<Batch>) {
+    let (send, receive) = mpsc::unbounded_channel();
+    let source = SourceBinding::new(Source {
+        offset: 0,
+        hold_after_cut,
+        max_batch_rows,
+    })
+    .with_watermark_policy(policy);
+    let job = tokio::time::timeout(
+        TIMEOUT,
+        StreamingRunner::new(
+            plan(stages),
+            BTreeMap::from([("input".into(), source)]),
+            BTreeMap::from([(
+                "output".into(),
+                vec![SinkBinding::ordinary("sink", Sink(send)).unwrap()],
+            )]),
+            ManagedCheckpointRuntime::new(root).unwrap(),
+        )
+        .unwrap()
+        .with_runtime_config(StreamRuntimeConfig {
+            edge_budget: EdgeBudget {
+                max_rows: max_batch_rows,
+                ..BUDGET
+            },
+            checkpoint_interval: Duration::from_hours(1),
+            ..StreamRuntimeConfig::default()
+        })
+        .unwrap()
+        .start(),
+    )
+    .await
+    .expect("managed expression chain should start")
+    .unwrap();
+    (job, receive)
 }
 
 async fn assert_generated_chain_ends(workers: usize, max_batch_rows: usize) {
@@ -468,6 +597,29 @@ async fn assert_generated_chain_ends(workers: usize, max_batch_rows: usize) {
     assert!(outcome.errors.is_empty());
     assert!(receive.try_recv().is_err());
     assert_checkpoint(directory.path(), Epoch::INITIAL, 4, true).await;
+}
+
+fn assert_direct_chain(observer: &Observer, expected_constructions: usize) {
+    let parts = plan(&STAGES).into_runtime_parts(BUDGET).unwrap();
+    let traffic = observer.snapshot();
+    for boundary in [
+        &parts.source_routes["input"].edge_id,
+        &parts.sink_routes["output"].edge_id,
+    ] {
+        let actual = &traffic[boundary];
+        assert_eq!(actual.constructions, expected_constructions, "{boundary}");
+        assert!(
+            actual.enqueues > 0 && actual.dequeues > 0,
+            "{boundary}: {actual:?}"
+        );
+    }
+    let interiors = ["add.output->scale.input", "scale.output->subtract.input"]
+        .map(|edge| traffic.get(edge).cloned().unwrap_or_default());
+    assert_eq!(
+        interiors,
+        [Counts::default(), Counts::default()],
+        "computed expression interiors must transfer without physical queues"
+    );
 }
 
 fn assert_physical_chain(observer: &Observer) {

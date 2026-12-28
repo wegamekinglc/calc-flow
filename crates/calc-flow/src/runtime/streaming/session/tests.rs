@@ -1700,6 +1700,7 @@ fn fan_out_plan() -> StreamExecutionPlan {
 fn test_fan_out_outputs_and_union_match_runner() {
     let pushes = explicit_pushes();
     let mut session = open_session(fan_out_plan(), BTreeMap::new());
+    assert!(session.runtime.is_none());
     let input = session.input_ids()[0].to_owned();
     assert_eq!(session.output_ids().len(), 3);
     let mut rows = BTreeMap::<String, Vec<String>>::new();
@@ -1742,6 +1743,62 @@ fn test_fan_out_outputs_and_union_match_runner() {
     );
     assert_eq!(rows["both.output"].len(), 10);
     assert_eq!(rows, expected);
+}
+
+#[test]
+fn test_cross_section_runs_all_sync_in_session_and_matches_runner() {
+    let cs_plan = || {
+        let spec = crate::CrossSectionSpec {
+            configuration_version: crate::CROSS_SECTION_CONFIGURATION_VERSION,
+            state_layout_version: crate::CROSS_SECTION_STATE_LAYOUT_VERSION,
+            event_time: "ts".into(),
+            entity_by: vec!["symbol".into()],
+            partition_by: Vec::new(),
+            sequence_by: vec!["sequence".into()],
+            grouping: crate::CrossSectionGroupingSpec::ExactTime,
+            outputs: vec![crate::CrossSectionOutputSpec::Demean {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "price_demean".into(),
+                min_samples: 1,
+            }],
+            allowed_lateness_micros: 0,
+            late_policy: crate::LatePolicySpec::Error {
+                scope: crate::LateErrorScope::Envelope,
+            },
+            value_policy: crate::CrossSectionValuePolicy::NanExcludePreserveV1,
+        };
+        let cs = crate::CrossSectionOperator::new("cs", input_schema(), spec).unwrap();
+        compile(
+            PipelineBuilder::new("cs_session")
+                .unwrap()
+                .add_node("cs", Box::new(cs))
+                .unwrap(),
+        )
+    };
+    let pushes = explicit_pushes();
+    let mut session = open_session(cs_plan(), BTreeMap::new());
+    assert!(session.runtime.is_none());
+    let input = session.input_ids()[0].to_owned();
+    let output = session.output_ids()[0].to_owned();
+    let mut actual = Vec::new();
+    for (batch_rows, watermark) in &pushes {
+        actual.extend(
+            session
+                .push(&input, input_batch(batch_rows), Some(micros(*watermark)))
+                .unwrap()
+                .batches(&output)
+                .iter()
+                .cloned(),
+        );
+    }
+    actual.extend(session.finish().unwrap().batches(&output).iter().cloned());
+    let expected = runner_outputs(
+        cs_plan(),
+        explicit_events(&pushes),
+        WatermarkPolicy::SourceProvided,
+    );
+    assert_same_batches(&actual, &expected[&output]);
 }
 
 #[test]

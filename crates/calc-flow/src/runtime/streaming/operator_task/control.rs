@@ -1,5 +1,7 @@
 //! Synchronous control decisions shared by runner tasks and session drives.
 
+use smallvec::SmallVec;
+
 use super::OperatorInputProgress;
 use crate::{
     EventTime, IngressProgressSnapshot, Result,
@@ -8,7 +10,7 @@ use crate::{
 };
 
 pub(super) struct ProgressTransition {
-    pub(super) emissions: Vec<ProgressEmissionKind>,
+    pub(super) emissions: SmallVec<[ProgressEmissionKind; 2]>,
     pub(super) previous_watermark: Option<EventTime>,
     pub(super) ingress_progress: IngressProgressSnapshot,
     pub(super) aggregate_input_frontier: Option<EventTime>,

@@ -50,6 +50,7 @@ use super::{
 mod columnar;
 mod late;
 mod order;
+pub(crate) mod sync;
 
 use order::ValueOrder;
 

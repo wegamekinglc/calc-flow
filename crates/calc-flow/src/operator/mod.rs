@@ -3,7 +3,7 @@
 mod asof;
 mod batch;
 mod checkpoint;
-mod cross_section;
+pub(crate) mod cross_section;
 mod distinct;
 pub(crate) mod order;
 pub(crate) mod over;
@@ -33,7 +33,7 @@ pub(crate) use sql::{PreparedSqlCheckpoint, PreparedSqlRestore};
 mod state_budget;
 mod stream;
 pub(crate) mod sync_operator;
-mod union;
+pub(crate) mod union;
 mod window;
 
 pub(crate) use asof::admission::IngressPlan as AsofIngressPlan;
