@@ -436,6 +436,25 @@ impl V4Store {
         directories: impl IntoIterator<Item = &'a Path>,
         sync: impl Fn(&Path) -> Result<()> + Sync,
     ) -> Result<()> {
+        let parents = self.create_directories_and_collect_parents(directories)?;
+        // All directory entries have been created. Settle every worker before
+        // any state file or manifest is installed, including on failed retries.
+        let workers = if cfg!(unix) { MAX_WORKERS } else { 1 };
+        run_parallel_each(&parents, workers, |parent| {
+            sync(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+        })?;
+        self.stats.directory_creation_syncs += parents.len() as u64;
+        Ok(())
+    }
+
+    fn create_directories_and_collect_parents<'a>(
+        &self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Vec<&'a Path>> {
         let mut parents = BTreeSet::new();
         for directory in directories {
             std::fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
@@ -447,19 +466,7 @@ impl V4Store {
                 }
             }
         }
-        // All directory entries have been created. Settle every worker before
-        // any state file or manifest is installed, including on failed retries.
-        let parents: Vec<_> = parents.into_iter().collect();
-        let workers = if cfg!(unix) { MAX_WORKERS } else { 1 };
-        run_parallel_each(&parents, workers, |parent| {
-            sync(if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            })
-        })?;
-        self.stats.directory_creation_syncs += parents.len() as u64;
-        Ok(())
+        Ok(parents.into_iter().collect())
     }
 
     async fn write_encoded_files(&mut self, objects: &[EncodedObject]) -> Result<()> {

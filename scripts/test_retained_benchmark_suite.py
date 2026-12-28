@@ -46,6 +46,15 @@ def measured(case, seconds):
     }
 
 
+def _variant_table_keys(text: str) -> list[tuple[str, ...]]:
+    keys = []
+    for line in text.splitlines():
+        if line.startswith("| ") and not line.startswith("| Rows"):
+            cells = [cell.strip() for cell in line.split("|")[1:-1]]
+            keys.append((*cells[:-2], cells[-1]))
+    return keys
+
+
 def baseline_assignment_text(text: str, assignment: str) -> str:
     name = assignment.split(" = ")[0]
     return "\n".join(
@@ -334,13 +343,9 @@ class RetainedBenchmarkSuiteTests(unittest.TestCase):
             )
             for case in variants
         }
-        observed = []
-        for line in text.splitlines():
-            if line.startswith("| ") and not line.startswith("| Rows"):
-                cells = [cell.strip() for cell in line.split("|")[1:-1]]
-                observed.append((*cells[:-2], cells[-1]))
+        observed = _variant_table_keys(text)
         self.assertEqual(len(set(observed)), len(variants))
-        self.assertEqual(set(observed), expected)
+        self.assertCountEqual(observed, expected)
 
     def check_invalid_variant_report(self, variant, defect):
         projection = [

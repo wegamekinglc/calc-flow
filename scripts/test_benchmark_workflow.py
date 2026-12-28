@@ -13,6 +13,16 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _has_correctness_test(path: Path) -> bool:
+    module = ast.parse(path.read_text(encoding="utf-8"))
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+        and all(arg.arg != "benchmark" for arg in node.args.args)
+        for node in ast.walk(module)
+    )
+
+
 class BenchmarkWorkflowTests(unittest.TestCase):
     def test_recovery_preflight_accepts_only_wheel_shards(self):
         from scripts.benchmark_suite import catalog
@@ -53,12 +63,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         required = {
             path.relative_to(ROOT).as_posix()
             for path in (ROOT / "benchmarks").rglob("test_*.py")
-            if any(
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name.startswith("test_")
-                and all(arg.arg != "benchmark" for arg in node.args.args)
-                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-            )
+            if _has_correctness_test(path)
         }
         self.assertEqual(required - scheduled, set())
 

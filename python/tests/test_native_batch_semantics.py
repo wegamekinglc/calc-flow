@@ -9,8 +9,9 @@ import calc_flow as cf
 
 
 def _collect(builder: cf.PipelineBuilder, data: pa.Table) -> pa.Table:
-    inputs = {"input": cf.Batch.from_pyarrow(data)}
-    return builder.compile_batch().execute(inputs).outputs["output"].to_pyarrow()
+    plan = builder.compile_batch()
+    result = plan.execute(inputs={"input": cf.Batch.from_pyarrow(data)})
+    return result.outputs["output"].to_pyarrow()
 
 
 @pytest.mark.parametrize(
