@@ -43,7 +43,11 @@ fn test_restore_validates_live_membership_once_per_locator() {
 #[test]
 fn test_restore_rejects_reordered_equal_time_ordinals() {
     let mut saved = snapshot(3);
-    let live = saved.sides[0].runs.values_mut().next().unwrap();
+    let live = Arc::make_mut(&mut saved.sides[0])
+        .runs
+        .values_mut()
+        .next()
+        .unwrap();
     Arc::get_mut(&mut live.run)
         .expect("snapshot fixture owns the run")
         .order
@@ -55,7 +59,11 @@ fn test_restore_rejects_reordered_equal_time_ordinals() {
 fn test_restore_requires_a_complete_in_range_permutation() {
     for replacement in [0, 3] {
         let mut saved = snapshot(3);
-        let live = saved.sides[0].runs.values_mut().next().unwrap();
+        let live = Arc::make_mut(&mut saved.sides[0])
+            .runs
+            .values_mut()
+            .next()
+            .unwrap();
         Arc::get_mut(&mut live.run)
             .expect("snapshot fixture owns the run")
             .order[1] = replacement;
@@ -69,7 +77,12 @@ fn test_restore_requires_a_complete_in_range_permutation() {
 #[test]
 fn test_restore_checks_the_run_head_before_charging_its_prefix() {
     let mut saved = snapshot(3);
-    saved.sides[0].runs.values_mut().next().unwrap().head = 4;
+    Arc::make_mut(&mut saved.sides[0])
+        .runs
+        .values_mut()
+        .next()
+        .unwrap()
+        .head = 4;
     assert!(RunState::restore(saved).is_err());
 }
 
@@ -81,7 +94,7 @@ fn test_restore_rejects_an_expired_row_in_both_active_indexes() {
         .unwrap();
     assert_eq!(evicted.expired_rows, 1);
     let mut saved = state.snapshot();
-    let side = &mut saved.sides[0];
+    let side = Arc::make_mut(&mut saved.sides[0]);
     let live_end = side.live_expiration().len();
     let expired = side.expiration[live_end];
     let bucket = side.buckets.get_mut(&expired.group).unwrap();

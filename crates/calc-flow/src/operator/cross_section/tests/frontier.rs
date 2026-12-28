@@ -26,7 +26,7 @@ async fn feed_frontier_record(
         .process_data("input", mean_batch(frontier_record(times)), context, output)
         .await
         .unwrap();
-    assert!(operator.state.pending_columnar.is_none());
+    assert!(operator.state.pending_columnar.is_empty());
 }
 
 #[tokio::test]

@@ -471,8 +471,20 @@ async fn aligned_snapshot_bounds_pending_versions_rows_and_bytes() {
 async fn snapshot_replacements_do_not_retain_query_history() {
     let job = job();
     let context = StreamOperatorContext::new(&job, "snapshot", None);
+    let schema = batch(&[]).table_payload().unwrap().schema().clone();
     for collect_diagnostics in [false, true] {
-        let mut operator = operator();
+        let mut operator = SnapshotSqlOperator::new(
+            "snapshot",
+            "SELECT value FROM p ORDER BY value",
+            vec!["p".into()],
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            vec![Port::with_schema_ref("p", BatchKind::Table, true, Some(schema.clone())).unwrap()],
+            Port::with_schema_ref("output", BatchKind::Table, true, Some(schema.clone())).unwrap(),
+        )
+        .unwrap();
         operator.set_stream_resources(
             DataFusionConfig {
                 collect_diagnostics,
@@ -504,4 +516,73 @@ async fn snapshot_replacements_do_not_retain_query_history() {
             collect_diagnostics
         );
     }
+}
+
+#[tokio::test]
+async fn snapshot_lazy_metadata_and_compiled_expression_parity() {
+    let schema = batch(&[]).table_payload().unwrap().schema().clone();
+    let mut operator = SnapshotSqlOperator::new(
+        "snapshot",
+        "SELECT value * 2 AS value FROM p WHERE value > 0",
+        vec!["p".into()],
+        vec![],
+    )
+    .unwrap()
+    .with_ports(
+        vec![Port::with_schema_ref("p", BatchKind::Table, true, Some(schema.clone())).unwrap()],
+        Port::with_schema_ref("output", BatchKind::Table, true, Some(schema)).unwrap(),
+    )
+    .unwrap();
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "snapshot", None);
+    let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+
+    operator
+        .process_data("p", batch(&[-1, 0, 3, 5]), &context, &mut collector)
+        .await
+        .unwrap();
+    assert!(matches!(operator.compiled, CompiledSnapshot::Compiled(_)));
+    assert_eq!(operator.runtime.runtime().unwrap().completed_queries(), 0);
+    let relation = operator.relations[0].as_ref().unwrap();
+    assert!(!relation.is_metadata_encoded_for_test());
+    let messages = collector.drain("output");
+    let out = messages[0].as_data().unwrap().table_payload().unwrap();
+    assert_eq!(
+        out.batches()[0].column(0).as_ref(),
+        &Int64Array::from(vec![6, 10])
+    );
+
+    // Budget rejection on compiled path leaves state uncommitted.
+    let tight = StreamOperatorContext::new(&job, "snapshot", None)
+        .with_output_budget(EdgeBudget::new(1, 1 << 20).unwrap());
+    assert!(
+        operator
+            .process_data("p", batch(&[7, 8]), &tight, &mut collector)
+            .await
+            .is_err()
+    );
+    assert!(collector.drain("output").is_empty());
+
+    // Checkpoint lazily encodes metadata and restores identically.
+    let saved = operator.checkpoint(Epoch::INITIAL).unwrap();
+    assert!(
+        operator.relations[0]
+            .as_ref()
+            .unwrap()
+            .is_metadata_encoded_for_test()
+    );
+    let mut restored = SnapshotSqlOperator::new(
+        "snapshot",
+        "SELECT value * 2 AS value FROM p WHERE value > 0",
+        vec!["p".into()],
+        vec![],
+    )
+    .unwrap()
+    .with_ports(
+        operator.input_ports().to_vec(),
+        operator.output_ports()[0].clone(),
+    )
+    .unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(restored.input_rows_for_test(), 4);
 }

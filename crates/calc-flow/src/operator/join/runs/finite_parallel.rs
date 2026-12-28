@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub(super) const MIN_PARALLEL_ROWS: usize = 32_768;
 pub(super) type PreparedMorsels = (Vec<Prepared>, Vec<Arc<Run>>, u64, u64);
 
-fn probe_bucket_row(
+pub(super) fn probe_bucket_row(
     probe: &mut Probe,
     cursors: &mut ProbeCursors,
     row: usize,
@@ -95,7 +95,7 @@ fn prepare_chunk_inner(
     Ok(out)
 }
 
-fn validate_incoming_frontiers(
+pub(super) fn validate_incoming_frontiers(
     incoming: &[Incoming],
     mut expected_min: u64,
     first_run: u64,
@@ -115,7 +115,7 @@ fn validate_incoming_frontiers(
     Ok((next_run, expected_min))
 }
 
-fn assign_run_ids(incoming: Vec<Incoming>, first_run: u64) -> Vec<(u64, Incoming)> {
+pub(super) fn assign_run_ids(incoming: Vec<Incoming>, first_run: u64) -> Vec<(u64, Incoming)> {
     let mut cursor = first_run;
     incoming
         .into_iter()
@@ -129,7 +129,7 @@ fn assign_run_ids(incoming: Vec<Incoming>, first_run: u64) -> Vec<(u64, Incoming
         .collect()
 }
 
-fn split_into_lanes<T>(mut items: Vec<T>, lanes: usize) -> Vec<Vec<T>> {
+pub(super) fn split_into_lanes<T>(mut items: Vec<T>, lanes: usize) -> Vec<Vec<T>> {
     let total = items.len();
     let per_lane = total.div_ceil(lanes);
     let mut chunks = Vec::with_capacity(lanes);
@@ -186,7 +186,7 @@ pub(super) fn prepare_inner_parallel(
     collect_prepared_inner(state, chunk_results, matches, next_run, next_row_id)
 }
 
-fn collect_prepared_inner(
+pub(super) fn collect_prepared_inner(
     state: &mut RunState,
     chunk_results: Vec<Vec<(Prepared, Option<Arc<Run>>)>>,
     matches: &mut InputMatches,
@@ -225,7 +225,7 @@ fn materialize_chunk(
     Ok(out)
 }
 
-fn stamp_sequences(
+pub(super) fn stamp_sequences(
     groups: Vec<Vec<Batch>>,
     start: u64,
     source_name: &str,

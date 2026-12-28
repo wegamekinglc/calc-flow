@@ -51,6 +51,14 @@ pub(crate) fn reserve_with(
 pub(crate) fn encode(
     metadata: &BatchMetadata,
     reservation: MemoryReservation,
+    check_cancelled: impl FnMut() -> Result<()>,
+) -> Result<Arc<SqlMetadata>> {
+    encode_shared(metadata, Arc::new(reservation), check_cancelled)
+}
+
+pub(crate) fn encode_shared(
+    metadata: &BatchMetadata,
+    reservation: Arc<MemoryReservation>,
     mut check_cancelled: impl FnMut() -> Result<()>,
 ) -> Result<Arc<SqlMetadata>> {
     check_cancelled()?;
@@ -64,7 +72,6 @@ pub(crate) fn encode(
         return Err(sql_state_error("SQL metadata exceeded its prepaid bound"));
     }
     check_cancelled()?;
-    let reservation = Arc::new(reservation);
     Ok(Arc::new(SqlMetadata {
         segment: StateSegment::new(bytes).with_owner(reservation.clone()),
         _reservation: reservation,

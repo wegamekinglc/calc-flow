@@ -1,5 +1,8 @@
 //! Complete-relation replacement SQL. Every data message is one snapshot.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use async_trait::async_trait;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -8,6 +11,7 @@ use crate::{
     Batch, CalcFlowError, DataFusionConfig, Epoch, JsonMap, OperatorMetadata,
     OperatorStateSnapshot, Port, Result, SqlOperator, StateBudget, StreamCollector, StreamOperator,
     StreamOperatorContext, UdfReference, UdfRegistrySnapshot,
+    datafusion_template::CompiledExpression,
     expression::{ValidatedQuery, parse_select_query},
     state_memory_pool::OwnedStatePool,
 };
@@ -26,10 +30,47 @@ mod replacement_tests;
 mod tests;
 pub(crate) use checkpoint::{PreparedSnapshotCapture, PreparedSnapshotRestore};
 
+enum LazySqlMetadata {
+    Reserved(Arc<MemoryReservation>),
+    Encoded(Arc<metadata::SqlMetadata>),
+}
+
 struct Relation {
     batch: Batch,
-    metadata: Arc<metadata::SqlMetadata>,
+    metadata: Mutex<LazySqlMetadata>,
     backing: Arc<MemoryReservation>,
+}
+
+impl Relation {
+    fn encoded_metadata(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Arc<metadata::SqlMetadata>> {
+        let mut guard = self.metadata.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            LazySqlMetadata::Encoded(encoded) => Ok(Arc::clone(encoded)),
+            LazySqlMetadata::Reserved(reservation) => {
+                let encoded =
+                    metadata::encode_shared(self.batch.metadata(), Arc::clone(reservation), check)?;
+                *guard = LazySqlMetadata::Encoded(Arc::clone(&encoded));
+                Ok(encoded)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_metadata_encoded_for_test(&self) -> bool {
+        matches!(
+            *self.metadata.lock().unwrap_or_else(PoisonError::into_inner),
+            LazySqlMetadata::Encoded(_)
+        )
+    }
+}
+
+enum CompiledSnapshot {
+    Unchecked,
+    Compiled(Arc<CompiledExpression>),
+    Unsupported,
 }
 
 /// A stream-only SQL operator whose inputs replace complete named relations.
@@ -65,6 +106,9 @@ pub struct SnapshotSqlOperator {
     latest_input_budget: Option<StateBudget>,
     relations: Vec<Option<Arc<Relation>>>,
     capture: Option<PreparedSnapshotCapture>,
+    input_schema_bytes: Vec<usize>,
+    output_schema_bytes: usize,
+    compiled: CompiledSnapshot,
 }
 
 impl std::fmt::Debug for SnapshotSqlOperator {
@@ -88,6 +132,16 @@ impl SnapshotSqlOperator {
                 "update_event_boundary_unproved: replacement requires exact single input and output schemas",
             ));
         }
+        let input_schema_bytes = vec![ipc::schema_bytes(
+            declaration.input_ports()[0]
+                .schema()
+                .expect("validated input schema"),
+        )?];
+        let output_schema_bytes = ipc::schema_bytes(
+            declaration.output_ports()[0]
+                .schema()
+                .expect("validated output schema"),
+        )?;
         Ok(Self {
             validated: parse_select_query(declaration.query_text())?,
             declaration: Box::new(declaration),
@@ -99,6 +153,9 @@ impl SnapshotSqlOperator {
             latest_input_budget: None,
             relations: vec![None],
             capture: None,
+            input_schema_bytes,
+            output_schema_bytes,
+            compiled: CompiledSnapshot::Unchecked,
         })
     }
     pub(crate) fn fresh(&self) -> Self {
@@ -116,6 +173,9 @@ impl SnapshotSqlOperator {
             latest_input_budget: self.latest_input_budget,
             relations: vec![None; self.relations.len()],
             capture: None,
+            input_schema_bytes: self.input_schema_bytes.clone(),
+            output_schema_bytes: self.output_schema_bytes,
+            compiled: CompiledSnapshot::Unchecked,
         }
     }
     pub(crate) fn set_latest_input_budget(&mut self, budget: Option<StateBudget>) -> Result<()> {
@@ -163,23 +223,7 @@ impl SnapshotSqlOperator {
         aliases: Vec<String>,
         udfs: Vec<UdfReference>,
     ) -> Result<Self> {
-        let mut normalized = std::collections::BTreeSet::new();
-        for alias in &aliases {
-            if !alias
-                .as_bytes()
-                .first()
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                || !alias
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                || !normalized.insert(alias.to_ascii_lowercase())
-            {
-                return Err(CalcFlowError::InvalidArgument {
-                    field: "snapshot_sql.aliases".into(),
-                    message: "aliases must be unambiguous SQL identifiers".into(),
-                });
-            }
-        }
+        validate_snapshot_aliases(&aliases)?;
         let relations = (0..aliases.len()).map(|_| None).collect();
         Ok(Self {
             single_alias_replacement: false,
@@ -192,6 +236,9 @@ impl SnapshotSqlOperator {
             latest_input_budget: None,
             relations,
             capture: None,
+            input_schema_bytes: Vec::new(),
+            output_schema_bytes: 0,
+            compiled: CompiledSnapshot::Unchecked,
         })
     }
 
@@ -241,7 +288,27 @@ impl SnapshotSqlOperator {
             ));
         }
         self.declaration = Box::new((*self.declaration).with_ports(inputs, output)?);
+        self.cache_port_schema_bytes()?;
+        self.compiled = CompiledSnapshot::Unchecked;
         Ok(self)
+    }
+
+    fn cache_port_schema_bytes(&mut self) -> Result<()> {
+        self.input_schema_bytes = self
+            .input_ports()
+            .iter()
+            .map(|port| {
+                let schema = port.schema().ok_or_else(|| {
+                    state_error("snapshot_sql requires exact input and output schemas")
+                })?;
+                ipc::schema_bytes(schema)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output_schema = self.output_ports()[0]
+            .schema()
+            .ok_or_else(|| state_error("snapshot_sql requires exact input and output schemas"))?;
+        self.output_schema_bytes = ipc::schema_bytes(output_schema)?;
+        Ok(())
     }
 
     /// Limits latest-relation rows and all owned state bytes for this node.
@@ -293,6 +360,7 @@ impl SnapshotSqlOperator {
         selected: Vec<UdfReference>,
     ) {
         self.runtime.set_resources(config, udfs, selected);
+        self.compiled = CompiledSnapshot::Unchecked;
     }
 
     pub(crate) const fn stream_runtime_initialized(&self) -> bool {
@@ -340,11 +408,58 @@ impl SnapshotSqlOperator {
         Ok(reservation)
     }
 
-    async fn query_relations(
+    async fn resolve_compiled(&mut self) -> Result<Option<Arc<CompiledExpression>>> {
+        match &self.compiled {
+            CompiledSnapshot::Compiled(compiled) => Ok(Some(Arc::clone(compiled))),
+            CompiledSnapshot::Unsupported => Ok(None),
+            CompiledSnapshot::Unchecked => self.compile_single_alias().await,
+        }
+    }
+
+    async fn compile_single_alias(&mut self) -> Result<Option<Arc<CompiledExpression>>> {
+        if self.input_ports().len() != 1 || !self.declaration.udf_references().is_empty() {
+            self.compiled = CompiledSnapshot::Unsupported;
+            return Ok(None);
+        }
+        let alias = self.input_ports()[0].name().to_owned();
+        let schema = self.input_ports()[0]
+            .schema()
+            .expect("snapshot_sql requires exact input schema")
+            .clone();
+        let name = self.name().to_owned();
+        let compiled = self
+            .runtime
+            .runtime()?
+            .compile_stream_expression_for_alias(&self.validated, &alias, schema, &name)
+            .await?;
+        self.compiled = match &compiled {
+            Some(expr) => CompiledSnapshot::Compiled(Arc::clone(expr)),
+            None => CompiledSnapshot::Unsupported,
+        };
+        Ok(compiled)
+    }
+
+    async fn query_compiled_relation(
+        &self,
+        compiled: &CompiledExpression,
+        relation: &Relation,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Batch> {
+        let produced = compiled
+            .evaluate(&relation.batch, self.name(), context)
+            .await?;
+        check_snapshot_output_budget(&produced, context.output_budget())?;
+        context.check_cancelled()?;
+        self.output_ports()[0].validate(&produced, "snapshot_sql.output")?;
+        Ok(produced)
+    }
+
+    async fn query_datafusion_relations(
         &mut self,
         relations: &[Option<Arc<Relation>>],
         context: &StreamOperatorContext<'_>,
     ) -> Result<Batch> {
+        let name = self.name().to_owned();
         let tables = self
             .input_ports()
             .iter()
@@ -356,7 +471,6 @@ impl SnapshotSqlOperator {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let name = self.name().to_owned();
         let produced = self
             .runtime
             .runtime()?
@@ -367,51 +481,208 @@ impl SnapshotSqlOperator {
         Ok(produced)
     }
 
-    fn relation(&self, batch: Batch, check: &dyn Fn() -> Result<()>) -> Result<Arc<Relation>> {
-        check()?;
-        if let Some(owned) = self
-            .relations
-            .iter()
-            .flatten()
-            .filter(|_| !self.single_alias_replacement)
-            .find(|owned| {
-                std::ptr::eq(
-                    owned.batch.table_payload().expect("table").batches(),
-                    batch.table_payload().expect("validated table").batches(),
-                ) && owned.batch.metadata() == batch.metadata()
-            })
-        {
-            return Ok(owned.clone());
+    async fn query_relations(
+        &mut self,
+        relations: &[Option<Arc<Relation>>],
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Batch> {
+        if let Some(compiled) = self.resolve_compiled().await? {
+            let relation = relations[0].as_ref().expect("initialized");
+            return self
+                .query_compiled_relation(&compiled, relation, context)
+                .await;
         }
-        let backing = if let Some(owned) = self
-            .relations
-            .iter()
-            .flatten()
-            .filter(|_| !self.single_alias_replacement)
-            .find(|owned| {
-                std::ptr::eq(
-                    owned.batch.table_payload().expect("table").batches(),
-                    batch.table_payload().expect("table").batches(),
-                )
-            }) {
-            owned.backing.clone()
-        } else {
-            let reservation = self.reservation();
-            reservation
-                .try_grow(backing_bytes(&batch)?)
-                .map_err(engine_error)?;
-            Arc::new(reservation)
-        };
+        self.query_datafusion_relations(relations, context).await
+    }
+
+    fn schema_bytes_for_input(&self, index: usize, batch: &Batch) -> Result<usize> {
+        if let Some(&cached) = self.input_schema_bytes.get(index) {
+            return Ok(cached);
+        }
+        ipc::schema_bytes(batch.table_payload()?.schema())
+    }
+
+    fn schema_bytes_for_output(&self, batch: &Batch) -> Result<usize> {
+        if self.output_schema_bytes != 0 {
+            return Ok(self.output_schema_bytes);
+        }
+        ipc::schema_bytes(batch.table_payload()?.schema())
+    }
+
+    fn relation(
+        &self,
+        batch: Batch,
+        schema_bytes: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Arc<Relation>> {
+        check()?;
+        if let Some(owned) = self.find_identical_relation(&batch) {
+            return Ok(owned);
+        }
+        let backing = self.backing_for_relation(&batch, schema_bytes)?;
         let reservation =
             metadata::reserve_with(batch.metadata(), self.name(), self.reservation())?;
-        let metadata = metadata::encode(batch.metadata(), reservation, check)?;
         check()?;
         Ok(Arc::new(Relation {
             batch,
-            metadata,
+            metadata: Mutex::new(LazySqlMetadata::Reserved(Arc::new(reservation))),
             backing,
         }))
     }
+
+    fn find_identical_relation(&self, batch: &Batch) -> Option<Arc<Relation>> {
+        if self.single_alias_replacement {
+            return None;
+        }
+        let target = batch.table_payload().expect("validated table").batches();
+        self.relations
+            .iter()
+            .flatten()
+            .find(|owned| {
+                std::ptr::eq(
+                    owned.batch.table_payload().expect("table").batches(),
+                    target,
+                ) && owned.batch.metadata() == batch.metadata()
+            })
+            .cloned()
+    }
+
+    fn backing_for_relation(
+        &self,
+        batch: &Batch,
+        schema_bytes: usize,
+    ) -> Result<Arc<MemoryReservation>> {
+        if !self.single_alias_replacement {
+            let target = batch.table_payload().expect("table").batches();
+            if let Some(owned) = self.relations.iter().flatten().find(|owned| {
+                std::ptr::eq(
+                    owned.batch.table_payload().expect("table").batches(),
+                    target,
+                )
+            }) {
+                return Ok(owned.backing.clone());
+            }
+        }
+        let reservation = self.reservation();
+        reservation
+            .try_grow(backing_bytes_with_schema(batch, schema_bytes)?)
+            .map_err(engine_error)?;
+        Ok(Arc::new(reservation))
+    }
+    fn validate_ingress_data(
+        &mut self,
+        ingress: &str,
+        batch: &Batch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<usize> {
+        self.validated.validate_stream_asof(self.name())?;
+        context.check_cancelled()?;
+        let index = self
+            .input_ports()
+            .iter()
+            .position(|p| p.name() == ingress)
+            .ok_or_else(|| state_error("unknown snapshot_sql ingress"))?;
+        self.input_ports()[index].validate(batch, ingress)?;
+        self.check_latest_input(batch, self.latest_input_budget)?;
+        self.ensure_pool()?;
+        Ok(index)
+    }
+
+    fn check_replacement_input_rows(
+        &self,
+        index: usize,
+        ingress: &str,
+        batch: &Batch,
+    ) -> Result<()> {
+        let rows =
+            self.relations
+                .iter()
+                .enumerate()
+                .try_fold(batch.num_rows(), |rows, (i, r)| {
+                    if i == index {
+                        Ok(rows)
+                    } else {
+                        add(rows, r.as_ref().map_or(0, |r| r.batch.num_rows()))
+                    }
+                })?;
+        if self.budget.is_some_and(|b| rows as u64 > b.max_rows()) {
+            return Err(self.max_rows_error(Some(ingress), rows));
+        }
+        Ok(())
+    }
+
+    fn max_rows_error(&self, ingress: Option<&str>, rows: usize) -> CalcFlowError {
+        if !self.single_alias_replacement {
+            return state_error("snapshot_sql latest relations exceed max_rows");
+        }
+        let limit = self.budget.unwrap().max_rows();
+        match ingress {
+            Some(port) => state_error(&format!(
+                "{}.{port}: sql_replacement_state_budget.max_rows required={rows} limit={limit}",
+                self.name()
+            )),
+            None => state_error(&format!(
+                "{}: sql_replacement_state_budget.max_rows required={rows} limit={limit}",
+                self.name()
+            )),
+        }
+    }
+
+    fn charge_replacement_output(
+        &self,
+        produced: &Batch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Option<Arc<Relation>>> {
+        if !self.single_alias_replacement {
+            return Ok(None);
+        }
+        if self
+            .budget
+            .is_some_and(|b| produced.num_rows() as u64 > b.max_rows())
+        {
+            return Err(self.max_rows_error(None, produced.num_rows()));
+        }
+        let output_schema_bytes = self.schema_bytes_for_output(produced)?;
+        let relation = self.relation(produced.clone(), output_schema_bytes, &|| {
+            context.check_cancelled()
+        })?;
+        Ok(Some(relation))
+    }
+
+    async fn emit_if_ready(
+        &mut self,
+        next: &[Option<Arc<Relation>>],
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        if !next.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        let produced = self.query_relations(next, context).await?;
+        let _paid_output = self.charge_replacement_output(&produced, context)?;
+        context.check_cancelled()?;
+        output.emit("output", produced).await
+    }
+}
+
+fn validate_snapshot_aliases(aliases: &[String]) -> Result<()> {
+    let mut normalized = std::collections::BTreeSet::new();
+    for alias in aliases {
+        let valid_first = alias
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+        let valid_rest = alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !valid_first || !valid_rest || !normalized.insert(alias.to_ascii_lowercase()) {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "snapshot_sql.aliases".into(),
+                message: "aliases must be unambiguous SQL identifiers".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl OperatorMetadata for SnapshotSqlOperator {
@@ -452,65 +723,16 @@ impl StreamOperator for SnapshotSqlOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        self.validated.validate_stream_asof(self.name())?;
-        context.check_cancelled()?;
-        let index = self
-            .input_ports()
-            .iter()
-            .position(|p| p.name() == ingress)
-            .ok_or_else(|| state_error("unknown snapshot_sql ingress"))?;
-        self.input_ports()[index].validate(&batch, ingress)?;
-        self.check_latest_input(&batch, self.latest_input_budget)?;
-        self.ensure_pool()?;
+        let index = self.validate_ingress_data(ingress, &batch, context)?;
         if self.is_aligned() {
             return self.process_aligned(index, batch, context, output).await;
         }
+        self.check_replacement_input_rows(index, ingress, &batch)?;
         let mut next = self.relations.clone();
-        // Check rows before retaining or allocating the candidate.
-        let rows =
-            self.relations
-                .iter()
-                .enumerate()
-                .try_fold(batch.num_rows(), |rows, (i, r)| {
-                    if i == index {
-                        Ok(rows)
-                    } else {
-                        add(rows, r.as_ref().map_or(0, |r| r.batch.num_rows()))
-                    }
-                })?;
-        if self.budget.is_some_and(|b| rows as u64 > b.max_rows()) {
-            if !self.single_alias_replacement {
-                return Err(state_error("snapshot_sql latest relations exceed max_rows"));
-            }
-            return Err(state_error(&format!(
-                "{}.{}: sql_replacement_state_budget.max_rows required={rows} limit={}",
-                self.name(),
-                ingress,
-                self.budget.unwrap().max_rows()
-            )));
-        }
-        next[index] = Some(self.relation(batch, &|| context.check_cancelled())?);
-        if next.iter().all(Option::is_some) {
-            let produced = self.query_relations(&next, context).await?;
-            let _paid_output = if self.single_alias_replacement {
-                if self
-                    .budget
-                    .is_some_and(|b| produced.num_rows() as u64 > b.max_rows())
-                {
-                    return Err(state_error(&format!(
-                        "{}: sql_replacement_state_budget.max_rows required={} limit={}",
-                        self.name(),
-                        produced.num_rows(),
-                        self.budget.unwrap().max_rows()
-                    )));
-                }
-                Some(self.relation(produced.clone(), &|| context.check_cancelled())?)
-            } else {
-                None
-            };
-            context.check_cancelled()?;
-            output.emit("output", produced).await?;
-        }
+        let input_schema_bytes = self.schema_bytes_for_input(index, &batch)?;
+        next[index] =
+            Some(self.relation(batch, input_schema_bytes, &|| context.check_cancelled())?);
+        self.emit_if_ready(&next, context, output).await?;
         self.relations = next;
         self.capture = None;
         Ok(())
@@ -576,12 +798,16 @@ impl StreamOperator for SnapshotSqlOperator {
 }
 
 fn backing_bytes(batch: &Batch) -> Result<usize> {
+    let schema = ipc::schema_bytes(batch.table_payload()?.schema())?;
+    backing_bytes_with_schema(batch, schema)
+}
+
+fn backing_bytes_with_schema(batch: &Batch, schema_bytes: usize) -> Result<usize> {
     let table = batch.table_payload()?;
-    let schema = ipc::schema_bytes(table.schema())?;
     table
         .batches()
         .iter()
-        .try_fold(add(512, schema)?, |bytes, record| {
+        .try_fold(add(512, schema_bytes)?, |bytes, record| {
             record
                 .columns()
                 .iter()
@@ -589,6 +815,20 @@ fn backing_bytes(batch: &Batch) -> Result<usize> {
                     add(bytes, array.get_array_memory_size())
                 })
         })
+}
+
+fn check_snapshot_output_budget(batch: &Batch, budget: crate::EdgeBudget) -> Result<()> {
+    let max_rows = budget.max_rows.min(crate::datafusion::MAX_SQL_RESULT_ROWS);
+    let max_bytes = budget
+        .max_bytes
+        .min(crate::datafusion::MAX_SQL_RESULT_BYTES);
+    let mut rows = 0;
+    let mut bytes = 0;
+    for record in batch.table_payload()?.batches() {
+        (rows, bytes) =
+            crate::datafusion::bounded_sql_batch_size(rows, bytes, record, max_rows, max_bytes)?;
+    }
+    Ok(())
 }
 
 fn check_rows<'a>(

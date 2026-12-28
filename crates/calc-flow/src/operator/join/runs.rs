@@ -32,7 +32,9 @@ use std::{
 mod delivery;
 mod finite_parallel;
 mod projected;
+mod stream_parallel;
 use delivery::{ChunkRanges, PlannedOutput};
+pub(super) use stream_parallel::has_stream_pool;
 
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
@@ -812,46 +814,36 @@ fn prepare_side_buckets(
 }
 
 impl SideUpdate {
-    fn prepare(
+    fn sum_bucket_charges(
         side: &Side,
-        runs: Vec<Arc<Run>>,
-        limits: JoinStateLimits,
-        workers: usize,
-    ) -> Result<Self> {
-        let mut rows = side.rows;
-        let mut run_bytes = 0usize;
-        for run in &runs {
-            rows = rows
-                .checked_add(run.len())
-                .ok_or_else(|| run_error("state row count overflowed"))?;
-            run_bytes = run_bytes
-                .checked_add(run.bytes)
-                .ok_or_else(|| run_error("state run charge overflowed"))?;
-        }
-        let added_rows = rows - side.rows;
-        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
-        if expiration_entries
-            .windows(2)
-            .any(|pair| pair[0].identity() >= pair[1].identity())
-        {
-            expiration_entries.sort_unstable_by_key(|entry| entry.identity());
-        }
-        let buckets = prepare_side_buckets(side, grouped, added_rows, workers);
-        let expiration = merge_expiration(side.live_expiration(), expiration_entries);
-        let new_owner_bytes = buckets.iter().try_fold(run_bytes, |total, (_, bucket)| {
-            total.checked_add(bucket.charge())
-        });
-        let new_owner_bytes = new_owner_bytes
-            .and_then(|bytes| bytes.checked_add(expiration.capacity() * size_of::<LocatorEntry>()))
+        buckets: &[(GroupId, Bucket)],
+        run_bytes: usize,
+        expiration_cap: usize,
+    ) -> Result<(usize, usize)> {
+        let new_owner_bytes = buckets
+            .iter()
+            .try_fold(run_bytes, |total, (_, bucket)| {
+                total.checked_add(bucket.charge())
+            })
+            .and_then(|bytes| bytes.checked_add(expiration_cap * size_of::<LocatorEntry>()))
             .ok_or_else(|| run_error("state update charge overflowed"))?;
-        let replaced_bytes =
-            buckets
-                .iter()
-                .try_fold(side.expiration_charge(), |total, (group, _)| {
-                    total.checked_add(side.buckets.get(group).map_or(0, Bucket::charge))
-                });
-        let replaced_bytes =
-            replaced_bytes.ok_or_else(|| run_error("replaced state charge overflowed"))?;
+        let replaced_bytes = buckets
+            .iter()
+            .try_fold(side.expiration_charge(), |total, (group, _)| {
+                total.checked_add(side.buckets.get(group).map_or(0, Bucket::charge))
+            })
+            .ok_or_else(|| run_error("replaced state charge overflowed"))?;
+        Ok((new_owner_bytes, replaced_bytes))
+    }
+
+    fn compute_update_bytes(
+        side: &Side,
+        buckets: &[(GroupId, Bucket)],
+        expiration_cap: usize,
+        run_bytes: usize,
+    ) -> Result<(usize, usize)> {
+        let (new_owner_bytes, replaced_bytes) =
+            Self::sum_bucket_charges(side, buckets, run_bytes, expiration_cap)?;
         let bytes = side
             .bytes
             .checked_add(new_owner_bytes)
@@ -861,16 +853,43 @@ impl SideUpdate {
             .bytes
             .checked_add(new_owner_bytes)
             .ok_or_else(|| run_error("prospective state charge overflowed"))?;
-        if u64::try_from(rows).unwrap_or(u64::MAX) > limits.max_state_rows_per_side()
-            || u64::try_from(bytes).unwrap_or(u64::MAX) > limits.max_state_bytes_per_side()
-            || u64::try_from(prospective).unwrap_or(u64::MAX) > limits.max_state_bytes_per_side()
-        {
+        Ok((bytes, prospective))
+    }
+
+    fn check_limits(
+        rows: usize,
+        bytes: usize,
+        prospective: usize,
+        limits: JoinStateLimits,
+    ) -> Result<()> {
+        let over_rows = u64::try_from(rows).unwrap_or(u64::MAX) > limits.max_state_rows_per_side();
+        let over_bytes =
+            u64::try_from(bytes).unwrap_or(u64::MAX) > limits.max_state_bytes_per_side();
+        let over_peak =
+            u64::try_from(prospective).unwrap_or(u64::MAX) > limits.max_state_bytes_per_side();
+        if over_rows || over_bytes || over_peak {
             return Err(super::operator_reason(
                 "Join runs",
                 StreamingFailureReason::JoinStateLimitExceeded,
                 "input batch state limit exceeded",
             ));
         }
+        Ok(())
+    }
+
+    fn finalize_update(
+        side: &Side,
+        runs: Vec<Arc<Run>>,
+        buckets: Vec<(GroupId, Bucket)>,
+        expiration_entries: Vec<LocatorEntry>,
+        rows: usize,
+        run_bytes: usize,
+        limits: JoinStateLimits,
+    ) -> Result<Self> {
+        let expiration = merge_expiration(side.live_expiration(), expiration_entries);
+        let (bytes, prospective) =
+            Self::compute_update_bytes(side, &buckets, expiration.capacity(), run_bytes)?;
+        Self::check_limits(rows, bytes, prospective, limits)?;
         Ok(Self {
             runs,
             buckets,
@@ -878,6 +897,80 @@ impl SideUpdate {
             rows,
             bytes,
         })
+    }
+
+    fn count_runs(side: &Side, runs: &[Arc<Run>]) -> Result<(usize, usize, usize)> {
+        let mut rows = side.rows;
+        let mut run_bytes = 0usize;
+        for run in runs {
+            rows = rows
+                .checked_add(run.len())
+                .ok_or_else(|| run_error("state row count overflowed"))?;
+            run_bytes = run_bytes
+                .checked_add(run.bytes)
+                .ok_or_else(|| run_error("state run charge overflowed"))?;
+        }
+        Ok((rows, rows - side.rows, run_bytes))
+    }
+
+    fn prepare(
+        side: &Side,
+        runs: Vec<Arc<Run>>,
+        limits: JoinStateLimits,
+        workers: usize,
+    ) -> Result<Self> {
+        let (rows, added_rows, run_bytes) = Self::count_runs(side, &runs)?;
+        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
+        if expiration_entries
+            .windows(2)
+            .any(|pair| pair[0].identity() >= pair[1].identity())
+        {
+            expiration_entries.sort_unstable_by_key(|entry| entry.identity());
+        }
+        let buckets = prepare_side_buckets(side, grouped, added_rows, workers);
+        Self::finalize_update(
+            side,
+            runs,
+            buckets,
+            expiration_entries,
+            rows,
+            run_bytes,
+            limits,
+        )
+    }
+
+    async fn prepare_async(
+        side: &Arc<Side>,
+        runs: Vec<Arc<Run>>,
+        limits: JoinStateLimits,
+        finite_workers: usize,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<Self> {
+        let (rows, added_rows, run_bytes) = Self::count_runs(side, &runs)?;
+        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
+        if expiration_entries
+            .windows(2)
+            .any(|pair| pair[0].identity() >= pair[1].identity())
+        {
+            expiration_entries.sort_unstable_by_key(|entry| entry.identity());
+        }
+        let grouped_vec: Vec<_> = grouped.collect();
+        let stream_lanes = stream_parallel::stream_lanes(context, grouped_vec.len(), added_rows);
+        let buckets = if stream_lanes >= 2 {
+            stream_parallel::merge_buckets_stream_parallel(side, grouped_vec, stream_lanes, context)
+                .await?
+        } else {
+            prepare_side_buckets(side, grouped_vec.into_iter(), added_rows, finite_workers)
+        };
+        Self::finalize_update(
+            side,
+            runs,
+            buckets,
+            expiration_entries,
+            rows,
+            run_bytes,
+            limits,
+        )
     }
 
     fn install(self, side: &mut Side) {
@@ -1238,9 +1331,55 @@ impl PreparedRuns {
         self.matched_rows
     }
 
+    fn install_side_update(
+        state: &mut RunState,
+        side: usize,
+        update: SideUpdate,
+        next_run: u64,
+    ) -> Result<()> {
+        let expected = u64::try_from(update.runs.len())
+            .ok()
+            .and_then(|count| state.next_run.checked_add(count));
+        if update.runs.first().map(|run| run.id.0) != Some(state.next_run)
+            || expected != Some(next_run)
+        {
+            return Err(run_error("prepared run identity is stale"));
+        }
+        let ids = update.runs.iter().map(|run| run.id).collect::<Vec<_>>();
+        let groups = update
+            .buckets
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>();
+        update.install(Arc::make_mut(&mut state.sides[side]));
+        state.dirty.runs[side].extend(ids);
+        state.dirty.groups[side].extend(groups);
+        state.dirty.expiration[side] = true;
+        state.next_run = next_run;
+        Ok(())
+    }
+
+    fn validate_commit_frontiers(&self, state: &RunState, side: usize) -> Result<()> {
+        if state.next_output != self.output_sequences.start {
+            return Err(run_error("prepared batch output sequence is stale"));
+        }
+        self.witnesses.validate(state)?;
+        if state.sides[side].next_row_id != self.row_ids.start {
+            return Err(run_error("prepared batch row-ID frontier is stale"));
+        }
+        Ok(())
+    }
+
     pub(super) fn commit(self, state: &mut RunState) -> Result<Vec<Vec<Batch>>> {
+        if self.planned.is_some() {
+            return Err(run_error("cannot commit undelivered Join ranges"));
+        }
+        if self.outputs.is_empty() && self.row_ids.is_empty() {
+            return Ok(self.outputs);
+        }
+        let side = self.incoming_side.index();
+        self.validate_commit_frontiers(state, side)?;
         let Self {
-            incoming_side,
             outputs,
             row_ids,
             output_sequences,
@@ -1249,46 +1388,35 @@ impl PreparedRuns {
             witnesses,
             ..
         } = self;
-        if self.planned.is_some() {
-            return Err(run_error("cannot commit undelivered Join ranges"));
-        }
-        if outputs.is_empty() && row_ids.is_empty() {
-            return Ok(outputs);
-        }
-        if state.next_output != output_sequences.start {
-            return Err(run_error("prepared batch output sequence is stale"));
-        }
-        witnesses.validate(state)?;
-        let side = incoming_side.index();
-        if state.sides[side].next_row_id != row_ids.start {
-            return Err(run_error("prepared batch row-ID frontier is stale"));
-        }
         if let Some(update) = update {
-            let expected = u64::try_from(update.runs.len())
-                .ok()
-                .and_then(|count| state.next_run.checked_add(count));
-            if update.runs.first().map(|run| run.id.0) != Some(state.next_run)
-                || expected != Some(next_run)
-            {
-                return Err(run_error("prepared run identity is stale"));
-            }
-            let ids = update.runs.iter().map(|run| run.id).collect::<Vec<_>>();
-            let groups = update
-                .buckets
-                .iter()
-                .map(|(group, _)| *group)
-                .collect::<Vec<_>>();
-            update.install(&mut state.sides[side]);
-            state.dirty.runs[side].extend(ids);
-            state.dirty.groups[side].extend(groups);
-            state.dirty.expiration[side] = true;
-            state.next_run = next_run;
+            Self::install_side_update(state, side, update, next_run)?;
         }
-        state.sides[side].next_row_id = row_ids.end;
+        Arc::make_mut(&mut state.sides[side]).next_row_id = row_ids.end;
         state.next_output = output_sequences.end;
         witnesses.commit(state);
         Ok(outputs)
     }
+}
+
+type BuiltOutputs = (Vec<Vec<Batch>>, u64, Option<Box<PlannedOutput>>);
+
+struct StreamPreparedState {
+    matches: InputMatches,
+    prepared: Vec<Prepared>,
+    update: Option<SideUpdate>,
+    next_run: u64,
+    next_row_id: u64,
+}
+
+struct PreparedFinalize {
+    incoming_side: JoinSide,
+    matches: InputMatches,
+    next_run: u64,
+    next_row_id: u64,
+    outputs: Vec<Vec<Batch>>,
+    next_output: u64,
+    planned: Option<Box<PlannedOutput>>,
+    update: Option<SideUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1420,7 +1548,7 @@ pub(super) struct RunState {
     name: String,
     limits: JoinStateLimits,
     bounds: JoinTimeBounds,
-    sides: [Side; 2],
+    sides: [Arc<Side>; 2],
     next_run: u64,
     next_output: u64,
     match_limit_failures: u64,
@@ -1481,7 +1609,7 @@ impl RunState {
             .checked_add(rows_u64)
             .ok_or_else(|| run_error("left row-ID frontier overflowed"))?;
         let next_output = next_output_sequence(self.next_output, emitted_batches)?;
-        self.sides[JoinSide::Left.index()].next_row_id = next_row_id;
+        Arc::make_mut(&mut self.sides[JoinSide::Left.index()]).next_row_id = next_row_id;
         self.next_output = next_output;
         Ok(())
     }
@@ -1499,7 +1627,7 @@ impl RunState {
             name,
             limits,
             bounds,
-            sides: [Side::empty(), Side::empty()],
+            sides: [Arc::new(Side::empty()), Arc::new(Side::empty())],
             next_run: 0,
             next_output: 0,
             match_limit_failures: 0,
@@ -1580,8 +1708,8 @@ impl RunState {
         next_output: u64,
         match_limit_failures: u64,
     ) {
-        self.sides[0].next_row_id = next_row_ids[0];
-        self.sides[1].next_row_id = next_row_ids[1];
+        Arc::make_mut(&mut self.sides[0]).next_row_id = next_row_ids[0];
+        Arc::make_mut(&mut self.sides[1]).next_row_id = next_row_ids[1];
         self.next_output = next_output;
         self.match_limit_failures = match_limit_failures;
     }
@@ -1617,43 +1745,29 @@ impl RunState {
         Ok(self.apply_eviction(side, plan))
     }
 
-    fn apply_eviction(&mut self, side: JoinSide, plan: EvictionPlan) -> Eviction {
-        let cut = plan.cut;
-        let affected = plan.run_cuts.keys().copied().collect::<Vec<_>>();
-        let groups = plan.group_cuts.keys().copied().collect::<Vec<_>>();
-        let index = side.index();
-        let side = &mut self.sides[index];
-        let retired_runs = plan
-            .run_cuts
-            .iter()
-            .filter(|entry| {
-                let (id, cut) = *entry;
-                let live = &side.runs[id];
-                live.head + *cut == live.run.len()
-            })
-            .count();
-        for (id, cut) in plan.run_cuts {
-            let emptied = {
-                let live = side.runs.get_mut(&id).expect("planned live run");
-                let new_head = live.head + cut;
-                if new_head == live.run.len() {
-                    true
-                } else {
-                    let released = live
-                        .run
-                        .charge
-                        .rows_charge(live.run.order[live.head..new_head].iter().copied())
-                        .expect("planned run charge");
-                    live.head = new_head;
-                    live.released_bytes += released;
-                    false
-                }
-            };
-            if emptied {
+    fn apply_run_evictions(side: &mut Side, run_cuts: BTreeMap<RunId, usize>) -> usize {
+        let mut retired = 0;
+        for (id, cut) in run_cuts {
+            let live = side.runs.get_mut(&id).expect("planned live run");
+            let new_head = live.head + cut;
+            if new_head == live.run.len() {
                 side.runs.remove(&id);
+                retired += 1;
+            } else {
+                let released = live
+                    .run
+                    .charge
+                    .rows_charge(live.run.order[live.head..new_head].iter().copied())
+                    .expect("planned run charge");
+                live.head = new_head;
+                live.released_bytes += released;
             }
         }
-        for (group, cut) in plan.group_cuts {
+        retired
+    }
+
+    fn apply_bucket_evictions(side: &mut Side, group_cuts: BTreeMap<GroupId, usize>) {
+        for (group, cut) in group_cuts {
             let bucket = side.buckets.get_mut(&group).expect("planned key bucket");
             bucket.head += cut;
             if bucket.head == bucket.entries.len() {
@@ -1667,8 +1781,18 @@ impl RunState {
                 );
             }
         }
-        side.expiration_head += plan.cut;
-        side.rows -= plan.cut;
+    }
+
+    fn apply_eviction(&mut self, side: JoinSide, plan: EvictionPlan) -> Eviction {
+        let cut = plan.cut;
+        let affected = plan.run_cuts.keys().copied().collect::<Vec<_>>();
+        let groups = plan.group_cuts.keys().copied().collect::<Vec<_>>();
+        let index = side.index();
+        let side = Arc::make_mut(&mut self.sides[index]);
+        let retired_runs = Self::apply_run_evictions(side, plan.run_cuts);
+        Self::apply_bucket_evictions(side, plan.group_cuts);
+        side.expiration_head += cut;
+        side.rows -= cut;
         side.bytes -= plan.bytes;
         if side.rows == 0 {
             side.runs.clear();
@@ -1716,12 +1840,103 @@ impl RunState {
         output: RunOutputContext<'_>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Batch>> {
-        let prepared = self.prepare_batch(incoming_side, vec![incoming], output, check)?;
+        let prepared = self.prepare_batch_sync(incoming_side, vec![incoming], output, check)?;
         let mut outputs = prepared.commit(self)?;
         Ok(outputs.remove(0))
     }
 
-    pub(super) fn prepare_batch(
+    pub(super) async fn prepare_batch(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<PreparedRuns> {
+        if !has_stream_pool(context) {
+            return self.prepare_batch_sync(incoming_side, incoming, output, &mut || {
+                context.check_cancelled()
+            });
+        }
+        self.prepare_batch_stream_async(incoming_side, incoming, output, context)
+            .await
+    }
+
+    async fn prepare_stream_state_async(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<StreamPreparedState> {
+        context.check_cancelled()?;
+        let mut matches = self.init_input_matches(output)?;
+        let (prepared, runs, next_run, next_row_id) = self
+            .prepare_morsels_async(incoming_side, incoming, output, context, &mut matches)
+            .await?;
+        let update = self
+            .prepare_side_update_async(incoming_side, runs, output, context)
+            .await?;
+        Ok(StreamPreparedState {
+            matches,
+            prepared,
+            update,
+            next_run,
+            next_row_id,
+        })
+    }
+
+    async fn prepare_batch_stream_async(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<PreparedRuns> {
+        let state = self
+            .prepare_stream_state_async(incoming_side, incoming, &output, context)
+            .await?;
+        let (outputs, next_output, planned) = self
+            .build_or_plan_outputs_async(
+                state.prepared,
+                incoming_side,
+                state.update.is_none(),
+                &output,
+                state.matches.count,
+                context,
+            )
+            .await?;
+        self.finalize_prepared_runs(
+            PreparedFinalize {
+                incoming_side,
+                matches: state.matches,
+                next_run: state.next_run,
+                next_row_id: state.next_row_id,
+                outputs,
+                next_output,
+                planned,
+                update: state.update,
+            },
+            &output,
+            &mut || context.check_cancelled(),
+        )
+    }
+
+    fn prepare_morsels_sync(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        if self.can_parallel_prepare_inner(&incoming, output.join_type) {
+            finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, matches)
+        } else {
+            self.prepare_morsels_serial(incoming_side, incoming, output, check, matches)
+        }
+    }
+
+    pub(super) fn prepare_batch_sync(
         &mut self,
         incoming_side: JoinSide,
         incoming: Vec<Incoming>,
@@ -1729,75 +1944,217 @@ impl RunState {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PreparedRuns> {
         check()?;
+        let mut matches = self.init_input_matches(&output)?;
+        let (prepared, runs, next_run, next_row_id) =
+            self.prepare_morsels_sync(incoming_side, incoming, &output, check, &mut matches)?;
+        let update = self.prepare_side_update_sync(incoming_side, runs, &output)?;
+        let (outputs, next_output, planned) = self.build_or_plan_outputs_sync(
+            prepared,
+            incoming_side,
+            update.is_none(),
+            &output,
+            matches.count,
+            check,
+        )?;
+        self.finalize_prepared_runs(
+            PreparedFinalize {
+                incoming_side,
+                matches,
+                next_run,
+                next_row_id,
+                outputs,
+                next_output,
+                planned,
+                update,
+            },
+            &output,
+            check,
+        )
+    }
+
+    fn init_input_matches(&mut self, output: &RunOutputContext<'_>) -> Result<InputMatches> {
         let mut matches = InputMatches::default();
         if let Some(input) = output.anti_left {
             matches.count = input.null_ids.len();
             self.check_match_limit(matches.count)?;
         }
-        let (prepared, runs, next_run, next_row_id) = if self
-            .can_parallel_prepare_inner(&incoming, output.join_type)
-        {
-            finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, &mut matches)?
+        Ok(matches)
+    }
+
+    async fn prepare_morsels_async(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        output: &RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        let total_rows: usize = incoming.iter().map(Incoming::len).sum();
+        let lanes = if output.join_type == StreamJoinType::Inner {
+            stream_parallel::stream_lanes(context, incoming.len(), total_rows)
         } else {
-            self.prepare_morsels_serial(incoming_side, incoming, &output, check, &mut matches)?
+            1
         };
+        if lanes >= 2 {
+            return stream_parallel::prepare_inner_stream_parallel(
+                self,
+                incoming_side,
+                incoming,
+                matches,
+                lanes,
+                context,
+            )
+            .await;
+        }
+        if self.can_parallel_prepare_inner(&incoming, output.join_type) {
+            return finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, matches);
+        }
+        self.prepare_morsels_serial(
+            incoming_side,
+            incoming,
+            output,
+            &mut || context.check_cancelled(),
+            matches,
+        )
+    }
+
+    async fn prepare_side_update_async(
+        &self,
+        incoming_side: JoinSide,
+        runs: Vec<Arc<Run>>,
+        #[cfg_attr(not(feature = "benchmark-internals"), allow(unused_variables))]
+        output: &RunOutputContext<'_>,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<Option<SideUpdate>> {
+        if runs.is_empty() {
+            return Ok(None);
+        }
         #[cfg(feature = "benchmark-internals")]
-        let merge_span = output.trace.map(|trace| {
+        let _merge_span = output.trace.map(|trace| {
             trace.stage(
                 &self.name,
                 "run_merge",
                 runs.iter().map(|run| run.len()).sum(),
             )
         });
-        let update = if runs.is_empty() {
-            None
-        } else {
-            Some(SideUpdate::prepare(
-                &self.sides[incoming_side.index()],
-                runs,
-                self.limits,
-                self.finite_parallel_workers,
-            )?)
-        };
+        let update = SideUpdate::prepare_async(
+            &self.sides[incoming_side.index()],
+            runs,
+            self.limits,
+            self.finite_parallel_workers,
+            context,
+        )
+        .await?;
+        Ok(Some(update))
+    }
+
+    fn prepare_side_update_sync(
+        &self,
+        incoming_side: JoinSide,
+        runs: Vec<Arc<Run>>,
+        #[cfg_attr(not(feature = "benchmark-internals"), allow(unused_variables))]
+        output: &RunOutputContext<'_>,
+    ) -> Result<Option<SideUpdate>> {
+        if runs.is_empty() {
+            return Ok(None);
+        }
         #[cfg(feature = "benchmark-internals")]
-        drop(merge_span);
+        let _merge_span = output.trace.map(|trace| {
+            trace.stage(
+                &self.name,
+                "run_merge",
+                runs.iter().map(|run| run.len()).sum(),
+            )
+        });
+        let update = SideUpdate::prepare(
+            &self.sides[incoming_side.index()],
+            runs,
+            self.limits,
+            self.finite_parallel_workers,
+        )?;
+        Ok(Some(update))
+    }
+
+    async fn build_or_plan_outputs_async(
+        &self,
+        prepared: Vec<Prepared>,
+        incoming_side: JoinSide,
+        no_update: bool,
+        output: &RunOutputContext<'_>,
+        matched_rows: usize,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<BuiltOutputs> {
         let pack = can_pack_dense_outputs(
             &prepared,
             incoming_side,
-            update.is_none(),
+            no_update,
             output.pack_terminal_equi,
         );
-        let planned = if !pack && output.can_defer_fanout(matches.count) {
-            PlannedOutput::prepare(&prepared, self, &output, check)?
-        } else {
-            None
-        };
-        let (mut outputs, mut next_output, planned) = if let Some(mut plan) = planned {
-            plan.pieces = prepared;
-            (Vec::new(), plan.next_output, Some(plan))
-        } else {
-            let (outputs, next) = self.materialize_outputs(prepared, &output, pack, check)?;
-            (outputs, next, None)
-        };
+        if !pack
+            && output.can_defer_fanout(matched_rows)
+            && let Some(mut plan) =
+                PlannedOutput::prepare(&prepared, self, output, &mut || context.check_cancelled())?
+        {
+            plan.pieces = Arc::from(prepared);
+            return Ok((Vec::new(), plan.next_output, Some(plan)));
+        }
+        let (outputs, next) = self
+            .materialize_outputs_async(prepared, output, pack, context)
+            .await?;
+        Ok((outputs, next, None))
+    }
+
+    fn build_or_plan_outputs_sync(
+        &self,
+        prepared: Vec<Prepared>,
+        incoming_side: JoinSide,
+        no_update: bool,
+        output: &RunOutputContext<'_>,
+        matched_rows: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BuiltOutputs> {
+        let pack = can_pack_dense_outputs(
+            &prepared,
+            incoming_side,
+            no_update,
+            output.pack_terminal_equi,
+        );
+        if !pack
+            && output.can_defer_fanout(matched_rows)
+            && let Some(mut plan) = PlannedOutput::prepare(&prepared, self, output, check)?
+        {
+            plan.pieces = Arc::from(prepared);
+            return Ok((Vec::new(), plan.next_output, Some(plan)));
+        }
+        let (outputs, next) = self.materialize_outputs(prepared, output, pack, check)?;
+        Ok((outputs, next, None))
+    }
+
+    fn finalize_prepared_runs(
+        &self,
+        mut data: PreparedFinalize,
+        output: &RunOutputContext<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<PreparedRuns> {
         if let Some(input) = output.anti_left {
-            let batches = input.materialize(self, &matches.absent_ids, &output, check)?;
+            let batches = input.materialize(self, &data.matches.absent_ids, output, check)?;
             if !batches.is_empty() {
-                next_output = next_output_sequence(next_output, batches.len())?;
-                outputs.push(batches);
+                data.next_output = next_output_sequence(data.next_output, batches.len())?;
+                data.outputs.push(batches);
             }
         }
         check()?;
-        matches.witnesses.seal(self);
+        data.matches.witnesses.seal(self);
         Ok(PreparedRuns {
-            incoming_side,
-            matched_rows: matches.count,
-            witnesses: matches.witnesses,
-            row_ids: self.next_row_id(incoming_side)..next_row_id,
-            output_sequences: self.next_output..next_output,
-            outputs,
-            planned,
-            update,
-            next_run,
+            incoming_side: data.incoming_side,
+            matched_rows: data.matches.count,
+            witnesses: data.matches.witnesses,
+            row_ids: self.next_row_id(data.incoming_side)..data.next_row_id,
+            output_sequences: self.next_output..data.next_output,
+            outputs: data.outputs,
+            planned: data.planned,
+            update: data.update,
+            next_run: data.next_run,
         })
     }
 
@@ -1852,6 +2209,29 @@ impl RunState {
         }
         let total_matched: usize = prepared.iter().map(|p| p.probe.len()).sum();
         total_matched >= finite_parallel::MIN_PARALLEL_ROWS
+    }
+
+    async fn materialize_outputs_async(
+        &self,
+        prepared: Vec<Prepared>,
+        output: &RunOutputContext<'_>,
+        pack: bool,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<(Vec<Vec<Batch>>, u64)> {
+        let total_matched: usize = prepared.iter().map(|p| p.probe.len()).sum();
+        let stream_lanes = stream_parallel::stream_lanes(context, prepared.len(), total_matched);
+        if stream_lanes >= 2 {
+            return stream_parallel::materialize_outputs_stream_parallel(
+                self,
+                prepared,
+                output,
+                pack,
+                stream_lanes,
+                context,
+            )
+            .await;
+        }
+        self.materialize_outputs(prepared, output, pack, &mut || context.check_cancelled())
     }
 
     fn materialize_outputs(
@@ -2137,31 +2517,86 @@ impl Prepared {
         metadata: &mut Option<BatchMetadata>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Batch>> {
+        let opposite = if self.incoming_is_left {
+            JoinSide::Right
+        } else {
+            JoinSide::Left
+        };
+        self.materialize_with_side(
+            &state.sides[opposite.index()],
+            &state.name,
+            output,
+            first_sequence,
+            metadata,
+            check,
+        )
+    }
+
+    fn ensure_output_metadata<'a>(
+        metadata: &'a mut Option<BatchMetadata>,
+        name: &str,
+        first_sequence: Option<u64>,
+    ) -> Result<&'a BatchMetadata> {
+        if let Some(template) = metadata {
+            return Ok(template);
+        }
+        Ok(metadata.insert(BatchMetadata::new(
+            name,
+            first_sequence.unwrap_or_default(),
+            BTreeMap::new(),
+        )?))
+    }
+
+    fn materialize_with_side(
+        &self,
+        opposite: &Side,
+        name: &str,
+        output: &RunOutputContext<'_>,
+        first_sequence: Option<u64>,
+        metadata: &mut Option<BatchMetadata>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Batch>> {
         check()?;
         if self.probe.len() == 0 {
             return Ok(Vec::new());
         }
-        let mut payloads = self.payloads(state);
+        let mut payloads = RunPayloads {
+            side: opposite,
+            by_id: BTreeMap::new(),
+            last: None,
+        };
         let (ranges, _) = self.ranges(output, &mut payloads, check)?;
         // Check planned ranges here; byte-budget splits are counted after materialization.
         first_sequence
             .map(|start| next_output_sequence(start, ranges.len()))
             .transpose()?;
-        let metadata = match metadata {
-            Some(template) => template,
-            slot @ None => slot.insert(BatchMetadata::new(
-                &state.name,
-                first_sequence.unwrap_or_default(),
-                BTreeMap::new(),
-            )?),
-        };
+        let template = Self::ensure_output_metadata(metadata, name, first_sequence)?;
+        self.materialize_ranges(
+            template,
+            output,
+            &mut payloads,
+            &ranges,
+            first_sequence,
+            check,
+        )
+    }
+
+    fn materialize_ranges(
+        &self,
+        metadata: &BatchMetadata,
+        output: &RunOutputContext<'_>,
+        payloads: &mut RunPayloads<'_>,
+        ranges: &ChunkRanges,
+        first_sequence: Option<u64>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Batch>> {
         let mut batches = Vec::with_capacity(ranges.len());
         for range in ranges.iter() {
             check()?;
             self.materialize_range(
                 metadata,
                 output,
-                &mut payloads,
+                payloads,
                 range,
                 first_sequence,
                 &mut batches,
@@ -2412,7 +2847,7 @@ pub(super) struct RunStateSnapshot {
     name: String,
     limits: JoinStateLimits,
     bounds: JoinTimeBounds,
-    sides: [Side; 2],
+    sides: [Arc<Side>; 2],
     next_run: u64,
     next_output: u64,
     match_limit_failures: u64,
@@ -2746,7 +3181,7 @@ fn test_left_semi_repeated_right_windows_scan_eligibility_once_per_batch() {
     output.join_type = StreamJoinType::LeftSemi;
     ELIGIBILITY_READS.set(0);
     let prepared = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![fanout_input(64, 99, true)],
             output,
@@ -2835,7 +3270,7 @@ fn packed_output_checks_only_final_envelope_sequences() {
             .collect()
     };
     let prepared = state
-        .prepare_batch(JoinSide::Left, morsels(0), output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Left, morsels(0), output, &mut || Ok(()))
         .unwrap();
     let envelopes = prepared.commit(&mut state).unwrap();
     let [envelope] = envelopes[0].as_slice() else {
@@ -2847,7 +3282,7 @@ fn packed_output_checks_only_final_envelope_sequences() {
 
     let fingerprint = state.snapshot().fingerprint();
     let error = state
-        .prepare_batch(JoinSide::Left, morsels(2), output, &mut || Ok(()))
+        .prepare_batch_sync(JoinSide::Left, morsels(2), output, &mut || Ok(()))
         .err()
         .expect("the next output frontier cannot advance");
     assert!(error.to_string().contains("output sequence overflowed"));

@@ -152,8 +152,9 @@ impl Witnesses {
 
     pub(super) fn commit(self, state: &mut RunState) {
         let left = JoinSide::Left.index();
+        let left_side = std::sync::Arc::make_mut(&mut state.sides[left]);
         for (group, selected) in self.groups {
-            let bucket = state.sides[left]
+            let bucket = left_side
                 .buckets
                 .get_mut(&group)
                 .expect("prepared left bucket");

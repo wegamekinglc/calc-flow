@@ -79,6 +79,7 @@ mod signed_rows;
 mod signed_rows_tests;
 mod slab;
 use cumulative::TypedCumulativeState;
+pub(super) use slab::PERIODIC_MIN_PARALLEL_ROWS;
 mod sorted;
 pub(super) use sorted::SortedRollingState;
 pub(super) mod entity_parallel;

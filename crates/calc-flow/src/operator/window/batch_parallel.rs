@@ -633,7 +633,7 @@ fn try_ungrouped_tumbling_record(
     Ok(scratch.into_sorted_entries())
 }
 
-fn flush_ungrouped_run(
+pub(super) fn flush_ungrouped_run(
     scratch: &mut BatchScratch<'_>,
     columns: &RecordColumns<'_>,
     active_slot: &mut Option<(usize, usize)>,

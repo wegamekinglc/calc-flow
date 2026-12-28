@@ -1,11 +1,14 @@
 //! Synchronous execution for admitted cross-section operators.
 
+use std::cmp::Ordering;
+
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::{
-    CrossSectionOperator, Groups, StateCharge, bounded_pending_columnar_charge,
-    build_grouped_record, chunk_output_record, columnar, operator_error, read_rows,
+    CrossSectionOperator, Groups, PendingColumnarChunk, StateCharge,
+    bounded_pending_columnar_charge, build_grouped_record, chunk_output_record, columnar,
+    operator_error, read_rows,
 };
 use crate::{
     Batch, Epoch, EventTime, JsonMap, OperatorMetadata, OperatorStateSnapshot, Port, Result,
@@ -111,56 +114,85 @@ impl SyncCrossSectionOperator {
             && self.inner.state.groups.is_empty()
     }
 
-    fn checked_admitted_charge(
-        &self,
-        incoming: &RecordBatch,
-        node_id: &str,
-    ) -> Result<Option<StateCharge>> {
-        let Some(incoming_charge) =
-            bounded_pending_columnar_charge(incoming, &self.inner.compiled, node_id)?
-        else {
-            return Ok(None);
-        };
+    fn push_pending_columnar(
+        &mut self,
+        incoming: RecordBatch,
+        incoming_charge: StateCharge,
+        context: &SyncContext<'_>,
+    ) -> Result<bool> {
         let Ok(charge) = self
             .inner
             .state
             .charge
-            .checked_add(incoming_charge, node_id)
+            .checked_add(incoming_charge, context.operator_id())
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        Ok(self
-            .inner
-            .state_budget
-            .allows(charge.rows, charge.bytes)
-            .then_some(charge))
-    }
-
-    fn join_or_init_columnar(&self, incoming: RecordBatch) -> Option<RecordBatch> {
-        match &self.inner.state.pending_columnar {
-            Some(pending) => columnar::join_advancing(pending, &incoming, &self.inner.compiled),
-            None => Some(incoming),
+        if !self.inner.state_budget.allows(charge.rows, charge.bytes) {
+            return Ok(false);
         }
+        record_late_metrics(context, LateMetricDelta::default())?;
+        self.inner
+            .state
+            .pending_columnar
+            .push_back(PendingColumnarChunk {
+                record: incoming,
+                charge: incoming_charge,
+            });
+        self.inner.state.charge = charge;
+        self.install_identity(context);
+        Ok(true)
     }
 
-    fn try_stage_columnar(
-        &self,
-        batch: &Batch,
+    fn join_pending_columnar_boundary(
+        &mut self,
+        incoming: &RecordBatch,
         context: &SyncContext<'_>,
-    ) -> Result<Option<(RecordBatch, StateCharge)>> {
-        let Some(incoming) = columnar::ordered_record(
-            batch.table_payload()?.batches(),
-            &self.inner.compiled,
-            context.input_watermark(),
-        ) else {
-            return Ok(None);
+    ) -> Result<bool> {
+        let node_id = context.operator_id();
+        let (head, tail, replaced) = self.inner.split_back_tail();
+        let Some((head_chunk, joined_chunk)) = self
+            .inner
+            .prepare_boundary_chunks(incoming, head, &tail, node_id)?
+        else {
+            return Ok(false);
         };
-        let Some(charge) = self.checked_admitted_charge(&incoming, context.operator_id())? else {
-            return Ok(None);
+        let Some(next_charge) = self.inner.boundary_replacement_charge(
+            replaced,
+            head_chunk.as_ref().map(|chunk| chunk.charge),
+            joined_chunk.charge,
+            node_id,
+        )?
+        else {
+            return Ok(false);
         };
-        Ok(self
-            .join_or_init_columnar(incoming)
-            .map(|record| (record, charge)))
+        record_late_metrics(context, LateMetricDelta::default())?;
+        self.inner.state.pending_columnar.pop_back();
+        if let Some(head_chunk) = head_chunk {
+            self.inner.state.pending_columnar.push_back(head_chunk);
+        }
+        self.inner.state.pending_columnar.push_back(joined_chunk);
+        self.inner.state.charge = next_charge;
+        self.install_identity(context);
+        Ok(true)
+    }
+
+    fn append_pending_columnar(
+        &mut self,
+        incoming: RecordBatch,
+        incoming_charge: StateCharge,
+        context: &SyncContext<'_>,
+    ) -> Result<bool> {
+        let Some(back) = self.inner.state.pending_columnar.back() else {
+            return self.push_pending_columnar(incoming, incoming_charge, context);
+        };
+        let back_last = columnar::last_time(&back.record, &self.inner.compiled);
+        let in_first = columnar::first_time(&incoming, &self.inner.compiled);
+        match back_last.cmp(&in_first) {
+            Ordering::Less => self.push_pending_columnar(incoming, incoming_charge, context),
+            Ordering::Equal => self.join_pending_columnar_boundary(&incoming, context),
+            Ordering::Greater => Ok(false),
+        }
     }
 
     fn try_buffer_columnar(&mut self, batch: &Batch, context: &SyncContext<'_>) -> Result<bool> {
@@ -168,14 +200,22 @@ impl SyncCrossSectionOperator {
             return Ok(false);
         }
         self.validate_data(batch, context)?;
-        let Some((record, charge)) = self.try_stage_columnar(batch, context)? else {
+        let Some(incoming) = columnar::ordered_record(
+            batch.table_payload()?.batches(),
+            &self.inner.compiled,
+            context.input_watermark(),
+        ) else {
             return Ok(false);
         };
-        record_late_metrics(context, LateMetricDelta::default())?;
-        self.inner.state.pending_columnar = Some(record);
-        self.inner.state.charge = charge;
-        self.install_identity(context);
-        Ok(true)
+        let Some(incoming_charge) = bounded_pending_columnar_charge(
+            &incoming,
+            &self.inner.compiled,
+            context.operator_id(),
+        )?
+        else {
+            return Ok(false);
+        };
+        self.append_pending_columnar(incoming, incoming_charge, context)
     }
 
     fn prepare_accepted_data(
@@ -217,13 +257,11 @@ impl SyncCrossSectionOperator {
         self.inner
             .materialize_pending_columnar(context.operator_id())?;
         let result = self.accept_data(batch, context);
-        if result.is_err()
-            && let Some(record) = pending
-        {
+        if result.is_err() && !pending.is_empty() {
             self.inner.state.groups.clear();
             self.inner.state.identity_groups.clear();
             self.inner.state.charge = pending_charge;
-            self.inner.state.pending_columnar = Some(record);
+            self.inner.state.pending_columnar = pending;
         }
         result
     }
@@ -274,49 +312,23 @@ impl SyncCrossSectionOperator {
         self.emit_record(&record, context, out)
     }
 
-    fn emit_columnar_partial(
-        &mut self,
-        input: &RecordBatch,
-        closed: usize,
-        context: &SyncContext<'_>,
-        out: &mut Emitter,
-    ) -> Result<bool> {
-        let Some(tail) = columnar::compact_last_group(
-            input,
-            closed,
-            &self.inner.compiled,
-            context.operator_id(),
-        )?
-        else {
-            return Ok(false);
-        };
-        let charge =
-            bounded_pending_columnar_charge(&tail, &self.inner.compiled, context.operator_id())?
-                .expect("a compacted columnar group has bounded state");
-        self.emit_columnar(&input.slice(0, closed), context, out)?;
-        self.inner.state.pending_columnar = Some(tail);
-        self.inner.state.charge = charge;
-        Ok(true)
-    }
-
     fn emit_columnar_prefix(
         &mut self,
-        input: &RecordBatch,
         watermark: EventTime,
         context: &SyncContext<'_>,
         out: &mut Emitter,
-    ) -> Result<bool> {
-        let closed = columnar::closed_rows(input, &self.inner.compiled, watermark);
-        if closed == 0 {
-            return Ok(true);
+    ) -> Result<()> {
+        let node_id = context.operator_id();
+        let (to_emit, full_closed, partial_tail) =
+            self.inner.plan_closed_columnar_prefix(watermark, node_id)?;
+        if to_emit.is_empty() {
+            return Ok(());
         }
-        if closed == input.num_rows() {
-            self.emit_columnar(input, context, out)?;
-            self.inner.state.pending_columnar = None;
-            self.inner.state.charge = StateCharge::default();
-            return Ok(true);
+        for record in &to_emit {
+            self.emit_columnar(record, context, out)?;
         }
-        self.emit_columnar_partial(input, closed, context, out)
+        self.inner
+            .commit_closed_columnar_prefix(full_closed, partial_tail, node_id)
     }
 
     fn emit_groups(
@@ -343,12 +355,8 @@ impl SyncCrossSectionOperator {
         context: &SyncContext<'_>,
         out: &mut Emitter,
     ) -> Result<()> {
-        if let Some(record) = self.inner.state.pending_columnar.clone() {
-            if self.emit_columnar_prefix(&record, watermark, context, out)? {
-                return Ok(());
-            }
-            self.inner
-                .materialize_pending_columnar(context.operator_id())?;
+        if !self.inner.state.pending_columnar.is_empty() {
+            return self.emit_columnar_prefix(watermark, context, out);
         }
         let closing = self
             .inner
@@ -385,19 +393,36 @@ impl SyncCrossSectionOperator {
         Ok(())
     }
 
+    fn emit_pending_columnar_end(
+        &mut self,
+        context: &SyncContext<'_>,
+        out: &mut Emitter,
+    ) -> Result<()> {
+        let records: Vec<RecordBatch> = self
+            .inner
+            .state
+            .pending_columnar
+            .iter()
+            .map(|chunk| chunk.record.clone())
+            .collect();
+        for record in &records {
+            self.emit_columnar(record, context, out)?;
+        }
+        self.inner.state.pending_columnar.clear();
+        self.inner.state.charge = StateCharge::default();
+        self.install_identity(context);
+        self.inner.state.ended = true;
+        Ok(())
+    }
+
     fn end(&mut self, context: &SyncContext<'_>, out: &mut Emitter) -> Result<()> {
         context.check_cancelled()?;
         self.observe(context)?;
         if self.inner.state.ended {
             return Ok(());
         }
-        if let Some(record) = self.inner.state.pending_columnar.clone() {
-            self.emit_columnar(&record, context, out)?;
-            self.inner.state.pending_columnar = None;
-            self.inner.state.charge = StateCharge::default();
-            self.install_identity(context);
-            self.inner.state.ended = true;
-            return Ok(());
+        if !self.inner.state.pending_columnar.is_empty() {
+            return self.emit_pending_columnar_end(context, out);
         }
         let groups = std::mem::take(&mut self.inner.state.groups);
         let identity_groups = std::mem::take(&mut self.inner.state.identity_groups);
@@ -666,6 +691,79 @@ mod tests {
         assert_eq!(sink.0.lock().affected_batches, 1);
         restored.on_end(&mut cx, &mut emitter).unwrap();
         assert!(emitter.pop().is_none());
+    }
+
+    #[test]
+    fn sync_cross_section_buffers_advancing_and_boundary_chunks_with_watermark_drain() {
+        let sink = Arc::new(RecordingLateSink(parking_lot::Mutex::new(
+            LateMetricDelta::default(),
+        )));
+        let spec = test_spec(
+            LatePolicySpec::Error {
+                scope: LateErrorScope::Envelope,
+            },
+            0,
+        );
+        let mut sync_op = CrossSectionOperator::new("cs_deque", test_schema(), spec)
+            .unwrap()
+            .into_sync();
+        let (mut cx, mut emitter) = make_sync_harness("cs_deque", &sync_op, sink);
+
+        // Advancing timestamps push O(1) chunks; equal-timestamp tail joins boundary only.
+        sync_op
+            .on_data(
+                0,
+                make_batch(&[(10, "a", 1, 10.0), (10, "b", 2, 20.0)]),
+                &mut cx,
+                &mut emitter,
+            )
+            .unwrap();
+        sync_op
+            .on_data(0, make_batch(&[(20, "a", 3, 30.0)]), &mut cx, &mut emitter)
+            .unwrap();
+        sync_op
+            .on_data(
+                0,
+                make_batch(&[(20, "b", 4, 50.0), (30, "a", 5, 100.0)]),
+                &mut cx,
+                &mut emitter,
+            )
+            .unwrap();
+        assert_eq!(sync_op.inner.state.pending_columnar.len(), 2);
+
+        sync_op
+            .on_watermark(EventTime::from_micros(20), &mut cx, &mut emitter)
+            .unwrap();
+        assert_eq!(sync_op.inner.state.pending_columnar.len(), 1);
+        let mut values = Vec::new();
+        while let Some(msg) = emitter.pop() {
+            let batch = msg.message.as_data().unwrap().table_payload().unwrap();
+            for rec in batch.batches() {
+                let col = rec
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                values.extend(col.values().iter().copied());
+            }
+        }
+        assert_eq!(values, vec![-5.0, 5.0, -10.0, 10.0]);
+
+        sync_op.on_end(&mut cx, &mut emitter).unwrap();
+        assert!(sync_op.inner.state.pending_columnar.is_empty());
+        let tail = emitter.pop().expect("emitted trailing group");
+        let tail_demean = tail
+            .message
+            .as_data()
+            .unwrap()
+            .table_payload()
+            .unwrap()
+            .batches()[0]
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(tail_demean.values(), &[0.0]);
     }
 
     #[test]

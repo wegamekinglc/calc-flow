@@ -31,6 +31,8 @@ use crate::{
     state::{DualMeanSpec, NumericLane},
 };
 
+pub(in crate::operator::rolling) const PERIODIC_MIN_PARALLEL_ROWS: usize = 250_000;
+
 struct Schedule<'a> {
     owner: &'a JobMorselOwner,
     task_id: TaskId,
@@ -65,7 +67,7 @@ impl PendingSlab<'_> {
         plan: &RollingKernelPlan,
         context: &'a StreamOperatorContext<'_>,
     ) -> Option<Schedule<'a>> {
-        if !context.job().checkpointing() || !plan.periodic_numeric() {
+        if !plan.periodic_numeric() {
             return None;
         }
         let window = plan.paged_max_window();

@@ -59,7 +59,7 @@ impl RunOutputContext<'_> {
 }
 
 pub(super) struct PlannedOutput {
-    pub(super) pieces: Vec<Prepared>,
+    pub(super) pieces: Arc<[Prepared]>,
     ranges: Vec<ChunkRanges>,
     metadata: BatchMetadata,
     pub(super) next_output: u64,
@@ -91,7 +91,7 @@ impl PlannedOutput {
             ranges.push(chunks);
         }
         Ok(Some(Box::new(Self {
-            pieces: Vec::new(),
+            pieces: Arc::from([]),
             ranges,
             metadata: BatchMetadata::new(&state.name, state.next_output, BTreeMap::new())?,
             next_output,
@@ -105,12 +105,32 @@ impl PlannedOutput {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        if state.finite_parallel_workers >= 2 {
+        if state.finite_parallel_workers >= 2 || super::stream_parallel::has_stream_pool(context) {
             let jobs = self.collect_parallel_jobs();
             let total_rows: usize = jobs.iter().map(|(_, range, _)| range.len()).sum();
-            if jobs.len() >= 2 && total_rows >= super::finite_parallel::MIN_PARALLEL_ROWS {
-                return self
-                    .emit_jobs_parallel(state, layout, context, output, &jobs)
+            let stream_lanes =
+                super::stream_parallel::stream_lanes(context, jobs.len(), total_rows);
+            if stream_lanes >= 2 {
+                let target = super::stream_parallel::PlannedEmitTarget {
+                    pieces: &self.pieces,
+                    metadata: &self.metadata,
+                    layout,
+                };
+                return Box::pin(super::stream_parallel::emit_planned_stream_parallel(
+                    state,
+                    target,
+                    &jobs,
+                    stream_lanes,
+                    context,
+                    output,
+                ))
+                .await;
+            }
+            if state.finite_parallel_workers >= 2
+                && jobs.len() >= 2
+                && total_rows >= super::finite_parallel::MIN_PARALLEL_ROWS
+            {
+                return Box::pin(self.emit_jobs_parallel(state, layout, context, output, &jobs))
                     .await;
             }
         }
@@ -247,7 +267,7 @@ impl Prepared {
     // The preflight admits only flat inner joins without computed products.
     // Finish one side before allocating the other side's coordinates. Scatter
     // the resulting columns back to their declared order, including repeats.
-    fn deferred_record(
+    pub(super) fn deferred_record(
         &self,
         name: &str,
         layout: &RunOutputContext<'_>,
@@ -435,7 +455,7 @@ fn mixed_run_windows_allocate_only_interleave_coordinates() {
             .unwrap();
     }
     let plan = state
-        .prepare_batch(
+        .prepare_batch_sync(
             JoinSide::Right,
             vec![fanout_input(32, 400, false)],
             output,
