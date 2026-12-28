@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pyarrow as pa
 import pytest
 
@@ -10,44 +12,56 @@ import calc_flow as cf
 
 def _collect(builder: cf.PipelineBuilder, data: pa.Table) -> pa.Table:
     plan = builder.compile_batch()
-    result = plan.execute(inputs={"input": cf.Batch.from_pyarrow(data)})
+    inputs = {"input": cf.Batch.from_pyarrow(data)}
+    result = asyncio.run(plan.execute_async(inputs))
     return result.outputs["output"].to_pyarrow()
 
 
 @pytest.mark.parametrize(
-    ("expression", "expected"),
+    ("query", "expected"),
     [
-        ("x + (5 / 2)", [3.0, 4.0]),
-        ("x + (abs(-5) / 2)", [3.0, 4.0]),
-        ("x + (round(5) / 2)", [3.0, 4.0]),
-        ("round(5)", [5, 5]),
-        ("round(x) / 2", [0.5, 1.0]),
-        ("x + (coalesce(5, 4) / 2)", [3.0, 4.0]),
-        ("x + ((5 * 2) / 3)", [4.0, 5.0]),
-        ("x + (CASE WHEN x = 1 THEN 3 ELSE 5 END / 2)", [2.0, 4.0]),
-        ("x + (9223372036854775807 - 9223372036854775806)", [2.0, 3.0]),
-        ("x + (-9223372036854775808 + 9223372036854775807)", [0.0, 1.0]),
-        ("x + (9223372036854775809 - 9223372036854775808)", [2.0, 3.0]),
-        ("x + (5.0 / 2)", [3.5, 4.5]),
-        ("5 / 2", [2, 2]),
-        ("5 / 2 = 2", [True, True]),
+        ("SELECT x + (5 / 2) AS n FROM input", [3.0, 4.0]),
+        ("SELECT x + (abs(-5) / 2) AS n FROM input", [3.0, 4.0]),
+        ("SELECT x + (round(5) / 2) AS n FROM input", [3.0, 4.0]),
+        ("SELECT round(5) AS n FROM input", [5, 5]),
+        ("SELECT round(x) / 2 AS n FROM input", [0.5, 1.0]),
+        ("SELECT x + (coalesce(5, 4) / 2) AS n FROM input", [3.0, 4.0]),
+        ("SELECT x + ((5 * 2) / 3) AS n FROM input", [4.0, 5.0]),
+        (
+            "SELECT x + (CASE WHEN x = 1 THEN 3 ELSE 5 END / 2) AS n FROM input",
+            [2.0, 4.0],
+        ),
+        (
+            "SELECT x + (9223372036854775807 - 9223372036854775806) AS n FROM input",
+            [2.0, 3.0],
+        ),
+        (
+            "SELECT x + (-9223372036854775808 + 9223372036854775807) AS n FROM input",
+            [0.0, 1.0],
+        ),
+        (
+            "SELECT x + (9223372036854775809 - 9223372036854775808) AS n FROM input",
+            [2.0, 3.0],
+        ),
+        ("SELECT x + (5.0 / 2) AS n FROM input", [3.5, 4.5]),
+        ("SELECT 5 / 2 AS n FROM input", [2, 2]),
+        ("SELECT 5 / 2 = 2 AS n FROM input", [True, True]),
     ],
 )
-def test_integer_subexpression_preserves_type_across_projections(expression, expected):
+def test_integer_subexpression_preserves_type_across_projections(query, expected):
     data = pa.table({"x": [1.0, 2.0], "text": ["a", "b"]})
+    projection = query.removeprefix("SELECT ").removesuffix(" FROM input")
 
     def project(*extra):
         builder = cf.PipelineBuilder("math").expression(
-            "calc", "", select=[expression + " AS answer", *extra]
+            "calc", "", select=[projection, *extra]
         )
-        return _collect(builder, data)["answer"].combine_chunks()
+        return _collect(builder, data)["n"].combine_chunks()
 
-    sql = cf.PipelineBuilder("arithmetic").sql(
-        "calc", f"SELECT {expression} AS answer FROM input"
-    )
+    sql = cf.PipelineBuilder("arithmetic").sql("calc", query)
     typed = project("length(text) AS size")
     assert typed.equals(pa.array(expected))
-    assert _collect(sql, data)["answer"].combine_chunks().equals(typed)
+    assert _collect(sql, data)["n"].combine_chunks().equals(typed)
     assert project().equals(typed)
 
 
