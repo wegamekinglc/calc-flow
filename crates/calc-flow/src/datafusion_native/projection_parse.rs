@@ -557,7 +557,8 @@ fn parse_null_target(
 ) -> Option<NullCheckTarget> {
     if let Expr::Column(col) = unwrap_alias(expr) {
         let idx = column_index(col.name(), scan_projection, input_schema)?;
-        return Some(NullCheckTarget::Col(idx));
+        return crate::batch::supports_chunked_nulls(input_schema.field(idx).data_type())
+            .then_some(NullCheckTarget::Col(idx));
     }
     if let Some(e) = parse_float_expr(expr, scan_projection, input_schema) {
         return Some(NullCheckTarget::Float(Box::new(e)));

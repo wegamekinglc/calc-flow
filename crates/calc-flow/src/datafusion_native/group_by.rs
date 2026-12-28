@@ -177,7 +177,11 @@ fn parse_count_arg(expr: &Expr, proj: Option<&[usize]>, schema: &Schema) -> Opti
             | ScalarValue::UInt64(Some(1)),
             _,
         ) => Some(AggOp::CountAll),
-        Expr::Column(c) => Some(AggOp::CountCol(col_idx(c.name(), proj, schema)?)),
+        Expr::Column(c) => {
+            let idx = col_idx(c.name(), proj, schema)?;
+            crate::batch::supports_chunked_nulls(schema.field(idx).data_type())
+                .then_some(AggOp::CountCol(idx))
+        }
         _ => None,
     }
 }
@@ -1068,7 +1072,7 @@ fn f64_from_total_key(key: u64) -> f64 {
 }
 
 fn col_has_any_null(batches: &[RecordBatch], col: usize) -> bool {
-    batches.iter().any(|b| b.column(col).null_count() != 0)
+    batches.iter().any(|b| b.column(col).is_nullable())
 }
 
 enum AggState {
@@ -1443,14 +1447,12 @@ fn update_avg(
 }
 
 fn update_count_col(counts: &mut [i64], col: &dyn Array, start: usize, ids: &[u16]) {
-    if col.null_count() == 0 {
-        for &g in ids {
-            counts[usize::from(g)] += 1;
+    if let Some(validity) = crate::batch::chunk_nulls(col, start, ids.len()) {
+        for (i, &g) in ids.iter().enumerate() {
+            counts[usize::from(g)] += i64::from(validity.is_valid(i));
         }
-        return;
-    }
-    for (i, &g) in ids.iter().enumerate() {
-        if col.is_valid(start + i) {
+    } else {
+        for &g in ids {
             counts[usize::from(g)] += 1;
         }
     }

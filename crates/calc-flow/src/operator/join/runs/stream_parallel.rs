@@ -415,7 +415,7 @@ struct PlannedWaveTarget<'a> {
 pub(super) async fn emit_planned_stream_parallel(
     state: &RunState,
     target: PlannedEmitTarget<'_>,
-    jobs: &[(usize, Range<usize>, u64)],
+    waves: impl Iterator<Item = super::delivery::GatherWave>,
     lanes: usize,
     context: &StreamOperatorContext<'_>,
     output: &mut dyn StreamCollector,
@@ -428,8 +428,8 @@ pub(super) async fn emit_planned_stream_parallel(
         pieces: target.pieces,
         metadata: target.metadata,
     };
-    for wave in jobs.chunks(lanes) {
-        emit_planned_wave(&runner, &wave_target, wave, context, output).await?;
+    for wave in waves {
+        emit_planned_wave(&runner, &wave_target, &wave, context, output).await?;
     }
     Ok(())
 }

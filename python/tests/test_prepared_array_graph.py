@@ -17,6 +17,27 @@ def _runtime() -> cf.Runtime:
     return runtime
 
 
+def test_fused_scratch_includes_every_concurrent_tile(monkeypatch):
+    monkeypatch.setenv("TOKIO_WORKER_THREADS", "2")
+    x = cf.array_input("x", dtype="float64", shape=(None,))
+    program = cf.Program("tiles", mode="batch", outputs={"z": (x * x) + x})
+    runtime = _runtime()
+    size = 65_536
+    data = {"x": array.asarray(pa.array(np.full(size, 3.0)))}
+    peak = size * 8 + np.dtype(np.uintp).itemsize + 2 * 256 * 8
+
+    def run(limit):
+        plan = program.prepare_arrays(
+            runtime=runtime,
+            array_options=array.ArrayExecutionOptions(max_allocation_bytes=limit),
+        )
+        return plan.run(data)["z"].to_arrow()
+
+    with pytest.raises(cf.ConfigError, match="scratch.bytes"):
+        run(peak - 1)
+    assert run(peak).equals(pa.array(np.full(size, 12.0)))
+
+
 def test_prepare_arrays_shares_named_input_and_output_aliases() -> None:
     values = np.frombuffer(np.arange(10.0).tobytes(), dtype=np.float64)[2:]
     source = array.asarray(values, copy=False)

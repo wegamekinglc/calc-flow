@@ -7,15 +7,13 @@ use std::{
 
 use datafusion::arrow::{
     array::Array,
-    datatypes::{Schema, SchemaRef},
+    buffer::NullBuffer,
+    datatypes::{DataType, Schema, SchemaRef},
     error::ArrowError,
     record_batch::{RecordBatch, RecordBatchOptions},
 };
 #[cfg(test)]
-use datafusion::arrow::{
-    buffer::Buffer,
-    datatypes::{DataType, Field},
-};
+use datafusion::arrow::{buffer::Buffer, datatypes::Field};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +27,32 @@ pub(crate) use native_static::{NativeStaticOwned, NativeStaticValues};
 #[cfg(test)]
 #[path = "batch/arrow_run_end_validation_tests.rs"]
 mod arrow_run_end_validation_tests;
+
+/// Computing logical nulls for a sliced run array scans earlier runs. Leave
+/// that work to the full-batch plan instead of repeating it for each chunk.
+pub(crate) fn supports_chunked_nulls(data_type: &DataType) -> bool {
+    !matches!(data_type, DataType::RunEndEncoded(..))
+}
+
+/// Arrow types whose physical validity bitmap can omit logical nulls.
+pub(crate) fn has_indirect_validity(column: &dyn Array) -> bool {
+    matches!(
+        column.data_type(),
+        DataType::Dictionary(..)
+            | DataType::RunEndEncoded(..)
+            | DataType::Union(..)
+            | DataType::Null
+    )
+}
+
+/// Bound logical bitmap materialization to the current execution chunk.
+pub(crate) fn chunk_nulls(column: &dyn Array, start: usize, len: usize) -> Option<NullBuffer> {
+    if has_indirect_validity(column) {
+        column.slice(start, len).logical_nulls()
+    } else {
+        column.nulls().map(|bits| bits.slice(start, len))
+    }
+}
 
 /// Adds `addend` to `total`, reporting overflow as a typed error (spec S10.2:
 /// byte and row sums use checked arithmetic; overflow is a typed error).

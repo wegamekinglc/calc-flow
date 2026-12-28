@@ -22,8 +22,8 @@ use crate::{
     Result,
     operator::cross_section::{
         CompiledCrossSectionOutput, NullPlacement, RankTieMethod, SortDirection,
-        StatisticAccumulator, apply_statistic, operator_error, regression_residual_pairs,
-        statistic_transform, winsorized_value,
+        StatisticAccumulator, apply_statistic, interpolate_quantile, operator_error,
+        regression_residual_pairs, statistic_transform, winsorized_value,
     },
 };
 
@@ -717,34 +717,6 @@ fn eval_residual_slice(
         return eval_residual_nullable(x, y, times, &range, min_samples, check);
     }
     eval_residual_dense(x.values, y.values, times, range, min_samples, check)
-}
-
-fn interpolate_infinite(lower: f64, upper: f64) -> Option<f64> {
-    if lower == f64::NEG_INFINITY {
-        return Some(if upper == f64::INFINITY {
-            f64::NAN
-        } else {
-            f64::NEG_INFINITY
-        });
-    }
-    (upper == f64::INFINITY).then_some(f64::INFINITY)
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "matches indexed_quantile exact Type-7 quantile index conversion"
-)]
-fn interpolate_quantile(lower: f64, upper: f64, scaled: f64, lo_idx: usize, hi_idx: usize) -> f64 {
-    if lo_idx == hi_idx || lower.to_bits() == upper.to_bits() {
-        return lower;
-    }
-    if let Some(value) = interpolate_infinite(lower, upper) {
-        return value;
-    }
-    let fraction = scaled - lo_idx as f64;
-    lower + fraction * (upper - lower)
 }
 
 #[allow(
@@ -1669,6 +1641,15 @@ mod tests {
             let actual = (!bools.is_null(idx)).then(|| bools.value(idx));
             assert_eq!(actual, *exp, "idx={idx}");
         }
+    }
+
+    #[test]
+    fn finite_extremes_preserve_quickselect_quantiles() {
+        let mut values = [1e308, -1e308];
+        assert_eq!(
+            super::quickselect_quantile_pair(&mut values, 0.25, 0.75),
+            (-5e307, 5e307)
+        );
     }
 
     #[test]

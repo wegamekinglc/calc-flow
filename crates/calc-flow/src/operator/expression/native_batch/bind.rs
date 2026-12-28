@@ -314,6 +314,13 @@ fn parse_i64_literal(expr: &Expr) -> Option<i64> {
 fn parse_f64_literal(expr: &Expr) -> Option<f64> {
     match unwrap_nested(expr) {
         Expr::Value(v) => match &v.value {
+            // An unsigned magnitude can also be the operand of unary minus
+            // at i64::MIN. Let the SQL planner resolve the signed type.
+            Value::Number(s, false)
+                if s.len() >= 19 && !s.contains(['.', 'e', 'E']) && s.parse::<i64>().is_err() =>
+            {
+                None
+            }
             Value::Number(s, false) => s.parse::<f64>().ok().filter(|f| f.is_finite()),
             _ => None,
         },
@@ -666,6 +673,16 @@ fn bind_float_binary(
     let arith = map_bin_arith(op)?;
     let (l, ln) = bind_float_operand(left, input)?;
     let (r, rn) = bind_float_operand(right, input)?;
+    // Integer subtrees must be evaluated before any enclosing float coercion.
+    // The integer binder handles supported projections. Defer ambiguous mixed
+    // trees (including integer division) to the typed DataFusion plan.
+    if !matches!(l, FloatExpr::Col(_) | FloatExpr::Binary { .. })
+        && !matches!(r, FloatExpr::Col(_) | FloatExpr::Binary { .. })
+        && bind_int(left, input).is_some()
+        && bind_int(right, input).is_some()
+    {
+        return None;
+    }
     Some((
         FloatExpr::Binary {
             op: arith,
@@ -1306,8 +1323,9 @@ fn bind_bool_case_or_coalesce(expr: &Expr, input: &Schema) -> Option<(BoolExpr, 
 
 fn bind_null_target(expr: &Expr, input: &Schema) -> Option<NullCheckTarget> {
     if let Some(name) = column_ident(expr) {
-        let (idx, _) = lookup_col(input, &name)?;
-        return Some(NullCheckTarget::Col(idx));
+        let (idx, field) = lookup_col(input, &name)?;
+        return crate::batch::supports_chunked_nulls(field.data_type())
+            .then_some(NullCheckTarget::Col(idx));
     }
     if let Some((e, _)) = bind_bool(expr, input) {
         return Some(NullCheckTarget::Bool(Box::new(e)));

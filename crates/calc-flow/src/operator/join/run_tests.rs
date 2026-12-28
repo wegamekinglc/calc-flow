@@ -1863,6 +1863,123 @@ fn fixed_fanout_plan_does_not_allocate_per_output_chunk() {
 }
 
 #[test]
+fn fixed_fanout_delivery_only_prepares_one_wave_before_refusal_or_cancellation() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let owner = JobMorselOwner::new(1, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
+    let schema = output_schema();
+    let mut output =
+        RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::new(1, 1024).unwrap());
+    output.defer_fanout = true;
+    for (managed, cancelled) in [(true, false), (true, true), (false, false)] {
+        let (mut state, right) = deferred_fanout(256);
+        let token = crate::CancellationToken::new();
+        let mut job =
+            crate::StreamJobContext::new(1, "join", crate::JsonMap::new(), None, token.clone());
+        if managed {
+            job = job.with_morsel_owner(owner.clone());
+        } else {
+            state.set_finite_parallel_workers(2);
+        }
+        let context = crate::StreamOperatorContext::new(&job, "join", None);
+        let mut prepared = state
+            .prepare_batch_sync(JoinSide::Right, vec![right], output, &mut || Ok(()))
+            .unwrap();
+        if cancelled {
+            token.cancel();
+        }
+        let mut sink = RangeCollector {
+            reject: (!cancelled).then_some(0),
+            ..RangeCollector::default()
+        };
+        let cost = allocation_counter::measure(|| {
+            let result = runtime.block_on(prepared.emit(&state, output, &context, &mut sink));
+            assert!(
+                matches!(result, Err(crate::CalcFlowError::Cancelled { .. })),
+                "{result:?}"
+            );
+        });
+        assert!(sink.batches.is_empty());
+        assert!(prepared.commit(&mut state).is_err());
+        assert_eq!(state.next_output_sequence(), 0);
+        // 65,536 output chunks would need 2 MiB just for their job descriptors.
+        assert!(cost.bytes_max < 256 * 1024, "{cost:?}");
+    }
+    runtime.block_on(owner.close_and_drain()).unwrap();
+}
+
+#[tokio::test]
+async fn fixed_fanout_parallel_waves_keep_sequences_across_pieces() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
+    let owner = JobMorselOwner::new(1, 2, Arc::default());
+    owner.set_worker_limit_for_test(2);
+    let job = crate::StreamJobContext::new(
+        1,
+        "join",
+        crate::JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    )
+    .with_morsel_owner(owner.clone());
+    let context = crate::StreamOperatorContext::new(&job, "join", None);
+    let schema = output_schema();
+    let mut output = RunOutputContext::new(
+        &schema,
+        Some(&[1, 3]),
+        2,
+        EdgeBudget::new(12_000, 1 << 20).unwrap(),
+    );
+    output.defer_fanout = true;
+    let (mut state, _) = deferred_fanout(256);
+    for start in [0, 6] {
+        let first_row = state.next_row_id(JoinSide::Right);
+        let pieces = [0, 128].map(|offset| {
+            let first_value = 100 + i64::try_from(offset).unwrap();
+            let values = (first_value..first_value + 128).collect::<Vec<_>>();
+            let ids = first_row + offset..first_row + offset + 128;
+            incoming(
+                &record(&[1; 128], &values),
+                vec![GroupId::new(0).unwrap(); 128],
+                &[10; 128],
+                &ids.clone().collect::<Vec<_>>(),
+                vec![false; 128],
+                ids.end,
+            )
+        });
+        let mut prepared = state
+            .prepare_batch_sync(JoinSide::Right, Vec::from(pieces), output, &mut || Ok(()))
+            .unwrap();
+        let mut sink = RangeCollector::default();
+        prepared
+            .emit(&state, output, &context, &mut sink)
+            .await
+            .unwrap();
+        prepared.commit(&mut state).unwrap();
+        assert_eq!(
+            sequences(&sink.batches),
+            (start..start + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            sink.batches.iter().map(Batch::num_rows).collect::<Vec<_>>(),
+            [12_000, 12_000, 8768, 12_000, 12_000, 8768]
+        );
+        assert!(
+            sink.batches
+                .iter()
+                .flat_map(|b| values(b, 1))
+                .eq((0..65_536).map(|i| 100 + i / 256))
+        );
+    }
+    assert!(owner.started_workers() >= 2);
+    owner.close_and_drain().await.unwrap();
+}
+
+#[test]
 fn fixed_fanout_delivery_bounds_temporary_coordinates() {
     let (mut state, right) = deferred_fanout(256);
     let schema = output_schema();

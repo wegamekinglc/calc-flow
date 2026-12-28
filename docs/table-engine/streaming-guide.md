@@ -870,9 +870,19 @@ to enforce application limits. The budget's cumulative input row/byte
 accounting also applies when native compact state is selected.
 
 The compact path for one grouped integer `SUM` uses partitioned native state.
-It routes rows and applies updates serially in slices of up to 4,096 rows.
-This work runs inside the compact operator independently of DataFusion query
-partitions.
+Routing preserves input order in slices of up to 4,096 rows. A managed job
+with at least two pool workers can process a record batch of 131,072 or more
+rows in chunks of up to 262,144 rows when the query has no `WHERE` predicate
+and the group keys and sum argument use only fixed-width input columns.
+Each large chunk must fit the execution memory budget. With insufficient
+workspace the operator keeps the 4,096-row chunks.
+
+Updates can run in parallel across native state partitions when there are
+multiple partitions, at least two pool workers and at least 131,072 rows in
+the current chunk. Smaller chunks, including a short final chunk, update
+serially. These decisions are independent of DataFusion query partitions.
+The [grouped SUM tests](../../crates/calc-flow/src/operator/sql/keyed_sum_tests.rs)
+cover parallel admission and workspace limits.
 
 The general compact aggregate stores `Int64` state and result columns as
 nullable signed integers. Snapshot output and the managed checkpoint worker
@@ -1773,6 +1783,8 @@ For high fan-out inner joins with non-null flat output and no computed
 product, the run core can validate output ranges before delivery and gather
 each chunk on demand. Fixed-width output needs only the row count and stride
 per morsel. Variable-width output keeps explicit byte-checked boundaries.
+Parallel delivery prepares one chunk per active lane and emits the results
+in sequence order before preparing the next set of chunks.
 An inner join can represent all matched rows with one repeated window
 when each incoming key has the same number of retained rows and the
 time bounds cover all of them. Each row still reads its own key bucket.

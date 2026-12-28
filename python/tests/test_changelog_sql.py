@@ -91,6 +91,9 @@ def test_changelog_is_stream_only_single_alias_and_compact_only():
     for query in (
         "SELECT value FROM input",
         "SELECT SUM(value) AS total FROM input GROUP BY key",
+        "SELECT key, key AS k, SUM(value) AS total FROM input GROUP BY key",
+        "SELECT CAST(key AS BIGINT) AS k, SUM(value) AS total FROM input GROUP BY key",
+        "SELECT CAST(value AS BIGINT) AS k, SUM(value) AS t FROM input GROUP BY value",
         "SELECT key, SUM(value) AS total FROM input GROUP BY key ORDER BY key",
         "SELECT key, SUM(value) AS total FROM input GROUP BY key LIMIT 1",
         "SELECT key AS _cf_op, SUM(value) AS total FROM input GROUP BY key",
@@ -98,6 +101,30 @@ def test_changelog_is_stream_only_single_alias_and_compact_only():
     ):
         with pytest.raises((cf.CompileError, cf.ConfigError, cf.ExecutionError)):
             _program(source.changelog_sql(query)).to_project()
+
+
+@pytest.mark.parametrize(
+    "data, key, expected",
+    [
+        ({"val": [2, 5], "key": ["a", "a"]}, "key", "a"),
+        ({"key": [1, 1], "val": [2, 5]}, "key + 1", 2),
+    ],
+)
+def test_changelog_projects_aliased_group_key_from_aggregate_schema(
+    data, key, expected
+):
+    batch = pa.table(data)
+    source = cf.table_input("events", schema=batch.schema)
+    output = source.changelog_sql(
+        f"SELECT SUM(val) AS total, {key} AS k FROM input GROUP BY {key}"
+    )
+    _program(output).to_project()
+
+    async def run():
+        async with output.stream(_tables(batch)) as results:
+            return [table.to_pydict() async for table in results]
+
+    assert asyncio.run(run()) == [{"total": [7], "k": [expected], "_cf_op": ["upsert"]}]
 
 
 def test_changelog_stream_emits_old_and_new_visible_rows_in_group_order():

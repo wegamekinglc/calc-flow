@@ -12,9 +12,11 @@ from calc_flow.symbolic.types import require_non_empty_str
 def sql(query: str, /, **tables: TableExpr) -> TableExpr:
     """Declare SELECT/CTE SQL over explicit table aliases without executing rows.
 
-    SQL has its own row lineage and does not inherit temporal ordering. A stream
-    accepts one alias. Aggregates emit cumulative snapshots after each batch;
-    other SQL evaluates each native batch separately.
+    SQL has its own row lineage and does not inherit temporal ordering.
+    Stream SQL accepts one alias or the UNION ALL subset with a deterministic
+    row-local SELECT per alias and identical output schemas across arms.
+    Aggregates emit cumulative snapshots after each batch. Other queries
+    evaluate each native batch separately. Changelog aggregates require one alias.
     """
     return _sql_declaration("sql", query, tables)
 
