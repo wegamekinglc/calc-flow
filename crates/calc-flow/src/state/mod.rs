@@ -22,10 +22,12 @@ pub(crate) mod v4;
 mod verify;
 
 pub(crate) use preloaded_snapshot::PreloadedSnapshot;
+#[cfg(test)]
+pub(crate) use table::load_rolling_pages;
 pub(crate) use table::{
     DualMeanSpec, EntityId, EntityKey, NumericLane, PublishedRollingPages,
     ROLLING_PARTITION_SEGMENT, RollingPageHandles, RollingPageSettlement, RollingPagesCapture,
-    StateTable, ValueKind, decode_layout7, encode_layout7, load_rolling_pages,
+    StateTable, ValueKind, decode_layout7, encode_layout7, load_rolling_pages_parallel,
     restore_rolling_pages,
 };
 

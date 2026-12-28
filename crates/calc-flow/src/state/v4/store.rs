@@ -11,11 +11,11 @@ use std::{
 
 use super::{
     EncodedObject, NewObject, ObjectPayload, OpaqueObject, Result, V4Handle, V4Manifest,
-    decode_object, decode_opaque, encode_object, encode_opaque, format_error, mismatch,
+    decode_object_owned, decode_opaque_owned, encode_object, encode_opaque, format_error, mismatch,
 };
 use crate::CalcFlowError;
 
-const MAX_WORKERS: usize = 8;
+pub(crate) const MAX_WORKERS: usize = 8;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,6 +204,18 @@ impl V4Store {
         self.persist_encoded(encoded).await
     }
 
+    pub(crate) async fn persist_epoch_batch(
+        &mut self,
+        mut encoded: Vec<EncodedObject>,
+        content_hashes: u64,
+        opaque_blocks: u64,
+    ) -> Result<Vec<EncodedObject>> {
+        sort_encoded(&mut encoded);
+        self.stats.content_hashes += content_hashes;
+        self.stats.opaque_blocks += opaque_blocks;
+        self.persist_encoded(encoded).await
+    }
+
     async fn encode_opaque(
         &self,
         epoch: u64,
@@ -265,10 +277,14 @@ impl V4Store {
     }
 
     pub(crate) fn read_opaque(&mut self, handle: &V4Handle) -> Result<Vec<u8>> {
+        self.stats.recovery_hashes += 1;
+        self.read_opaque_owned(handle)
+    }
+
+    pub(crate) fn read_opaque_owned(&self, handle: &V4Handle) -> Result<Vec<u8>> {
         let path = self.absolute(handle);
         let bytes = std::fs::read(&path).map_err(|source| io_error(&path, source))?;
-        self.stats.recovery_hashes += 1;
-        decode_opaque(handle, &bytes)
+        decode_opaque_owned(handle, bytes)
     }
 
     pub(crate) fn publish_manifest(&mut self, manifest: &V4Manifest) -> Result<PathBuf> {
@@ -321,14 +337,30 @@ impl V4Store {
     }
 
     pub(crate) fn read_object(&mut self, handle: &V4Handle) -> Result<ObjectPayload> {
+        self.stats.recovery_hashes += 1;
+        self.read_object_owned(handle)
+    }
+
+    pub(crate) fn read_object_owned(&self, handle: &V4Handle) -> Result<ObjectPayload> {
         let path = self.absolute(handle);
         let bytes = std::fs::read(&path).map_err(|source| io_error(&path, source))?;
-        self.stats.recovery_hashes += 1;
-        Ok(ObjectPayload::Bytes(decode_object(handle, &bytes)?.body))
+        Ok(ObjectPayload::Bytes(
+            decode_object_owned(handle, bytes)?.body,
+        ))
     }
 
     pub(crate) fn read_typed_object(
         &mut self,
+        handle: &V4Handle,
+        kind: super::ObjectKind,
+        generation: u64,
+    ) -> Result<Vec<u8>> {
+        self.stats.recovery_hashes += 1;
+        self.read_typed_object_owned(handle, kind, generation)
+    }
+
+    pub(crate) fn read_typed_object_owned(
+        &self,
         handle: &V4Handle,
         kind: super::ObjectKind,
         generation: u64,
@@ -339,12 +371,11 @@ impl V4Store {
             .checked_add(1)
             .ok_or_else(|| mismatch("checkpoint-v4 typed object length overflowed".into()))?;
         let file = open_typed_object(&path, handle.byte_len)?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(usize::try_from(handle.byte_len).unwrap_or(0));
         file.take(limit)
             .read_to_end(&mut bytes)
             .map_err(|source| io_error(&path, source))?;
-        self.stats.recovery_hashes += 1;
-        let decoded = decode_object(handle, &bytes)?;
+        let decoded = decode_object_owned(handle, bytes)?;
         if decoded.kind != kind {
             return Err(mismatch("checkpoint-v4 typed object kind differs".into()));
         }
@@ -547,7 +578,7 @@ fn join_v4_worker<R>(handle: std::thread::ScopedJoinHandle<'_, Result<R>>) -> Re
         .unwrap_or_else(|_| Err(format_error("checkpoint-v4 worker panicked".into())))
 }
 
-fn run_parallel_map<T: Sync, R: Send>(
+pub(crate) fn run_parallel_map<T: Sync, R: Send>(
     items: &[T],
     max_workers: usize,
     f: impl Fn(&T) -> Result<R> + Sync,
@@ -577,8 +608,16 @@ fn worker_failure(worker: &str, error: &tokio::task::JoinError) -> CalcFlowError
 
 fn sort_encoded(encoded: &mut [EncodedObject]) {
     encoded.sort_by(|left, right| {
-        (&left.handle.owner, &left.handle.object_id)
-            .cmp(&(&right.handle.owner, &right.handle.object_id))
+        (
+            &left.handle.owner,
+            &left.handle.object_id,
+            &left.handle.relative_path,
+        )
+            .cmp(&(
+                &right.handle.owner,
+                &right.handle.object_id,
+                &right.handle.relative_path,
+            ))
     });
 }
 
@@ -894,5 +933,47 @@ mod tests {
             .join(&encoded[0].handle.relative_path);
         std::fs::remove_file(&target).unwrap();
         assert!(!store.object_exists(&encoded[0].handle));
+    }
+
+    #[tokio::test]
+    async fn persist_epoch_batch_writes_mixed_objects_in_one_pass() {
+        use crate::state::v4::{encode_object, encode_opaque};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        let native = encode_object(&object("native-0"), &root, 4).unwrap();
+        let opaque_bytes = b"sink-opaque-segment".to_vec();
+        let opaque = encode_opaque(
+            &OpaqueObject {
+                owner: "sink".into(),
+                object_id: "seg-0".into(),
+                generation: 4,
+                sha256: hex::encode(Sha256::digest(&opaque_bytes)),
+                bytes: opaque_bytes.clone().into(),
+            },
+            &root,
+            4,
+        )
+        .unwrap();
+        let native_handle = native.handle.clone();
+        let opaque_handle = opaque.handle.clone();
+        store
+            .persist_epoch_batch(vec![native, opaque], 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(store.stats().directory_creation_syncs, 1);
+        assert_eq!(store.stats().content_hashes, 1);
+        assert_eq!(store.stats().opaque_blocks, 1);
+        assert_eq!(store.stats().file_syncs, 2);
+        let ObjectPayload::Bytes(loaded_native) = store.read_object_owned(&native_handle).unwrap()
+        else {
+            panic!("bytes expected")
+        };
+        assert_eq!(loaded_native, b"native-0");
+        assert_eq!(
+            store.read_opaque_owned(&opaque_handle).unwrap(),
+            opaque_bytes
+        );
     }
 }

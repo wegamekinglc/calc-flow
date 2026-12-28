@@ -161,9 +161,12 @@ fn kafka_avro_project_preflights_exact_reader_and_registry() {
     compile(project.clone()).expect("Avro preflights without contacting either service");
     let mut batching = project.clone();
     batching["sources"][0]["options"]["max_messages_per_batch"] = json!(2);
+    batching["sources"][0]["options"]["decode_concurrency"] = json!(4);
+    compile(batching.clone()).expect("Avro ready batching preflights with disabled watermarks");
+    batching["sources"][0]["options"]["auto_offset_reset"] = json!("latest");
     let error = compile(batching).unwrap_err().to_string();
     assert!(
-        error.contains("Avro requires max_messages_per_batch=1"),
+        error.contains("requires auto_offset_reset to be earliest"),
         "{error}"
     );
     project["sources"][0]["options"]["schema"][0]["data_type"] = json!("int32");

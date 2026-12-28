@@ -51,6 +51,7 @@ kafka = [
     "fixed-json",
 ]
 clickhouse = [
+    "arrow/ipc",
     "dep:datafusion",
     "dep:futures-util",
     "dep:hex",
@@ -60,6 +61,7 @@ clickhouse = [
     "reqwest/json",
     "reqwest/query",
     "reqwest/stream",
+    "serde_json/raw_value",
 ]
 http = [
     "dep:reqwest",

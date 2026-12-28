@@ -1,6 +1,6 @@
 //! Ready-only admission for an explicitly assigned Kafka project source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::fixed_json::{FixedGroupDecoder, GroupLayout};
 use crate::protobuf::ProtoGroupDecoder;
 
+use super::avro::{AvroGroupDecoder, Writer as AvroWriter};
 use super::parallel_decode::{DecodePool, PARALLEL_MIN_MESSAGES};
 use super::{
     KafkaDecoder, KafkaOffsetReset, KafkaSourceConfig, POLL_TIMEOUT, connector_failure,
@@ -118,6 +119,14 @@ impl<'c> Iterator for ReadyStreamIter<'_, 'c> {
             }
         }
     }
+}
+
+struct DecodedAvroPrefix {
+    next_offsets: BTreeMap<i32, i64>,
+    sequence: u64,
+    coordinates: Vec<Value>,
+    admitted: usize,
+    poisoned_tail: bool,
 }
 
 struct FixedBudget {
@@ -303,13 +312,50 @@ pub(super) struct ReadyBatching {
     // Sync, and exclusive access to batching lets us reuse buffers via get_mut.
     fixed_decoder: Mutex<Option<FixedGroupDecoder>>,
     proto_decoder: Mutex<Option<ProtoGroupDecoder>>,
+    avro_decoder: Mutex<Option<AvroGroupDecoder>>,
     decode_pool: Mutex<Option<DecodePool>>,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
     next_offsets: BTreeMap<i32, i64>,
     sequence: u64,
     pending: Option<DecodedRecord>,
+    pending_avro: VecDeque<PendingAvroMessage>,
     failure: Option<ConnectorError>,
+}
+
+struct PendingAvroMessage {
+    partition: i32,
+    offset: i64,
+    payload: Option<Vec<u8>>,
+}
+
+struct RawAvroItem<'a> {
+    partition: i32,
+    offset: i64,
+    payload: Option<&'a [u8]>,
+}
+
+impl RawAvroItem<'_> {
+    fn to_pending(&self) -> PendingAvroMessage {
+        PendingAvroMessage {
+            partition: self.partition,
+            offset: self.offset,
+            payload: self.payload.map(<[u8]>::to_vec),
+        }
+    }
+}
+
+struct UniformAvroPrefix<'a> {
+    writer: Arc<AvroWriter>,
+    bodies: Vec<&'a [u8]>,
+    positions: Vec<(i32, i64)>,
+    next_offsets: BTreeMap<i32, i64>,
+    sequence: u64,
+}
+
+enum AvroSliceOutcome {
+    Emit(SourceEvent),
+    SingleFallback(PendingAvroMessage),
 }
 
 impl ReadyBatching {
@@ -346,10 +392,12 @@ impl ReadyBatching {
             fixed_layout,
             fixed_decoder: Mutex::new(None),
             proto_decoder: Mutex::new(None),
+            avro_decoder: Mutex::new(None),
             decode_pool: Mutex::new(decode_pool),
             next_offsets: BTreeMap::new(),
             sequence: 0,
             pending: None,
+            pending_avro: VecDeque::new(),
             failure: None,
         })
     }
@@ -376,7 +424,406 @@ impl ReadyBatching {
         self.next_offsets = offsets;
         self.sequence = sequence;
         self.pending = None;
+        self.pending_avro.clear();
         self.failure = None;
+    }
+
+    pub(super) async fn next_avro(
+        &mut self,
+        consumer: &StreamConsumer,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<SourceEvent> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone().into());
+        }
+        avro.fail_if_poisoned()?;
+        if avro.is_pending() {
+            let (batch, partition, offset) = avro.decode_pending(&config.topic).await?;
+            return self.admit_single_avro(config, batch, partition, offset);
+        }
+        if !self.pending_avro.is_empty() {
+            return self.drain_pending_avro(avro, config).await;
+        }
+        self.poll_avro_stream(consumer, avro, config).await
+    }
+
+    async fn drain_pending_avro(
+        &mut self,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<SourceEvent> {
+        let take = self.pending_avro.len().min(self.limit);
+        let drained: Vec<PendingAvroMessage> = self.pending_avro.drain(..take).collect();
+        let items: Vec<RawAvroItem<'_>> = drained
+            .iter()
+            .map(|msg| RawAvroItem {
+                partition: msg.partition,
+                offset: msg.offset,
+                payload: msg.payload.as_deref(),
+            })
+            .collect();
+        let outcome = self.process_avro_slice(&items, avro, config)?;
+        self.finish_avro_outcome(outcome, avro, config).await
+    }
+
+    async fn poll_avro_stream(
+        &mut self,
+        consumer: &StreamConsumer,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<SourceEvent> {
+        let max_count = usize::try_from(config.max_batch_rows)
+            .unwrap_or(usize::MAX)
+            .min(self.limit);
+        let outcome = {
+            let mut stream = pin!(consumer.stream());
+            let Ok(Some(first)) = tokio::time::timeout(POLL_TIMEOUT, stream.as_mut().next()).await
+            else {
+                return Ok(SourceEvent::Idle);
+            };
+            let mut ready = ReadyStreamIter::new(stream);
+            let mut buffered = Vec::with_capacity(max_count);
+            buffered.push(first);
+            drain_ready_into(&mut buffered, &mut ready, max_count);
+            let Some(outcome) = self.process_buffered_avro(&buffered, avro, config)? else {
+                return Ok(SourceEvent::Idle);
+            };
+            outcome
+        };
+        self.finish_avro_outcome(outcome, avro, config).await
+    }
+
+    fn handle_unexpected_avro_received(
+        &mut self,
+        received: &Received<'_>,
+        config: &KafkaSourceConfig,
+    ) -> Result<bool> {
+        match received {
+            Ok(msg) => {
+                let error = record_error(
+                    &config.topic,
+                    msg.partition(),
+                    msg.offset(),
+                    "received a record outside the frozen assignment",
+                );
+                self.failure = Some(error.clone());
+                Err(error.into())
+            }
+            Err(error) if is_transient_transport_error(error) => Ok(false),
+            Err(error) => {
+                let failure = connector_failure("poll", &error.to_string());
+                self.failure = Some(failure.clone());
+                Err(failure.into())
+            }
+        }
+    }
+
+    fn process_buffered_avro(
+        &mut self,
+        buffered: &[Received<'_>],
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<Option<AvroSliceOutcome>> {
+        let mut items = Vec::with_capacity(buffered.len());
+        for received in buffered {
+            if let Ok(msg) = received
+                && msg.topic() == config.topic
+            {
+                items.push(RawAvroItem {
+                    partition: msg.partition(),
+                    offset: msg.offset(),
+                    payload: msg.payload(),
+                });
+                continue;
+            }
+            if !items.is_empty() {
+                break;
+            }
+            if !self.handle_unexpected_avro_received(received, config)? {
+                return Ok(None);
+            }
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        self.process_avro_slice(&items, avro, config).map(Some)
+    }
+
+    async fn finish_avro_outcome(
+        &mut self,
+        outcome: AvroSliceOutcome,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<SourceEvent> {
+        match outcome {
+            AvroSliceOutcome::Emit(event) => Ok(event),
+            AvroSliceOutcome::SingleFallback(first) => {
+                self.validate_avro_position(config, first.partition, first.offset)?;
+                if let Some((batch, partition, offset)) = avro.try_decode_raw(
+                    first.partition,
+                    first.offset,
+                    first.payload.as_deref(),
+                    &config.topic,
+                )? {
+                    return self.admit_single_avro(config, batch, partition, offset);
+                }
+                let (batch, partition, offset) = avro.decode_pending(&config.topic).await?;
+                self.admit_single_avro(config, batch, partition, offset)
+            }
+        }
+    }
+
+    fn validate_avro_position(
+        &mut self,
+        config: &KafkaSourceConfig,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        if config.partitions.binary_search(&partition).is_err() {
+            let error = record_error(
+                &config.topic,
+                partition,
+                offset,
+                "received a record outside the frozen assignment",
+            );
+            self.failure = Some(error.clone());
+            return Err(error.into());
+        }
+        if self
+            .next_offsets
+            .get(&partition)
+            .is_some_and(|next| offset < *next)
+        {
+            let error = record_error(
+                &config.topic,
+                partition,
+                offset,
+                "record is behind the admitted offset",
+            );
+            self.failure = Some(error.clone());
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn admit_single_avro(
+        &mut self,
+        config: &KafkaSourceConfig,
+        batch: Batch,
+        partition: i32,
+        offset: i64,
+    ) -> Result<SourceEvent> {
+        let record = DecodedRecord::from_batch(config, &self.schema, partition, offset, batch)
+            .and_then(|record| {
+                let next_offset = self.next_offsets.get(&record.partition).copied();
+                self.validate_candidate(record, next_offset, self.sequence, config)
+            });
+        let (record, sequence) = match record {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.failure = Some(error.clone());
+                return Err(error.into());
+            }
+        };
+        let mut next_offsets = self.next_offsets.clone();
+        next_offsets.insert(record.partition, record.next_offset);
+        let mut group = ReadyGroup::default();
+        group.records.push(record);
+        let event = group.into_event(&config.topic, &next_offsets, sequence);
+        self.publish(event, next_offsets, sequence)
+    }
+
+    fn enqueue_avro_tail_front(&mut self, tail: &[RawAvroItem<'_>]) {
+        for item in tail.iter().rev() {
+            self.pending_avro.push_front(item.to_pending());
+        }
+    }
+
+    fn process_avro_slice(
+        &mut self,
+        items: &[RawAvroItem<'_>],
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<AvroSliceOutcome> {
+        let max_rows = usize::try_from(config.max_batch_rows)
+            .unwrap_or(usize::MAX)
+            .min(self.limit);
+        let byte_budget = usize::try_from(config.max_batch_bytes)
+            .unwrap_or(usize::MAX)
+            .min(self.max_ingress_bytes);
+        let max_input = byte_budget.min(8 * 1024 * 1024);
+        let Some(prefix) = scan_uniform_avro_prefix(
+            &items[..items.len().min(max_rows)],
+            config,
+            avro,
+            &self.next_offsets,
+            self.sequence,
+            max_input,
+        ) else {
+            self.enqueue_avro_tail_front(&items[1..]);
+            return Ok(AvroSliceOutcome::SingleFallback(items[0].to_pending()));
+        };
+        if let Some(event) = self.try_parallel_avro(&prefix, avro, config, max_rows, byte_budget) {
+            self.enqueue_avro_tail_front(&items[prefix.bodies.len()..]);
+            return event.map(AvroSliceOutcome::Emit);
+        }
+        self.decode_avro_sequential(items, &prefix, avro, config, max_rows, byte_budget)
+    }
+
+    fn try_parallel_avro(
+        &mut self,
+        prefix: &UniformAvroPrefix<'_>,
+        avro: &super::avro::Source,
+        config: &KafkaSourceConfig,
+        max_rows: usize,
+        byte_budget: usize,
+    ) -> Option<Result<SourceEvent>> {
+        if prefix.bodies.len() < PARALLEL_MIN_MESSAGES {
+            return None;
+        }
+        let pool = self.decode_pool.get_mut().expect("pool lock").as_mut()?;
+        let (batches, counts) = pool.decode_avro(
+            avro.reader(),
+            &prefix.writer,
+            &prefix.bodies,
+            max_rows,
+            byte_budget,
+        )?;
+        let coordinates = build_coordinates(&prefix.positions, &counts);
+        let event = group_event(
+            &config.topic,
+            &prefix.next_offsets,
+            prefix.sequence,
+            coordinates,
+            batches,
+        );
+        Some(self.publish(event, prefix.next_offsets.clone(), prefix.sequence))
+    }
+
+    fn take_avro_decoder(
+        &mut self,
+        reader: &Arc<super::avro::Reader>,
+        max_rows: usize,
+    ) -> Option<AvroGroupDecoder> {
+        let cached = self
+            .avro_decoder
+            .get_mut()
+            .expect("decoder is never locked")
+            .take()
+            .filter(|dec| Arc::ptr_eq(dec.reader(), reader));
+        cached.or_else(|| AvroGroupDecoder::new(Arc::clone(reader), max_rows).ok())
+    }
+
+    fn decode_avro_prefix_records(
+        &self,
+        decoder: &mut AvroGroupDecoder,
+        prefix: &UniformAvroPrefix<'_>,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+        byte_budget: usize,
+    ) -> Result<DecodedAvroPrefix> {
+        let mut next_offsets = self.next_offsets.clone();
+        let mut sequence = self.sequence;
+        let mut coordinates = Vec::with_capacity(prefix.bodies.len());
+        let mut admitted = 0_usize;
+        for (idx, (&body, &(p, o))) in prefix.bodies.iter().zip(&prefix.positions).enumerate() {
+            if admitted > 0 && decoder.estimated_bytes().saturating_add(body.len()) > byte_budget {
+                break;
+            }
+            if let Err(detail) = decoder.push_record(&prefix.writer, body, byte_budget) {
+                let error = avro.latch_error(&config.topic, p, o, detail);
+                if admitted == 0 {
+                    return Err(error);
+                }
+                return Ok(DecodedAvroPrefix {
+                    next_offsets,
+                    sequence,
+                    coordinates,
+                    admitted,
+                    poisoned_tail: true,
+                });
+            }
+            next_offsets.insert(p, o + 1);
+            sequence += 1;
+            coordinates.push(Value::Array(vec![
+                Value::from(p),
+                Value::from(o),
+                Value::from(1_u64),
+            ]));
+            admitted = idx + 1;
+        }
+        Ok(DecodedAvroPrefix {
+            next_offsets,
+            sequence,
+            coordinates,
+            admitted,
+            poisoned_tail: false,
+        })
+    }
+
+    fn decode_avro_sequential(
+        &mut self,
+        items: &[RawAvroItem<'_>],
+        prefix: &UniformAvroPrefix<'_>,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+        max_rows: usize,
+        byte_budget: usize,
+    ) -> Result<AvroSliceOutcome> {
+        let Some(mut decoder) = self.take_avro_decoder(avro.reader(), max_rows) else {
+            self.enqueue_avro_tail_front(&items[1..]);
+            return Ok(AvroSliceOutcome::SingleFallback(items[0].to_pending()));
+        };
+        let outcome =
+            self.decode_avro_prefix_records(&mut decoder, prefix, avro, config, byte_budget);
+        let record = decoder.flush();
+        *self.avro_decoder.get_mut().expect("decoder lock") = Some(decoder);
+        let DecodedAvroPrefix {
+            next_offsets,
+            sequence,
+            coordinates,
+            admitted,
+            poisoned_tail,
+        } = outcome?;
+        let Some(record) = record else {
+            self.enqueue_avro_tail_front(&items[1..]);
+            return Ok(AvroSliceOutcome::SingleFallback(items[0].to_pending()));
+        };
+        if record.get_array_memory_size() > byte_budget {
+            return self.handle_oversized_avro(items, admitted, avro, config);
+        }
+        if !poisoned_tail {
+            self.enqueue_avro_tail_front(&items[admitted..]);
+        }
+        let event = group_event(
+            &config.topic,
+            &next_offsets,
+            sequence,
+            coordinates,
+            vec![record],
+        );
+        self.publish(event, next_offsets, sequence)
+            .map(AvroSliceOutcome::Emit)
+    }
+
+    fn handle_oversized_avro(
+        &mut self,
+        items: &[RawAvroItem<'_>],
+        admitted: usize,
+        avro: &mut super::avro::Source,
+        config: &KafkaSourceConfig,
+    ) -> Result<AvroSliceOutcome> {
+        if admitted == 1 {
+            return Err(avro.latch_error(
+                &config.topic,
+                items[0].partition,
+                items[0].offset,
+                "decoded Avro record exceeds the batch byte limit",
+            ));
+        }
+        self.enqueue_avro_tail_front(&items[1..]);
+        Ok(AvroSliceOutcome::SingleFallback(items[0].to_pending()))
     }
 
     pub(super) async fn next(
@@ -819,6 +1266,106 @@ impl ReadyBatching {
     }
 }
 
+fn match_or_select_avro_writer(
+    selected: &mut Option<(u32, Arc<AvroWriter>)>,
+    avro: &super::avro::Source,
+    schema_id: u32,
+) -> bool {
+    match selected {
+        None => match avro.cached_writer(schema_id) {
+            Some(writer) => {
+                *selected = Some((schema_id, writer));
+                true
+            }
+            None => false,
+        },
+        Some((expected_id, _)) => *expected_id == schema_id,
+    }
+}
+
+struct AvroStep<'a> {
+    schema_id: u32,
+    body: &'a [u8],
+    next_offset: i64,
+    remaining: usize,
+    next_seq: u64,
+}
+
+fn next_avro_step<'a>(
+    item: &RawAvroItem<'a>,
+    config: &KafkaSourceConfig,
+    avro: &super::avro::Source,
+    next_offsets: &BTreeMap<i32, i64>,
+    input_budget: usize,
+    sequence: u64,
+) -> Option<AvroStep<'a>> {
+    let next_offset = checked_avro_offset(item, config, next_offsets)?;
+    let (schema_id, body) = avro.parse_envelope(item.payload).ok()?;
+    let remaining = input_budget.checked_sub(body.len())?;
+    let next_seq = sequence.checked_add(1)?;
+    Some(AvroStep {
+        schema_id,
+        body,
+        next_offset,
+        remaining,
+        next_seq,
+    })
+}
+
+fn scan_uniform_avro_prefix<'a>(
+    items: &[RawAvroItem<'a>],
+    config: &KafkaSourceConfig,
+    avro: &super::avro::Source,
+    base_offsets: &BTreeMap<i32, i64>,
+    base_sequence: u64,
+    mut input_budget: usize,
+) -> Option<UniformAvroPrefix<'a>> {
+    let mut next_offsets = base_offsets.clone();
+    let mut sequence = base_sequence;
+    let mut bodies = Vec::with_capacity(items.len());
+    let mut positions = Vec::with_capacity(items.len());
+    let mut selected: Option<(u32, Arc<AvroWriter>)> = None;
+    for item in items {
+        let Some(step) = next_avro_step(item, config, avro, &next_offsets, input_budget, sequence)
+        else {
+            break;
+        };
+        if !match_or_select_avro_writer(&mut selected, avro, step.schema_id) {
+            break;
+        }
+        input_budget = step.remaining;
+        sequence = step.next_seq;
+        next_offsets.insert(item.partition, step.next_offset);
+        positions.push((item.partition, item.offset));
+        bodies.push(step.body);
+    }
+    let (_, writer) = selected?;
+    Some(UniformAvroPrefix {
+        writer,
+        bodies,
+        positions,
+        next_offsets,
+        sequence,
+    })
+}
+
+fn checked_avro_offset(
+    item: &RawAvroItem<'_>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+) -> Option<i64> {
+    let next_offset = item.offset.checked_add(1)?;
+    if item.offset < 0
+        || config.partitions.binary_search(&item.partition).is_err()
+        || next_offsets
+            .get(&item.partition)
+            .is_some_and(|next| item.offset < *next)
+    {
+        return None;
+    }
+    Some(next_offset)
+}
+
 fn decode_polled(
     received: Received<'_>,
     decoder: &KafkaDecoder,
@@ -1183,5 +1730,188 @@ mod tests {
                 .contains("offset 6")
         );
         assert!(batching.pending.is_none());
+    }
+
+    struct EmptySecrets;
+    impl calc_flow::SecretResolver for EmptySecrets {
+        fn resolve(
+            &self,
+            _reference: &calc_flow::SecretReference,
+        ) -> Result<calc_flow::SecretHandle> {
+            Err(CalcFlowError::InvalidArgument {
+                field: "secret".into(),
+                message: "absent".into(),
+            })
+        }
+
+        fn has_reference(&self, _reference: &calc_flow::SecretReference) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    fn avro_test_fixture(
+        limit: usize,
+        concurrency: usize,
+    ) -> (KafkaSourceConfig, ReadyBatching, super::super::avro::Source) {
+        let options = JsonMap::from([
+            ("bootstrap_servers".into(), json!("localhost:1")),
+            ("topic".into(), json!("orders")),
+            ("partitions".into(), json!([0])),
+            ("format".into(), json!("json")),
+            (
+                "schema".into(),
+                json!([{"name": "a", "data_type": "int64", "nullable": false}]),
+            ),
+            (
+                "schema_registry".into(),
+                json!({"url": "http://127.0.0.1:1", "record_name": "Order"}),
+            ),
+        ]);
+        let config = KafkaSourceConfig::from_options(&options).unwrap();
+        let batching = ReadyBatching::new(&config, &options, limit, concurrency, None).unwrap();
+        let settings = super::super::avro::Settings::parse(&options, &config).unwrap();
+        let avro = super::super::avro::Source::new(settings, &EmptySecrets).unwrap();
+        (config, batching, avro)
+    }
+
+    fn avro_envelope(schema_id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(0);
+        out.extend_from_slice(&schema_id.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn seed_avro_writers(avro: &mut super::super::avro::Source) {
+        let w1 = Arc::new(
+            avro.reader()
+                .compile(
+                    "Order",
+                    r#"{"type":"record","name":"Order","fields":[{"name":"a","type":"long"}]}"#,
+                )
+                .unwrap(),
+        );
+        let w2 = Arc::new(
+            avro.reader()
+                .compile(
+                    "Order",
+                    r#"{"type":"record","name":"Order","fields":[{"name":"a","type":"int"}]}"#,
+                )
+                .unwrap(),
+        );
+        avro.insert_cached_writer_for_test(1, w1);
+        avro.insert_cached_writer_for_test(2, w2);
+    }
+
+    #[test]
+    fn avro_ready_slice_parallel_dispatch_and_schema_switch_queues_tail() {
+        let (config, mut batching, mut avro) = avro_test_fixture(256, 4);
+        seed_avro_writers(&mut avro);
+
+        let mut raw_msgs: Vec<Vec<u8>> =
+            (0..130_u8).map(|i| avro_envelope(1, &[i & 0x7e])).collect();
+        raw_msgs.push(avro_envelope(2, &[20]));
+        raw_msgs.push(avro_envelope(2, &[22]));
+        let items: Vec<RawAvroItem<'_>> = raw_msgs
+            .iter()
+            .enumerate()
+            .map(|(idx, payload)| RawAvroItem {
+                partition: 0,
+                offset: i64::try_from(idx).unwrap(),
+                payload: Some(payload.as_slice()),
+            })
+            .collect();
+        let AvroSliceOutcome::Emit(event) = batching
+            .process_avro_slice(&items, &mut avro, &config)
+            .unwrap()
+        else {
+            panic!("expected parallel batch emit");
+        };
+        let (batch, cursor) = data(event);
+        assert_eq!(batch.num_rows(), 130);
+        assert_eq!(cursor.payload()["offsets"], json!({"0": 130}));
+        assert_eq!(batching.pending_avro.len(), 2);
+
+        let tail: Vec<PendingAvroMessage> = batching.pending_avro.drain(..).collect();
+        let tail_items: Vec<RawAvroItem<'_>> = tail
+            .iter()
+            .map(|m| RawAvroItem {
+                partition: m.partition,
+                offset: m.offset,
+                payload: m.payload.as_deref(),
+            })
+            .collect();
+        let AvroSliceOutcome::Emit(tail_ev) = batching
+            .process_avro_slice(&tail_items, &mut avro, &config)
+            .unwrap()
+        else {
+            panic!("expected schema 2 emit");
+        };
+        let (tail_batch, tail_cursor) = data(tail_ev);
+        assert_eq!(tail_batch.num_rows(), 2);
+        assert_eq!(tail_cursor.payload()["offsets"], json!({"0": 132}));
+    }
+
+    #[test]
+    fn avro_ready_slice_emits_valid_prefix_before_poison_and_falls_back_on_cold_schema() {
+        let (config, mut batching, mut avro) = avro_test_fixture(256, 4);
+        seed_avro_writers(&mut avro);
+
+        let p0 = avro_envelope(1, &[2]);
+        let p1 = avro_envelope(1, &[4]);
+        let p2_bad = avro_envelope(1, &[6, 99]);
+        let mixed = [
+            RawAvroItem {
+                partition: 0,
+                offset: 0,
+                payload: Some(&p0),
+            },
+            RawAvroItem {
+                partition: 0,
+                offset: 1,
+                payload: Some(&p1),
+            },
+            RawAvroItem {
+                partition: 0,
+                offset: 2,
+                payload: Some(&p2_bad),
+            },
+        ];
+        let AvroSliceOutcome::Emit(prefix_ev) = batching
+            .process_avro_slice(&mixed, &mut avro, &config)
+            .unwrap()
+        else {
+            panic!("expected valid prefix emit before poison");
+        };
+        let (prefix_batch, prefix_cursor) = data(prefix_ev);
+        assert_eq!(prefix_batch.num_rows(), 2);
+        assert_eq!(prefix_cursor.payload()["offsets"], json!({"0": 2}));
+        let poisoned = avro.fail_if_poisoned().unwrap_err().to_string();
+        assert!(poisoned.contains("offset 2"), "{poisoned}");
+
+        avro.reset();
+        let cold0 = avro_envelope(99, &[2]);
+        let warm1 = avro_envelope(1, &[4]);
+        let cold_slice = [
+            RawAvroItem {
+                partition: 0,
+                offset: 2,
+                payload: Some(&cold0),
+            },
+            RawAvroItem {
+                partition: 0,
+                offset: 3,
+                payload: Some(&warm1),
+            },
+        ];
+        let AvroSliceOutcome::SingleFallback(first) = batching
+            .process_avro_slice(&cold_slice, &mut avro, &config)
+            .unwrap()
+        else {
+            panic!("expected SingleFallback for cold schema_id");
+        };
+        assert_eq!(first.offset, 2);
+        assert_eq!(batching.pending_avro.len(), 1);
+        assert_eq!(batching.pending_avro[0].offset, 3);
     }
 }

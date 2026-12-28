@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
@@ -77,21 +79,21 @@ impl FileFormat {
         }
     }
 
-    fn decode_records(
+    fn decode_owned(
         &self,
-        bytes: &[u8],
+        bytes: FileBytes,
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<(FormatIdentity, Vec<RecordBatch>)> {
         match self {
             Self::Csv { header } => {
                 let codec = CsvCodec::new(crate::csv::IDENTITY_VERSION, *header)?;
-                let batches = codec.decode_records(bytes, bounds, schema)?;
+                let batches = codec.decode_records(bytes.bytes(), bounds, schema)?;
                 Ok((codec.identity(), batches))
             }
             Self::Parquet => {
                 let codec = crate::parquet::ParquetCodec::new(crate::parquet::IDENTITY_VERSION)?;
-                let batches = codec.decode_records(bytes, bounds, schema)?;
+                let batches = codec.decode_records_bytes(bytes.into_bytes(), bounds, schema)?;
                 Ok((codec.identity(), batches))
             }
             Self::JsonLines => unreachable!("json advances through the line cache"),
@@ -200,6 +202,8 @@ fn parse_schema(options: &calc_flow::JsonMap) -> Result<Vec<ArrowFieldSpec>> {
 /// The finite file snapshot source.
 pub struct FileSource {
     config: FileSourceConfig,
+    schema_specs: Arc<[ArrowFieldSpec]>,
+    exact_schema: Option<SchemaRef>,
     capabilities: SourceCapabilities,
     files: Vec<PathBuf>,
     file_index: usize,
@@ -223,30 +227,40 @@ impl FileBytes {
             Self::History(bytes) => bytes.bytes(),
         }
     }
+
+    fn into_bytes(self) -> bytes::Bytes {
+        match self {
+            Self::Local(bytes) => bytes::Bytes::from(bytes),
+            Self::History(bytes) => bytes::Bytes::copy_from_slice(bytes.bytes()),
+        }
+    }
 }
 
 struct JsonLineCache {
-    bytes: FileBytes,
+    bytes: Arc<FileBytes>,
     offset: usize,
 }
 
 impl JsonLineCache {
     fn next_line(&self, offset: usize) -> Option<(usize, &[u8])> {
-        let bytes = self.bytes.bytes();
-        let mut offset = offset;
-        while offset < bytes.len() {
-            let end = bytes[offset..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |end| offset + end);
-            let next = end.saturating_add(1).min(bytes.len());
-            if end > offset {
-                return Some((next, &bytes[offset..end]));
-            }
-            offset = next;
-        }
-        None
+        next_line_range(self.bytes.bytes(), offset)
+            .map(|(next, start, end)| (next, &self.bytes.bytes()[start..end]))
     }
+}
+
+fn next_line_range(bytes: &[u8], mut offset: usize) -> Option<(usize, usize, usize)> {
+    while offset < bytes.len() {
+        let end = bytes[offset..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |end| offset + end);
+        let next = end.saturating_add(1).min(bytes.len());
+        if end > offset {
+            return Some((next, offset, end));
+        }
+        offset = next;
+    }
+    None
 }
 
 impl FileSource {
@@ -285,10 +299,11 @@ impl FileSource {
         if parquet_row_group_replay {
             require_parquet_replay(&config)?;
         }
-        let schema = if config.schema.is_empty() {
-            SourceSchema::DynamicOrUnknown
+        let (exact_schema, schema) = if config.schema.is_empty() {
+            (None, SourceSchema::DynamicOrUnknown)
         } else {
-            SourceSchema::Exact(schema_from_spec(&config.schema)?)
+            let parsed = schema_from_spec(&config.schema)?;
+            (Some(Arc::clone(&parsed)), SourceSchema::Exact(parsed))
         };
         let bounds = config.bounds()?;
         let capabilities = SourceCapabilities {
@@ -299,8 +314,11 @@ impl FileSource {
             schema,
             native_watermarks: calc_flow::NativeWatermarkCapability::NeverEmits,
         };
+        let schema_specs: Arc<[ArrowFieldSpec]> = Arc::from(config.schema.as_slice());
         Ok(Self {
             config,
+            schema_specs,
+            exact_schema,
             capabilities,
             files: Vec::new(),
             file_index: 0,
@@ -415,47 +433,52 @@ impl FileSource {
         }
         let detail_path = path.to_path_buf();
         let ceiling = self.config.max_file_bytes;
-        tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut file = std::fs::File::open(&detail_path)
-                .map_err(|error| Self::fail("read", &detail_path, &error.to_string()))?;
-            let mut bytes = Vec::new();
-            let mut probe = vec![0u8; 64 * 1024];
-            loop {
-                let read = file
-                    .read(&mut probe)
-                    .map_err(|error| Self::fail("read", &detail_path, &error.to_string()))?;
-                if read == 0 {
-                    break;
-                }
-                if u64::try_from(bytes.len() + read).unwrap_or(u64::MAX) > ceiling {
-                    return Err(Self::fail(
-                        "read",
-                        &detail_path,
-                        &format!("payload exceeds the {ceiling} byte file ceiling"),
-                    ));
-                }
-                bytes.extend_from_slice(&probe[..read]);
-            }
-            Ok(bytes)
-        })
-        .await
-        .map_err(|error| Self::fail("read", path, &error.to_string()))?
-        .map(FileBytes::Local)
+        tokio::task::spawn_blocking(move || read_local_file_sync(&detail_path, ceiling))
+            .await
+            .map_err(|error| Self::fail("read", path, &error.to_string()))?
+            .map(FileBytes::Local)
+    }
+
+    async fn decode_history_file(
+        history: &calc_flow::SourceHistoryContext,
+        file_index: usize,
+        path: &Path,
+        format: FileFormat,
+        bounds: DecodeBounds,
+        schema: Arc<[ArrowFieldSpec]>,
+    ) -> Result<Option<Batch>> {
+        let bytes = history
+            .load(&frozen::segment_id(file_index))
+            .await
+            .map(FileBytes::History)?;
+        tokio::task::spawn_blocking(move || decode_file_batch(bytes, &format, &bounds, &schema))
+            .await
+            .map_err(|error| Self::fail("read", path, &error.to_string()))?
     }
 
     async fn decode_current_file(&mut self, path: &Path) -> Result<Option<Batch>> {
-        let bytes = self.read_file(path).await?;
         let bounds = self.config.bounds()?;
-        let (identity, batches) =
-            self.config
-                .format
-                .decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
-        // The codec has checked the schema even when there were no records.
-        if batches.is_empty() {
-            return Ok(None);
+        let format = self.config.format.clone();
+        let schema = Arc::clone(&self.schema_specs);
+        if let Some(history) = &self.history {
+            return Self::decode_history_file(
+                history,
+                self.file_index,
+                path,
+                format,
+                bounds,
+                schema,
+            )
+            .await;
         }
-        bounded_table_batch(&identity, batches, &bounds, &identity.name, 0).map(Some)
+        let detail_path = path.to_path_buf();
+        let ceiling = self.config.max_file_bytes;
+        tokio::task::spawn_blocking(move || {
+            let bytes = FileBytes::Local(read_local_file_sync(&detail_path, ceiling)?);
+            decode_file_batch(bytes, &format, &bounds, &schema)
+        })
+        .await
+        .map_err(|error| Self::fail("read", path, &error.to_string()))?
     }
 
     async fn next_whole_file(&mut self) -> Result<Option<SourceEvent>> {
@@ -485,7 +508,7 @@ impl FileSource {
             let Some(path) = self.files.get(self.file_index).cloned() else {
                 return Ok(false);
             };
-            let bytes = self.read_file(&path).await?;
+            let bytes = Arc::new(self.read_file(&path).await?);
             let mut cache = JsonLineCache { bytes, offset: 0 };
             if cache.next_line(0).is_none() {
                 self.file_index += 1;
@@ -503,36 +526,6 @@ impl FileSource {
         Ok(true)
     }
 
-    fn next_json_chunk(&self, bounds: &DecodeBounds) -> Result<(Vec<u8>, u64, usize)> {
-        let cache = self
-            .line_cache
-            .as_ref()
-            .expect("the caller loaded the file");
-        let mut offset = cache.offset;
-        let mut chunk = Vec::new();
-        let mut taken = 0;
-        while let Some((next, line)) = cache.next_line(offset) {
-            if taken >= bounds.max_rows
-                || u64::try_from(chunk.len() + line.len() + 1).unwrap_or(u64::MAX)
-                    > bounds.max_bytes
-            {
-                break;
-            }
-            chunk.extend_from_slice(line);
-            chunk.push(b'\n');
-            offset = next;
-            taken += 1;
-        }
-        if chunk.is_empty() {
-            return Err(Self::fail(
-                "read",
-                self.files.get(self.file_index).unwrap_or(&self.config.path),
-                "a single line exceeds the batch byte limit",
-            ));
-        }
-        Ok((chunk, taken, offset))
-    }
-
     fn json_file_exhausted(&mut self) -> bool {
         let cache = self
             .line_cache
@@ -547,11 +540,35 @@ impl FileSource {
         true
     }
 
-    fn emit_json_chunk(&mut self) -> Result<SourceEvent> {
+    async fn emit_json_chunk(&mut self) -> Result<SourceEvent> {
         let bounds = self.config.bounds()?;
-        let (chunk, taken, offset) = self.next_json_chunk(&bounds)?;
-        let codec = JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
-        let batch = codec.decode(&chunk, &bounds, &self.config.schema)?;
+        let (bytes, start_offset) = {
+            let cache = self
+                .line_cache
+                .as_ref()
+                .expect("the caller loaded the file");
+            (Arc::clone(&cache.bytes), cache.offset)
+        };
+        let schema_specs = Arc::clone(&self.schema_specs);
+        let exact_schema = self.exact_schema.clone();
+        let path = self
+            .files
+            .get(self.file_index)
+            .cloned()
+            .unwrap_or_else(|| self.config.path.clone());
+        let err_path = path.clone();
+        let (batch, taken, offset) = tokio::task::spawn_blocking(move || {
+            decode_json_chunk_sync(
+                &bytes,
+                start_offset,
+                &bounds,
+                &schema_specs,
+                exact_schema.as_ref(),
+                &err_path,
+            )
+        })
+        .await
+        .map_err(|error| Self::fail("read", &path, &error.to_string()))??;
         let consumed = self.row_offset + taken;
         let cursor = self.cursor_for(self.file_index, consumed)?;
         self.row_offset = consumed;
@@ -560,8 +577,8 @@ impl FileSource {
             .as_mut()
             .expect("the caller loaded the file")
             .offset = offset;
-        let path = self.files.get(self.file_index).cloned().unwrap_or_default();
-        let batch = batch.with_metadata(relabel(&path, self.sequence)?);
+        let label_path = self.files.get(self.file_index).cloned().unwrap_or_default();
+        let batch = batch.with_metadata(relabel(&label_path, self.sequence)?);
         self.json_file_exhausted();
         Ok(SourceEvent::Data { batch, cursor })
     }
@@ -574,9 +591,159 @@ impl FileSource {
             if self.json_file_exhausted() {
                 continue;
             }
-            return Ok(Some(self.emit_json_chunk()?));
+            return Ok(Some(self.emit_json_chunk().await?));
         }
     }
+}
+
+fn read_local_file_sync(path: &Path, ceiling: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
+    let hint = file.metadata().ok().map_or(0, |meta| meta.len());
+    if hint > ceiling {
+        return Err(FileSource::fail(
+            "read",
+            path,
+            &format!("payload exceeds the {ceiling} byte file ceiling"),
+        ));
+    }
+    let capacity = usize::try_from(hint.min(ceiling))
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(ceiling.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ceiling {
+        return Err(FileSource::fail(
+            "read",
+            path,
+            &format!("payload exceeds the {ceiling} byte file ceiling"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_file_batch(
+    bytes: FileBytes,
+    format: &FileFormat,
+    bounds: &DecodeBounds,
+    schema: &[ArrowFieldSpec],
+) -> Result<Option<Batch>> {
+    let (identity, batches) = format.decode_owned(bytes, bounds, schema)?;
+    // The codec has checked the schema even when there were no records.
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    bounded_table_batch(&identity, batches, bounds, &identity.name, 0).map(Some)
+}
+
+struct JsonChunkSlice {
+    lines: Vec<(usize, usize)>,
+    chunk_bytes: usize,
+    next_offset: usize,
+}
+
+fn scan_json_chunk_ranges(
+    raw: &[u8],
+    start_offset: usize,
+    bounds: &DecodeBounds,
+    err_path: &Path,
+) -> Result<JsonChunkSlice> {
+    let mut offset = start_offset;
+    let mut lines = Vec::new();
+    let mut chunk_bytes = 0_usize;
+    while let Some((next, start, end)) = next_line_range(raw, offset) {
+        let line_len = end - start;
+        if u64::try_from(lines.len()).unwrap_or(u64::MAX) >= bounds.max_rows
+            || u64::try_from(chunk_bytes + line_len + 1).unwrap_or(u64::MAX) > bounds.max_bytes
+        {
+            break;
+        }
+        lines.push((start, end));
+        chunk_bytes += line_len + 1;
+        offset = next;
+    }
+    if lines.is_empty() {
+        return Err(FileSource::fail(
+            "read",
+            err_path,
+            "a single line exceeds the batch byte limit",
+        ));
+    }
+    Ok(JsonChunkSlice {
+        lines,
+        chunk_bytes,
+        next_offset: offset,
+    })
+}
+
+fn try_decode_fast_ndjson(
+    raw: &[u8],
+    lines: &[(usize, usize)],
+    expected: &SchemaRef,
+    bounds: &DecodeBounds,
+) -> Result<Option<Batch>> {
+    let indices: Vec<usize> = (0..expected.fields().len()).collect();
+    let Some(mut fast) = crate::fixed_json::FastNdjsonDecoder::new_projected(
+        expected,
+        expected,
+        &indices,
+        lines.len().clamp(1, 65_536),
+    ) else {
+        return Ok(None);
+    };
+    for &(start, end) in lines {
+        if !fast.push_single_object(&raw[start..end]) {
+            fast.discard_partial();
+            return Ok(None);
+        }
+    }
+    let Some(record) = fast.flush() else {
+        return Ok(None);
+    };
+    let has_all_null_nullable = expected.fields().iter().enumerate().any(|(idx, field)| {
+        field.is_nullable() && record.column(idx).null_count() == record.num_rows()
+    });
+    if has_all_null_nullable {
+        return Ok(None);
+    }
+    let identity = crate::json_lines::identity(crate::json_lines::IDENTITY_VERSION)?;
+    bounded_table_batch(
+        &identity,
+        vec![record],
+        bounds,
+        crate::json_lines::IDENTITY,
+        0,
+    )
+    .map(Some)
+}
+
+fn decode_json_chunk_sync(
+    bytes: &FileBytes,
+    start_offset: usize,
+    bounds: &DecodeBounds,
+    schema_specs: &[ArrowFieldSpec],
+    exact_schema: Option<&SchemaRef>,
+    err_path: &Path,
+) -> Result<(Batch, u64, usize)> {
+    let raw = bytes.bytes();
+    let slice = scan_json_chunk_ranges(raw, start_offset, bounds, err_path)?;
+    let taken = u64::try_from(slice.lines.len()).unwrap_or(u64::MAX);
+    if let Some(expected) = exact_schema
+        && let Some(batch) = try_decode_fast_ndjson(raw, &slice.lines, expected, bounds)?
+    {
+        return Ok((batch, taken, slice.next_offset));
+    }
+    let mut chunk = Vec::with_capacity(slice.chunk_bytes);
+    for &(start, end) in &slice.lines {
+        chunk.extend_from_slice(&raw[start..end]);
+        chunk.push(b'\n');
+    }
+    let codec = JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
+    let batch = codec.decode(&chunk, bounds, schema_specs)?;
+    Ok((batch, taken, slice.next_offset))
 }
 
 fn cursor_matches(cursor: &Cursor, fields: usize, position: (usize, u64, u64)) -> bool {
@@ -725,5 +892,100 @@ impl StreamSource for FileSource {
             self.close_parquet_groups().await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use calc_flow::FormatEncoder as _;
+
+    #[tokio::test]
+    async fn file_source_fast_ndjson_fallback_and_parquet_bytes_from_work_off_tokio() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("events.json");
+        std::fs::write(
+            &json_path,
+            b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}\n",
+        )
+        .unwrap();
+        let opts = BTreeMap::from([
+            (
+                "path".into(),
+                Value::String(json_path.display().to_string()),
+            ),
+            ("format".into(), Value::String("json".into())),
+            (
+                "schema".into(),
+                serde_json::json!([
+                    {"name": "id", "data_type": "int64", "nullable": false},
+                    {"name": "label", "data_type": "string", "nullable": true}
+                ]),
+            ),
+        ]);
+        let mut src = FileSource::new(FileSourceConfig::from_options(&opts).unwrap()).unwrap();
+        src.open(None).await.unwrap();
+        let Some(SourceEvent::Data { batch, .. }) = src.next().await.unwrap() else {
+            panic!("expected data batch");
+        };
+        assert_eq!(batch.num_rows(), 2);
+
+        // Malformed line falls back via discard_partial() and preserves strict codec error.
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(
+            &bad_path,
+            b"{\"id\":1,\"label\":\"ok\"}\n{\"id\":\"wrong\",\"label\":\"bad\"}\n",
+        )
+        .unwrap();
+        let mut bad_opts = opts.clone();
+        bad_opts.insert("path".into(), Value::String(bad_path.display().to_string()));
+        let mut bad_src =
+            FileSource::new(FileSourceConfig::from_options(&bad_opts).unwrap()).unwrap();
+        bad_src.open(None).await.unwrap();
+        assert!(bad_src.next().await.is_err());
+
+        // Omitted nullable column across entire chunk falls back and enforces strict field match.
+        let missing_path = dir.path().join("missing.json");
+        std::fs::write(&missing_path, b"{\"id\":1}\n{\"id\":2}\n").unwrap();
+        let mut missing_opts = opts.clone();
+        missing_opts.insert(
+            "path".into(),
+            Value::String(missing_path.display().to_string()),
+        );
+        let mut missing_src =
+            FileSource::new(FileSourceConfig::from_options(&missing_opts).unwrap()).unwrap();
+        missing_src.open(None).await.unwrap();
+        assert!(missing_src.next().await.is_err());
+
+        // Parquet decode uses Bytes::from(vec) inside one spawn_blocking call.
+        let pq_path = dir.path().join("events.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let rec = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::table(vec![rec], calc_flow::BatchMetadata::default()).unwrap();
+        let codec = crate::parquet::ParquetCodec::new(crate::parquet::IDENTITY_VERSION).unwrap();
+        std::fs::write(&pq_path, codec.encode(&batch).unwrap()).unwrap();
+        let pq_opts = BTreeMap::from([
+            ("path".into(), Value::String(pq_path.display().to_string())),
+            ("format".into(), Value::String("parquet".into())),
+        ]);
+        let mut pq_src =
+            FileSource::new(FileSourceConfig::from_options(&pq_opts).unwrap()).unwrap();
+        pq_src.open(None).await.unwrap();
+        let Some(SourceEvent::Data { batch: out, .. }) = pq_src.next().await.unwrap() else {
+            panic!("expected parquet batch");
+        };
+        assert_eq!(out.num_rows(), 2);
     }
 }

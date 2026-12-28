@@ -22,7 +22,8 @@ use super::{KafkaSourceConfig, decode_failure, fail};
 use crate::arrow_schema::schema_from_spec;
 
 mod record;
-use record::{DecodeResult, Reader, Writer, valid_fullname};
+pub(super) use record::{AvroGroupDecoder, Reader, Writer};
+use record::{DecodeResult, valid_fullname};
 
 pub(super) const FORMAT: &str = "avro";
 pub(super) const OPTION: &str = "schema_registry";
@@ -55,7 +56,7 @@ enum RegistryAuth {
 pub(super) struct Settings {
     url: Url,
     record_name: String,
-    reader: Reader,
+    reader: Arc<Reader>,
     authentication: RegistryAuth,
     limit: usize,
 }
@@ -73,8 +74,9 @@ impl Settings {
         if !valid_fullname(&options.record_name) {
             return Err(invalid("record_name must be a valid Avro fullname"));
         }
-        let reader =
-            Reader::new(schema_from_spec(&config.schema)?, options.defaults).map_err(invalid)?;
+        let reader = Arc::new(
+            Reader::new(schema_from_spec(&config.schema)?, options.defaults).map_err(invalid)?,
+        );
         Ok(Self {
             url,
             record_name: options.record_name,
@@ -379,6 +381,66 @@ impl Source {
 
     pub(super) fn schema(&self) -> &SchemaRef {
         self.settings.schema()
+    }
+
+    pub(super) fn reader(&self) -> &Arc<Reader> {
+        &self.settings.reader
+    }
+
+    pub(super) fn cached_writer(&self, schema_id: u32) -> Option<Arc<Writer>> {
+        self.registry.cached_writer(schema_id)
+    }
+
+    pub(super) fn parse_envelope<'a>(
+        &self,
+        payload: Option<&'a [u8]>,
+    ) -> DecodeResult<(u32, &'a [u8])> {
+        let payload = payload.ok_or("Avro tombstones are unsupported")?;
+        if payload.len() > self.settings.limit {
+            return Err("Avro wire value exceeds the source byte limit");
+        }
+        parse_wire(payload)
+    }
+
+    pub(super) fn latch_error(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        detail: &'static str,
+    ) -> CalcFlowError {
+        self.latch(topic, partition, offset, detail)
+    }
+
+    pub(super) fn try_decode_raw(
+        &mut self,
+        partition: i32,
+        offset: i64,
+        payload: Option<&[u8]>,
+        topic: &str,
+    ) -> Result<Option<(Batch, i32, i64)>> {
+        let (schema_id, body) = match self.parse_envelope(payload) {
+            Ok(parsed) => parsed,
+            Err(detail) => return Err(self.latch(topic, partition, offset, detail)),
+        };
+        if let Some(writer) = self.registry.cached_writer(schema_id) {
+            return match self.decode_with_writer(&writer, body) {
+                Ok(batch) => Ok(Some((batch, partition, offset))),
+                Err(detail) => Err(self.latch(topic, partition, offset, detail)),
+            };
+        }
+        self.pending = Some(PendingRecord {
+            partition,
+            offset,
+            schema_id,
+            body: body.to_vec(),
+        });
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_cached_writer_for_test(&mut self, id: u32, writer: Arc<Writer>) {
+        self.registry.cache.push_back((id, writer));
     }
 
     pub(super) fn reset(&mut self) {

@@ -455,12 +455,42 @@ fn invalid_predecessor_manifest() -> crate::CalcFlowError {
     mismatch("preceding compact SQL manifest is unreadable or oversized".into())
 }
 
+#[cfg(test)]
 pub(crate) fn load_compact_sql_pages(
     store: &mut V4Store,
     manifest: &V4Manifest,
     owner: &str,
     budget: &V4InflightBudget,
 ) -> Result<(OperatorStateSnapshot, CompactSqlPageLayout)> {
+    let (root, state_fingerprint) = compact_manifest_root(manifest, owner)?;
+    load_partition_snapshot(store, root, state_fingerprint, budget)
+}
+
+pub(crate) fn load_compact_sql_pages_parallel(
+    store: &V4Store,
+    manifest: &V4Manifest,
+    owner: &str,
+    budget: &V4InflightBudget,
+    max_workers: usize,
+) -> Result<(OperatorStateSnapshot, CompactSqlPageLayout)> {
+    let (root, state_fingerprint) = compact_manifest_root(manifest, owner)?;
+    let root_receipt = budget.reserve(reserve_for(root.byte_len)?)?;
+    let (index, layout) = checked_index_owned(store, root)?;
+    let bytes = index
+        .pages
+        .iter()
+        .try_fold(0, |total, entry| add_reservation(total, entry.byte_len))?;
+    let pages_receipt = budget.reserve(bytes)?;
+    let reservation: Arc<dyn std::any::Any + Send + Sync> = Arc::new((root_receipt, pages_receipt));
+    let snapshot =
+        load_segments_parallel(store, index, state_fingerprint, &reservation, max_workers)?;
+    Ok((snapshot, layout))
+}
+
+fn compact_manifest_root<'a>(
+    manifest: &'a V4Manifest,
+    owner: &str,
+) -> Result<(&'a V4Handle, &'a str)> {
     let Some(OperatorV4::Table {
         partitions,
         state_fingerprint,
@@ -472,9 +502,10 @@ pub(crate) fn load_compact_sql_pages(
         ));
     };
     let root = compact_root(partitions, owner, manifest.epoch)?;
-    load_partition_snapshot(store, root, state_fingerprint, budget)
+    Ok((root, state_fingerprint.as_str()))
 }
 
+#[cfg(test)]
 fn load_partition_snapshot(
     store: &mut V4Store,
     root: &V4Handle,
@@ -526,7 +557,24 @@ fn checked_index(
 ) -> Result<(PartitionIndex, CompactSqlPageLayout)> {
     let epoch = root.epoch;
     let bytes = store.read_typed_object(root, ObjectKind::PartitionIndex, epoch)?;
-    let index = parse_partition_index(&bytes, 0, epoch)?;
+    validate_checked_index(&bytes, root, epoch)
+}
+
+fn checked_index_owned(
+    store: &V4Store,
+    root: &V4Handle,
+) -> Result<(PartitionIndex, CompactSqlPageLayout)> {
+    let epoch = root.epoch;
+    let bytes = store.read_typed_object_owned(root, ObjectKind::PartitionIndex, epoch)?;
+    validate_checked_index(&bytes, root, epoch)
+}
+
+fn validate_checked_index(
+    bytes: &[u8],
+    root: &V4Handle,
+    epoch: u64,
+) -> Result<(PartitionIndex, CompactSqlPageLayout)> {
+    let index = parse_partition_index(bytes, 0, epoch)?;
     let layout = index_layout(&index)?;
     validate_allocator(&index)?;
     for (role, entry) in layout.pages(epoch)?.iter().zip(&index.pages) {
@@ -595,6 +643,7 @@ fn validate_page_path(root: &V4Handle, entry: &PageEntry) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn load_segments(
     store: &mut V4Store,
     index: PartitionIndex,
@@ -623,6 +672,35 @@ fn load_segments(
     })
 }
 
+fn load_segments_parallel(
+    store: &V4Store,
+    index: PartitionIndex,
+    fingerprint: &str,
+    reservation: &Arc<dyn std::any::Any + Send + Sync>,
+    max_workers: usize,
+) -> Result<OperatorStateSnapshot> {
+    let mut pages = index.pages.into_iter();
+    let metadata = pages.next().ok_or_else(invalid_inventory)?;
+    let inline_metadata = load_metadata_owned(store, &metadata, fingerprint)?;
+    let entries: Vec<PageEntry> = pages.collect();
+    let loaded = super::store::run_parallel_map(&entries, max_workers, |entry| {
+        let bytes = store.read_typed_object_owned(
+            &entry.handle,
+            ObjectKind::Page,
+            entry.page_id.generation,
+        )?;
+        Ok((
+            entry.column.clone(),
+            StateSegment::new(bytes).with_owner(Arc::clone(reservation)),
+        ))
+    })?;
+    Ok(OperatorStateSnapshot {
+        inline_metadata,
+        segments: loaded.into_iter().collect(),
+    })
+}
+
+#[cfg(test)]
 fn load_metadata(store: &mut V4Store, page: &PageEntry, fingerprint: &str) -> Result<JsonMap> {
     if page.byte_len > (HEADER_BYTES + MAX_METADATA_BYTES) as u64 {
         return Err(mismatch(
@@ -630,7 +708,22 @@ fn load_metadata(store: &mut V4Store, page: &PageEntry, fingerprint: &str) -> Re
         ));
     }
     let bytes = store.read_typed_object(&page.handle, ObjectKind::Page, page.page_id.generation)?;
-    let metadata: NativeMetadata = serde_json::from_slice(&bytes)
+    decode_compact_metadata(&bytes, fingerprint)
+}
+
+fn load_metadata_owned(store: &V4Store, page: &PageEntry, fingerprint: &str) -> Result<JsonMap> {
+    if page.byte_len > (HEADER_BYTES + MAX_METADATA_BYTES) as u64 {
+        return Err(mismatch(
+            "compact SQL operator metadata exceeds its byte limit".into(),
+        ));
+    }
+    let bytes =
+        store.read_typed_object_owned(&page.handle, ObjectKind::Page, page.page_id.generation)?;
+    decode_compact_metadata(&bytes, fingerprint)
+}
+
+fn decode_compact_metadata(bytes: &[u8], fingerprint: &str) -> Result<JsonMap> {
+    let metadata: NativeMetadata = serde_json::from_slice(bytes)
         .map_err(|_| mismatch("compact SQL operator metadata is invalid".into()))?;
     if metadata.state_fingerprint != fingerprint
         || metadata_fingerprint(&metadata.inline_metadata)? != fingerprint

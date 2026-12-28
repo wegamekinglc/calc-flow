@@ -55,7 +55,16 @@ impl ParquetCodec {
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Vec<RecordBatch>> {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
+        self.decode_records_bytes(Bytes::copy_from_slice(bytes), bounds, schema)
+    }
+
+    pub(crate) fn decode_records_bytes(
+        &self,
+        bytes: Bytes,
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<Vec<RecordBatch>> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
         verify_stored_schema(&self.identity, builder.schema(), schema)?;
         verify_row_groups(&self.identity, builder.metadata(), bounds)?;
@@ -67,6 +76,34 @@ impl ParquetCodec {
         reader
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))
+    }
+
+    pub(crate) fn encode_to_writer<W: std::io::Write + Send>(
+        &self,
+        batch: &Batch,
+        destination: W,
+    ) -> Result<W> {
+        let payload = batch.table_payload().map_err(|_| {
+            codec_error(
+                &self.identity,
+                "encode",
+                "Parquet encodes table batches only",
+            )
+        })?;
+        let mut writer = ArrowWriter::try_new(
+            destination,
+            payload.schema().clone(),
+            Some(WriterProperties::default()),
+        )
+        .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
+        for record in payload.batches() {
+            writer
+                .write(record)
+                .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
+        }
+        writer
+            .into_inner()
+            .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))
     }
 }
 
@@ -146,26 +183,6 @@ impl FormatEncoder for ParquetCodec {
     }
 
     fn encode(&self, batch: &Batch) -> Result<Vec<u8>> {
-        let payload = batch.table_payload().map_err(|_| {
-            codec_error(
-                &self.identity,
-                "encode",
-                "Parquet encodes table batches only",
-            )
-        })?;
-        let mut writer = ArrowWriter::try_new(
-            Vec::<u8>::new(),
-            payload.schema().clone(),
-            Some(WriterProperties::default()),
-        )
-        .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
-        for record in payload.batches() {
-            writer
-                .write(record)
-                .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
-        }
-        writer
-            .into_inner()
-            .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))
+        self.encode_to_writer(batch, Vec::new())
     }
 }

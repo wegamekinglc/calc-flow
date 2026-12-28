@@ -275,6 +275,12 @@ pub(super) async fn run_live_checkpoint_task(
     let mut request_active = false;
     let mut terminal_request_active = false;
     let mut assembly = EpochManifestAssembly::default();
+    let mut previous_opaque = checkpoint_v4::seed_previous_opaque(
+        checkpoint
+            .selected_v4
+            .as_ref()
+            .map(|selected| selected.manifest.as_ref()),
+    );
     let mut terminal_source_cuts = None;
     let mut terminal_operators = BTreeSet::<String>::new();
     let mut terminal_sinks = BTreeSet::new();
@@ -308,6 +314,7 @@ pub(super) async fn run_live_checkpoint_task(
                     &cancellation,
                     &metrics,
                     &mut assembly,
+                    &mut previous_opaque,
                     &mut request_active,
                     &mut terminal_request_active,
                     &mut terminal_source_cuts,
@@ -633,6 +640,7 @@ async fn handle_checkpoint_event(
     cancellation: &CancellationToken,
     metrics: &MetricsRecorder,
     assembly: &mut EpochManifestAssembly,
+    previous_opaque: &mut checkpoint_v4::OpaqueHandleMap,
     request_active: &mut bool,
     terminal_request_active: &mut bool,
     terminal_source_cuts: &mut Option<
@@ -732,7 +740,11 @@ async fn handle_checkpoint_event(
         }
         CheckpointEvent::ReadyToPublish(epoch) => {
             publish_epoch_manifest(
-                CheckpointPublication { checkpoint, job },
+                CheckpointPublication {
+                    checkpoint,
+                    job,
+                    previous_opaque,
+                },
                 coordinator,
                 sink_commands,
                 cancellation,
@@ -829,8 +841,14 @@ async fn persist_v4_epoch(
     job: &StreamJobContext,
     assembly: &EpochManifestAssembly,
     epoch: Epoch,
+    previous_opaque: &checkpoint_v4::OpaqueHandleMap,
     cancellation: &CancellationToken,
-) -> crate::Result<Option<checkpoint_v4::PublishedEpochSizes>> {
+) -> crate::Result<
+    Option<(
+        checkpoint_v4::PublishedEpochSizes,
+        checkpoint_v4::OpaqueHandleMap,
+    )>,
+> {
     #[cfg(not(test))]
     let _ = cancellation;
     #[cfg(test)]
@@ -850,6 +868,7 @@ async fn persist_v4_epoch(
             sink_captures: &assembly.sink_captures,
         },
         epoch.as_u64(),
+        previous_opaque,
         cancellation,
     )
     .await
@@ -859,6 +878,7 @@ async fn persist_v4_epoch(
 struct CheckpointPublication<'a> {
     checkpoint: &'a OpenedCheckpointRuntime,
     job: &'a StreamJobContext,
+    previous_opaque: &'a mut checkpoint_v4::OpaqueHandleMap,
 }
 
 async fn publish_epoch_manifest(
@@ -870,7 +890,11 @@ async fn publish_epoch_manifest(
     assembly: &mut EpochManifestAssembly,
     epoch: Epoch,
 ) -> crate::Result<()> {
-    let CheckpointPublication { checkpoint, job } = publication;
+    let CheckpointPublication {
+        checkpoint,
+        job,
+        previous_opaque,
+    } = publication;
     assembly.expect_epoch(epoch)?;
     checkpoint
         .status
@@ -878,8 +902,17 @@ async fn publish_epoch_manifest(
     assembly.advance_metrics(metrics, CheckpointPhase::SinksPrecommitted)?;
     build_epoch_manifest(checkpoint, assembly, epoch)?;
     let active_commands = sink_commands.for_epoch(assembly.terminal);
-    let sizes = match persist_v4_epoch(checkpoint, job, assembly, epoch, cancellation).await {
-        Ok(Some(sizes)) => sizes,
+    let (sizes, next_opaque) = match persist_v4_epoch(
+        checkpoint,
+        job,
+        assembly,
+        epoch,
+        previous_opaque,
+        cancellation,
+    )
+    .await
+    {
+        Ok(Some(published)) => published,
         Ok(None) => return Ok(()),
         Err(error @ CalcFlowError::RecoveryRequired { .. }) => {
             assembly.manifest_installed_unknown = true;
@@ -895,6 +928,7 @@ async fn publish_epoch_manifest(
         Err(error) => return Err(error),
     };
     assembly.settlement_phase = Some(DurableSettlementPhase::Published);
+    *previous_opaque = next_opaque;
     checkpoint
         .status
         .advance(epoch, CheckpointPhase::ManifestDurable);

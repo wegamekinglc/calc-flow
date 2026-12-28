@@ -12,22 +12,78 @@ use sha2::{Digest, Sha256};
 use super::super::checkpoint_runtime::OpenedCheckpointRuntime;
 use crate::pipeline::{CompiledStreamOperator, RuntimeStreamNode};
 use crate::runtime::streaming::morsel_pool::{
-    ManagedMorsel, MorselCost, MorselLease, execute_managed,
+    ManagedMorsel, ManagedMorselRunner, MorselCost, MorselLease, execute_managed,
 };
 use crate::state::v4::{
     EncodedObject, JobKind, NewObject, ObjectPayload, OpaqueObject, OperatorV4, SinkV4, SourceV4,
     V4Handle, V4InflightBudget, V4Manifest, V4OpaqueAdapter, V4Store,
-    compact_sql::load_compact_sql_pages,
+    compact_sql::load_compact_sql_pages_parallel,
     encode_object, encode_opaque, manifest_fingerprint,
     native::{
-        ManagedOperatorCapture, RollingPageStore, V4ObjectStore, load_native, persist_native,
+        ManagedOperatorCapture, RollingPageStore, V4ObjectStore, load_native_parallel,
+        persist_native,
     },
+    store::{MAX_WORKERS, run_parallel_map},
 };
 use crate::state::{
     OperatorManifestEntry, PublishedRollingPages, SinkManifestEntry, SourceManifestEntry,
-    load_rolling_pages,
+    load_rolling_pages_parallel,
 };
 use crate::{CalcFlowError, EventTime, OperatorStateSnapshot, Result, StreamJobContext};
+
+const MAX_ENCODE_LANES: usize = 8;
+
+pub(super) type OpaqueContentKey = (String, u64, String);
+pub(super) type OpaqueHandleMap = BTreeMap<OpaqueContentKey, V4Handle>;
+
+pub(super) fn seed_previous_opaque(manifest: Option<&V4Manifest>) -> OpaqueHandleMap {
+    let mut previous = OpaqueHandleMap::new();
+    let Some(manifest) = manifest else {
+        return previous;
+    };
+    for (owner, operator) in &manifest.operators {
+        if let OperatorV4::Opaque { blocks, .. } = operator {
+            index_opaque_handles(&mut previous, owner, blocks);
+        }
+    }
+    for (sink_id, sink) in &manifest.sinks {
+        index_opaque_handles(&mut previous, sink_id, &sink.blocks);
+    }
+    previous
+}
+
+fn index_opaque_handles(target: &mut OpaqueHandleMap, owner: &str, handles: &[V4Handle]) {
+    for handle in handles {
+        target.insert(
+            (owner.to_owned(), handle.byte_len, handle.sha256.clone()),
+            handle.clone(),
+        );
+    }
+}
+
+fn encoding_lanes(job: &StreamJobContext, count: usize) -> Option<usize> {
+    if count <= 1 {
+        return None;
+    }
+    let owner = job.morsel_owner()?;
+    let workers =
+        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
+    let lanes = owner.parallelism(workers).min(count).min(MAX_ENCODE_LANES);
+    (lanes >= 2).then_some(lanes)
+}
+
+fn split_balanced<T>(items: Vec<T>, lanes: usize) -> Vec<Vec<T>> {
+    let total = items.len();
+    let base = total / lanes;
+    let rem = total % lanes;
+    let mut iter = items.into_iter();
+    (0..lanes)
+        .map(|lane| {
+            let count = base + usize::from(lane < rem);
+            iter.by_ref().take(count).collect()
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct AssemblyView<'a> {
@@ -65,11 +121,10 @@ pub(super) async fn encode_objects(
     root: PathBuf,
     epoch: u64,
 ) -> Result<Vec<EncodedObject>> {
-    let cost = MorselCost {
-        rows: objects.len(),
-        scratch_bytes: 0,
-        output_bytes: objects.iter().map(|object| object.bytes.len()).sum(),
-    };
+    if let Some(lanes) = encoding_lanes(job, objects.len()) {
+        return encode_objects_parallel(job, owner, objects, root, epoch, lanes).await;
+    }
+    let cost = opaque_encoding_cost(&objects);
     execute_managed(
         job,
         owner,
@@ -86,6 +141,42 @@ pub(super) async fn encode_objects(
         |error| error,
     )
     .await
+}
+
+fn opaque_encoding_cost(objects: &[OpaqueObject]) -> MorselCost {
+    MorselCost {
+        rows: objects.len(),
+        scratch_bytes: 0,
+        output_bytes: objects.iter().map(|object| object.bytes.len()).sum(),
+    }
+}
+
+async fn encode_objects_parallel(
+    job: &StreamJobContext,
+    owner: &str,
+    objects: Vec<OpaqueObject>,
+    root: PathBuf,
+    epoch: u64,
+    lanes: usize,
+) -> Result<Vec<EncodedObject>> {
+    let runner = ManagedMorselRunner::new(job, Some(lanes))?;
+    let chunks = split_balanced(objects, lanes);
+    let futures = chunks.into_iter().map(|chunk| {
+        let cost = opaque_encoding_cost(&chunk);
+        let work = OpaqueEncodingWork {
+            objects: chunk,
+            root: root.clone(),
+            epoch,
+        };
+        runner.execute(
+            owner,
+            None,
+            ManagedMorsel::new(work, cost, OpaqueEncodingWork::run),
+            |error| error,
+        )
+    });
+    let encoded_chunks = futures::future::try_join_all(futures).await?;
+    Ok(encoded_chunks.into_iter().flatten().collect())
 }
 
 struct NativeEncodingWork {
@@ -113,6 +204,9 @@ pub(super) async fn encode_new_objects(
     root: PathBuf,
     epoch: u64,
 ) -> Result<Vec<EncodedObject>> {
+    if let Some(lanes) = encoding_lanes(job, objects.len()) {
+        return encode_new_objects_parallel(job, owner, objects, root, epoch, lanes).await;
+    }
     let cost = MorselCost {
         rows: objects.len(),
         scratch_bytes: 0,
@@ -136,14 +230,135 @@ pub(super) async fn encode_new_objects(
     .await
 }
 
+async fn encode_new_objects_parallel(
+    job: &StreamJobContext,
+    owner: &str,
+    objects: Vec<NewObject>,
+    root: PathBuf,
+    epoch: u64,
+    lanes: usize,
+) -> Result<Vec<EncodedObject>> {
+    let runner = ManagedMorselRunner::new(job, Some(lanes))?;
+    let chunks = split_balanced(objects, lanes);
+    let futures = chunks.into_iter().map(|chunk| {
+        let cost = MorselCost {
+            rows: chunk.len(),
+            scratch_bytes: 0,
+            output_bytes: 0,
+        };
+        let work = NativeEncodingWork {
+            objects: chunk,
+            root: root.clone(),
+            epoch,
+        };
+        runner.execute(
+            owner,
+            None,
+            ManagedMorsel::new(work, cost, NativeEncodingWork::run),
+            |error| error,
+        )
+    });
+    let encoded_chunks = futures::future::try_join_all(futures).await?;
+    Ok(encoded_chunks.into_iter().flatten().collect())
+}
+
+#[derive(Default)]
+struct EpochEncodedBatch {
+    encoded: Vec<EncodedObject>,
+    content_hashes: u64,
+    opaque_blocks: u64,
+}
+
+impl EpochEncodedBatch {
+    fn stage_native(&mut self, encoded: Vec<EncodedObject>) -> Vec<EncodedObject> {
+        self.content_hashes += encoded.len() as u64;
+        self.encoded.extend(encoded.iter().cloned());
+        encoded
+    }
+
+    fn stage_opaque(&mut self, encoded: Vec<EncodedObject>) -> Vec<EncodedObject> {
+        self.opaque_blocks += encoded.len() as u64;
+        self.encoded.extend(encoded.iter().cloned());
+        encoded
+    }
+
+    fn stage_native_into(&mut self, encoded: Vec<EncodedObject>) {
+        self.content_hashes += encoded.len() as u64;
+        self.encoded.extend(encoded);
+    }
+
+    fn stage_opaque_handles(&mut self, encoded: Vec<EncodedObject>) -> Vec<V4Handle> {
+        self.opaque_blocks += encoded.len() as u64;
+        let handles = encoded.iter().map(|object| object.handle.clone()).collect();
+        self.encoded.extend(encoded);
+        handles
+    }
+}
+
+struct EpochOpaqueContext<'a> {
+    previous: &'a OpaqueHandleMap,
+    next: OpaqueHandleMap,
+    used_paths: BTreeSet<String>,
+    carried: usize,
+}
+
+impl<'a> EpochOpaqueContext<'a> {
+    fn new(previous: &'a OpaqueHandleMap) -> Self {
+        Self {
+            previous,
+            next: OpaqueHandleMap::new(),
+            used_paths: BTreeSet::new(),
+            carried: 0,
+        }
+    }
+
+    fn reusable_handle(
+        &mut self,
+        store: &V4Store,
+        epoch: u64,
+        block: &OpaqueObject,
+    ) -> Option<V4Handle> {
+        let key = (
+            block.owner.clone(),
+            block.bytes.len() as u64,
+            block.sha256.clone(),
+        );
+        let prev = self.previous.get(&key)?;
+        if prev.epoch > epoch
+            || !store.object_exists(prev)
+            || !self.used_paths.insert(prev.relative_path.clone())
+        {
+            return None;
+        }
+        self.carried += 1;
+        Some(V4Handle {
+            owner: prev.owner.clone(),
+            epoch: prev.epoch,
+            object_id: block.object_id.clone(),
+            relative_path: prev.relative_path.clone(),
+            byte_len: prev.byte_len,
+            sha256: prev.sha256.clone(),
+        })
+    }
+
+    fn record_next(&mut self, owner: &str, handles: &[V4Handle]) {
+        index_opaque_handles(&mut self.next, owner, handles);
+    }
+}
+
 struct ManagedNativeStore<'a> {
     store: &'a mut V4Store,
     job: &'a StreamJobContext,
+    batch: &'a mut EpochEncodedBatch,
 }
 
 impl<'a> ManagedNativeStore<'a> {
-    fn new(store: &'a mut V4Store, job: &'a StreamJobContext) -> Self {
-        Self { store, job }
+    fn new(
+        store: &'a mut V4Store,
+        job: &'a StreamJobContext,
+        batch: &'a mut EpochEncodedBatch,
+    ) -> Self {
+        Self { store, job, batch }
     }
 }
 
@@ -162,7 +377,7 @@ impl V4ObjectStore for ManagedNativeStore<'_> {
             epoch,
         )
         .await?;
-        self.store.write_encoded_objects(encoded).await
+        Ok(self.batch.stage_native(encoded))
     }
 
     async fn write_opaque(
@@ -178,7 +393,7 @@ impl V4ObjectStore for ManagedNativeStore<'_> {
             epoch,
         )
         .await?;
-        self.store.write_encoded_opaque(encoded).await
+        Ok(self.batch.stage_opaque(encoded))
     }
 
     fn record_carried(&mut self, count: usize) {
@@ -201,6 +416,7 @@ impl V4ObjectStore for ManagedNativeStore<'_> {
 struct ManagedRollingStore<'a> {
     store: &'a mut V4Store,
     job: &'a StreamJobContext,
+    batch: &'a mut EpochEncodedBatch,
     staged: Vec<EncodedObject>,
 }
 
@@ -222,9 +438,8 @@ impl RollingPageStore for ManagedRollingStore<'_> {
 
     async fn commit_pages(&mut self) -> Result<()> {
         // The root index can be encoded from staged handles before any object reaches disk.
-        self.store
-            .write_encoded_objects(std::mem::take(&mut self.staged))
-            .await?;
+        self.batch
+            .stage_native_into(std::mem::take(&mut self.staged));
         Ok(())
     }
 
@@ -237,6 +452,7 @@ fn store_root(checkpoint: &OpenedCheckpointRuntime) -> PathBuf {
     checkpoint.manifest_root.join("lineage")
 }
 
+#[derive(Clone, Copy)]
 enum PageRestoreLayout {
     Standard,
     Rolling(Option<usize>),
@@ -256,32 +472,69 @@ impl PageRestoreLayout {
         }
     }
 
-    fn load(
+    fn load_parallel(
         self,
-        store: &mut V4Store,
+        store: &V4Store,
         manifest: &V4Manifest,
         operator_id: &str,
         budget: &V4InflightBudget,
+        max_workers: usize,
     ) -> Result<OperatorStateSnapshot> {
         match self {
-            Self::Rolling(Some(window)) => {
-                load_rolling_pages(store, manifest, operator_id, window, budget)
-            }
+            Self::Rolling(Some(window)) => load_rolling_pages_parallel(
+                store,
+                manifest,
+                operator_id,
+                window,
+                budget,
+                max_workers,
+            ),
             Self::Rolling(None) => Err(CalcFlowError::CheckpointMismatch {
                 message: format!("Rolling operator {operator_id:?} has no native page layout"),
             }),
             Self::CompactSql(true) => {
-                let (snapshot, layout) =
-                    load_compact_sql_pages(store, manifest, operator_id, budget)?;
+                let (snapshot, layout) = load_compact_sql_pages_parallel(
+                    store,
+                    manifest,
+                    operator_id,
+                    budget,
+                    max_workers,
+                )?;
                 crate::SqlOperator::validate_compact_page_layout(&snapshot, layout)?;
                 Ok(snapshot)
             }
             Self::CompactSql(false) => Err(CalcFlowError::CheckpointMismatch {
                 message: format!("SQL operator {operator_id:?} has no compact page layout"),
             }),
-            Self::Standard => load_native(store, manifest, operator_id),
+            Self::Standard => load_native_parallel(store, manifest, operator_id, max_workers),
         }
     }
+}
+
+fn restore_operator_snapshot(
+    store: &V4Store,
+    manifest: &V4Manifest,
+    operator_id: &str,
+    layout: PageRestoreLayout,
+    budget: &V4InflightBudget,
+    inner_workers: usize,
+) -> Result<(String, OperatorStateSnapshot)> {
+    let operator =
+        manifest
+            .operators
+            .get(operator_id)
+            .ok_or_else(|| CalcFlowError::CheckpointMismatch {
+                message: format!("checkpoint lacks state for operator {operator_id:?}"),
+            })?;
+    let snapshot = match operator {
+        OperatorV4::Table { .. } => {
+            layout.load_parallel(store, manifest, operator_id, budget, inner_workers)
+        }
+        OperatorV4::Opaque { .. } => {
+            V4OpaqueAdapter::restore_parallel(store, manifest, operator_id, inner_workers)
+        }
+    }?;
+    Ok((operator_id.to_owned(), snapshot))
 }
 
 #[cfg(test)]
@@ -328,26 +581,23 @@ pub(super) async fn load_snapshots<'a>(
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         record_snapshot_manifest_handoff(manifest_source, &manifest);
-        let mut store = V4Store::new(root);
-        layouts
-            .into_iter()
-            .map(|(operator_id, layout)| {
-                let operator = manifest.operators.get(&operator_id).ok_or_else(|| {
-                    CalcFlowError::CheckpointMismatch {
-                        message: format!("checkpoint lacks state for operator {operator_id:?}"),
-                    }
-                })?;
-                let snapshot = match operator {
-                    OperatorV4::Table { .. } => {
-                        layout.load(&mut store, &manifest, &operator_id, &budget)
-                    }
-                    OperatorV4::Opaque { .. } => {
-                        V4OpaqueAdapter::restore(&mut store, &manifest, &operator_id)
-                    }
-                }?;
-                Ok((operator_id, snapshot))
-            })
-            .collect()
+        let store = V4Store::new(root);
+        let (outer_workers, inner_workers) = if layouts.len() > 1 {
+            (MAX_WORKERS, 1)
+        } else {
+            (1, MAX_WORKERS)
+        };
+        let restored = run_parallel_map(&layouts, outer_workers, |(operator_id, layout)| {
+            restore_operator_snapshot(
+                &store,
+                &manifest,
+                operator_id,
+                *layout,
+                &budget,
+                inner_workers,
+            )
+        })?;
+        Ok(restored.into_iter().collect())
     })
     .await
     .map_err(|error| CalcFlowError::Internal {
@@ -362,15 +612,13 @@ pub(in crate::runtime::streaming) async fn load_sink_segments(
     let root = store_root(checkpoint);
     let handles = entry.blocks.clone();
     tokio::task::spawn_blocking(move || {
-        let mut store = V4Store::new(root);
-        handles
-            .iter()
-            .map(|handle| {
-                store
-                    .read_opaque(handle)
-                    .map(|bytes| (handle.object_id.clone(), bytes))
-            })
-            .collect()
+        let store = V4Store::new(root);
+        let loaded = run_parallel_map(&handles, MAX_WORKERS, |handle| {
+            store
+                .read_opaque_owned(handle)
+                .map(|bytes| (handle.object_id.clone(), bytes))
+        })?;
+        Ok(loaded.into_iter().collect())
     })
     .await
     .map_err(|error| CalcFlowError::Internal {
@@ -383,19 +631,13 @@ pub(super) struct PublishedEpochSizes {
     pub(super) manifest_bytes: u64,
 }
 
-pub(super) async fn persist_epoch(
+fn build_epoch_manifest(
     checkpoint: &OpenedCheckpointRuntime,
-    job: &StreamJobContext,
-    view: AssemblyView<'_>,
     epoch: u64,
-    cancellation: &crate::CancellationToken,
-) -> Result<PublishedEpochSizes> {
-    #[cfg(not(test))]
-    let _ = cancellation;
-    let mut store = V4Store::new(store_root(checkpoint));
-    let sources = persist_sources(view.sources);
-    let (operators, rolling_pages) = persist_operators(&mut store, job, view, epoch).await?;
-    let sinks = persist_sinks(&mut store, job, view, epoch).await?;
+    sources: BTreeMap<String, SourceV4>,
+    operators: BTreeMap<String, OperatorV4>,
+    sinks: BTreeMap<String, SinkV4>,
+) -> Result<V4Manifest> {
     let mut manifest = V4Manifest {
         format_version: 4,
         pipeline_name: checkpoint.identity.pipeline_name.clone(),
@@ -413,17 +655,49 @@ pub(super) async fn persist_epoch(
         manifest_fingerprint: String::new(),
     };
     manifest.manifest_fingerprint = manifest_fingerprint(&manifest)?;
-    validate_participants(checkpoint, &manifest, view)?;
-    #[cfg(all(test, unix))]
-    let real_parent_sync_failure = checkpoint.faults.is_armed(
-        super::CheckpointFaultPoint::ManifestParentSync,
-        super::CheckpointFaultMode::Io,
-    );
-    #[cfg(all(test, unix))]
-    if real_parent_sync_failure {
-        store.fail_parent_sync_for_test(checkpoint.faults.parent_sync_os_failure_probe());
+    Ok(manifest)
+}
+
+fn publish_rolling_pages(rolling_pages: Vec<PublishedRollingPages>) {
+    for pages in rolling_pages {
+        pages.publish();
     }
-    let publication = tokio::task::spawn_blocking(move || -> Result<PublishedEpochSizes> {
+}
+
+pub(super) async fn persist_epoch(
+    checkpoint: &OpenedCheckpointRuntime,
+    job: &StreamJobContext,
+    view: AssemblyView<'_>,
+    epoch: u64,
+    previous_opaque: &OpaqueHandleMap,
+    cancellation: &crate::CancellationToken,
+) -> Result<(PublishedEpochSizes, OpaqueHandleMap)> {
+    #[cfg(not(test))]
+    let _ = cancellation;
+    let mut store = V4Store::new(store_root(checkpoint));
+    let mut batch = EpochEncodedBatch::default();
+    let mut opaque_ctx = EpochOpaqueContext::new(previous_opaque);
+    let sources = persist_sources(view.sources);
+    let (operators, rolling_pages) =
+        persist_operators(&mut store, job, &mut batch, &mut opaque_ctx, view, epoch).await?;
+    let sinks = persist_sinks(&store, job, &mut batch, &mut opaque_ctx, view, epoch).await?;
+    store.record_carried(opaque_ctx.carried);
+    let manifest = build_epoch_manifest(checkpoint, epoch, sources, operators, sinks)?;
+    validate_participants(checkpoint, &manifest, view)?;
+    store
+        .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
+        .await?;
+    let sizes = publish_manifest_durable(checkpoint, store, manifest, cancellation).await?;
+    publish_rolling_pages(rolling_pages);
+    Ok((sizes, opaque_ctx.next))
+}
+
+async fn spawn_manifest_publication(
+    pipeline_name: &str,
+    mut store: V4Store,
+    manifest: V4Manifest,
+) -> Result<PublishedEpochSizes> {
+    tokio::task::spawn_blocking(move || -> Result<PublishedEpochSizes> {
         store.publish_manifest(&manifest)?;
         Ok(PublishedEpochSizes {
             state_bytes: store.stats().object_bytes_written,
@@ -432,20 +706,68 @@ pub(super) async fn persist_epoch(
     })
     .await
     .map_err(|_| CalcFlowError::RecoveryRequired {
-        pipeline_name: checkpoint.identity.pipeline_name.clone(),
+        pipeline_name: pipeline_name.to_string(),
         message: "v4 manifest worker exited without reporting the publication outcome".into(),
-    })?;
+    })?
+}
+
+async fn publish_manifest_durable(
+    checkpoint: &OpenedCheckpointRuntime,
+    #[cfg_attr(not(all(test, unix)), allow(unused_mut))] mut store: V4Store,
+    manifest: V4Manifest,
+    cancellation: &crate::CancellationToken,
+) -> Result<PublishedEpochSizes> {
+    #[cfg(not(test))]
+    let _ = cancellation;
     #[cfg(all(test, unix))]
-    if real_parent_sync_failure
-        && matches!(publication, Err(CalcFlowError::RecoveryRequired { .. }))
-    {
+    let real_parent_sync_failure = arm_parent_sync_fault(checkpoint, &mut store);
+    let publication =
+        spawn_manifest_publication(&checkpoint.identity.pipeline_name, store, manifest).await;
+    #[cfg(all(test, unix))]
+    record_parent_sync_fault(
+        checkpoint,
+        real_parent_sync_failure,
+        &publication,
+        cancellation,
+    );
+    let sizes = publication?;
+    #[cfg(test)]
+    inject_post_publish_faults(checkpoint, cancellation)?;
+    Ok(sizes)
+}
+
+#[cfg(all(test, unix))]
+fn arm_parent_sync_fault(checkpoint: &OpenedCheckpointRuntime, store: &mut V4Store) -> bool {
+    let armed = checkpoint.faults.is_armed(
+        super::CheckpointFaultPoint::ManifestParentSync,
+        super::CheckpointFaultMode::Io,
+    );
+    if armed {
+        store.fail_parent_sync_for_test(checkpoint.faults.parent_sync_os_failure_probe());
+    }
+    armed
+}
+
+#[cfg(all(test, unix))]
+fn record_parent_sync_fault(
+    checkpoint: &OpenedCheckpointRuntime,
+    armed: bool,
+    publication: &Result<PublishedEpochSizes>,
+    cancellation: &crate::CancellationToken,
+) {
+    if armed && matches!(publication, Err(CalcFlowError::RecoveryRequired { .. })) {
         let _ = checkpoint.inject_fault(
             super::CheckpointFaultPoint::ManifestParentSync,
             cancellation,
         );
     }
-    let sizes = publication?;
-    #[cfg(test)]
+}
+
+#[cfg(test)]
+fn inject_post_publish_faults(
+    checkpoint: &OpenedCheckpointRuntime,
+    cancellation: &crate::CancellationToken,
+) -> Result<()> {
     if !matches!(
         checkpoint.inject_fault(super::CheckpointFaultPoint::ManifestRename, cancellation),
         Ok(false)
@@ -455,7 +777,6 @@ pub(super) async fn persist_epoch(
             message: "v4 manifest rename outcome is unknown".into(),
         });
     }
-    #[cfg(test)]
     if !matches!(
         checkpoint.inject_fault(
             super::CheckpointFaultPoint::ManifestParentSync,
@@ -468,10 +789,7 @@ pub(super) async fn persist_epoch(
             message: "v4 manifest parent sync outcome is unknown".into(),
         });
     }
-    for pages in rolling_pages {
-        pages.publish();
-    }
-    Ok(sizes)
+    Ok(())
 }
 
 fn persist_sources(sources: &BTreeMap<String, SourceManifestEntry>) -> BTreeMap<String, SourceV4> {
@@ -498,6 +816,8 @@ fn persist_sources(sources: &BTreeMap<String, SourceManifestEntry>) -> BTreeMap<
 async fn persist_operators(
     store: &mut V4Store,
     job: &StreamJobContext,
+    batch: &mut EpochEncodedBatch,
+    opaque_ctx: &mut EpochOpaqueContext<'_>,
     view: AssemblyView<'_>,
     epoch: u64,
 ) -> Result<(BTreeMap<String, OperatorV4>, Vec<PublishedRollingPages>)> {
@@ -508,7 +828,7 @@ async fn persist_operators(
         let output_frontier = view.operator_frontiers.get(node_id).copied().flatten();
         let operator = match view.native_captures.get(node_id) {
             Some(ManagedOperatorCapture::Standard(capture)) => {
-                let mut managed = ManagedNativeStore::new(store, job);
+                let mut managed = ManagedNativeStore::new(store, job, batch);
                 persist_native(
                     &mut managed,
                     node_id,
@@ -523,6 +843,7 @@ async fn persist_operators(
                 let mut managed = ManagedRollingStore {
                     store,
                     job,
+                    batch,
                     staged: Vec::new(),
                 };
                 let (operator, pages) = capture
@@ -532,7 +853,7 @@ async fn persist_operators(
                 operator
             }
             Some(ManagedOperatorCapture::CompactSql(capture)) => {
-                let mut managed = ManagedNativeStore::new(store, job);
+                let mut managed = ManagedNativeStore::new(store, job, batch);
                 capture
                     .persist(
                         &mut managed,
@@ -545,26 +866,13 @@ async fn persist_operators(
                     .await?
             }
             None => {
-                let adapter = V4OpaqueAdapter::from_snapshot(node_id, snapshot);
-                let encoded = encode_objects(
-                    job,
+                let op = OpaqueOperatorInput {
                     node_id,
-                    adapter.blocks_for_encoding(),
-                    store.root().to_owned(),
-                    epoch,
-                )
-                .await?;
-                let (mut operator, _) = adapter.persist_preencoded(store, encoded).await?;
-                if let OperatorV4::Opaque {
-                    progress: current,
-                    output_frontier: frontier,
-                    ..
-                } = &mut operator
-                {
-                    *current = progress;
-                    *frontier = output_frontier;
-                }
-                operator
+                    snapshot,
+                    progress,
+                    output_frontier,
+                };
+                persist_opaque_operator(store, job, batch, opaque_ctx, epoch, op).await?
             }
         };
         operators.insert(node_id.clone(), operator);
@@ -572,9 +880,56 @@ async fn persist_operators(
     Ok((operators, rolling_pages))
 }
 
-async fn persist_sinks(
-    store: &mut V4Store,
+struct OpaqueOperatorInput<'a> {
+    node_id: &'a str,
+    snapshot: &'a OperatorStateSnapshot,
+    progress: BTreeMap<String, crate::OperatorIngressManifestEntry>,
+    output_frontier: Option<EventTime>,
+}
+
+async fn persist_opaque_operator(
+    store: &V4Store,
     job: &StreamJobContext,
+    batch: &mut EpochEncodedBatch,
+    opaque_ctx: &mut EpochOpaqueContext<'_>,
+    epoch: u64,
+    op: OpaqueOperatorInput<'_>,
+) -> Result<OperatorV4> {
+    let (_owner, inline_metadata, state_fingerprint, blocks) =
+        V4OpaqueAdapter::from_snapshot(op.node_id, op.snapshot).into_parts();
+    let mut handles = Vec::with_capacity(blocks.len());
+    let mut dirty = Vec::new();
+    for block in blocks {
+        if let Some(reused) = opaque_ctx.reusable_handle(store, epoch, &block) {
+            handles.push(reused);
+        } else {
+            dirty.push(block);
+        }
+    }
+    if !dirty.is_empty() {
+        let encoded =
+            encode_objects(job, op.node_id, dirty, store.root().to_owned(), epoch).await?;
+        handles.extend(batch.stage_opaque_handles(encoded));
+    }
+    opaque_ctx.record_next(op.node_id, &handles);
+    let mut operator = V4OpaqueAdapter::build_operator(handles, state_fingerprint, inline_metadata);
+    if let OperatorV4::Opaque {
+        progress: current,
+        output_frontier: frontier,
+        ..
+    } = &mut operator
+    {
+        *current = op.progress;
+        *frontier = op.output_frontier;
+    }
+    Ok(operator)
+}
+
+async fn persist_sinks(
+    store: &V4Store,
+    job: &StreamJobContext,
+    batch: &mut EpochEncodedBatch,
+    opaque_ctx: &mut EpochOpaqueContext<'_>,
     view: AssemblyView<'_>,
     epoch: u64,
 ) -> Result<BTreeMap<String, SinkV4>> {
@@ -583,10 +938,20 @@ async fn persist_sinks(
         for (sink_id, entry) in entries {
             let blocks = match view.sink_captures.get(sink_id) {
                 Some(segments) => {
-                    write_bytes_batch(store, job, sink_id, segments.iter(), epoch).await?
+                    stage_sink_segments(
+                        store,
+                        job,
+                        batch,
+                        opaque_ctx,
+                        sink_id,
+                        segments.iter(),
+                        epoch,
+                    )
+                    .await?
                 }
                 None => Vec::new(),
             };
+            opaque_ctx.record_next(sink_id, &blocks);
             if sinks
                 .insert(
                     sink_id.clone(),
@@ -607,9 +972,11 @@ async fn persist_sinks(
     Ok(sinks)
 }
 
-async fn write_bytes_batch<'a>(
-    store: &mut V4Store,
+async fn stage_sink_segments<'a>(
+    store: &V4Store,
     job: &StreamJobContext,
+    batch: &mut EpochEncodedBatch,
+    opaque_ctx: &mut EpochOpaqueContext<'_>,
     owner: &str,
     segments: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>,
     epoch: u64,
@@ -618,25 +985,28 @@ async fn write_bytes_batch<'a>(
     if segments.is_empty() {
         return Ok(Vec::new());
     }
-    let objects = segments
-        .iter()
-        .map(|(segment_id, bytes)| {
-            let sha256 = hex::encode(Sha256::digest(bytes));
-            OpaqueObject {
-                owner: owner.into(),
-                object_id: (*segment_id).clone(),
-                generation: epoch,
-                bytes: (*bytes).clone().into(),
-                sha256,
-            }
-        })
-        .collect::<Vec<_>>();
-    let encoded = encode_objects(job, owner, objects, store.root().to_owned(), epoch).await?;
-    let encoded = store.write_encoded_opaque(encoded).await?;
-    let handles = encoded
-        .into_iter()
-        .map(|object| (object.handle.object_id.clone(), object.handle))
-        .collect::<BTreeMap<_, _>>();
+    let mut handles = BTreeMap::new();
+    let mut dirty = Vec::new();
+    for &(segment_id, bytes) in &segments {
+        let block = OpaqueObject {
+            owner: owner.into(),
+            object_id: segment_id.clone(),
+            generation: epoch,
+            bytes: bytes.clone().into(),
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        if let Some(reused) = opaque_ctx.reusable_handle(store, epoch, &block) {
+            handles.insert(segment_id.clone(), reused);
+        } else {
+            dirty.push(block);
+        }
+    }
+    if !dirty.is_empty() {
+        let encoded = encode_objects(job, owner, dirty, store.root().to_owned(), epoch).await?;
+        for handle in batch.stage_opaque_handles(encoded) {
+            handles.insert(handle.object_id.clone(), handle);
+        }
+    }
     segments
         .iter()
         .map(|(segment_id, _)| {
@@ -652,6 +1022,7 @@ async fn write_bytes_batch<'a>(
         .collect()
 }
 
+#[cfg(test)]
 async fn write_bytes(
     store: &mut V4Store,
     job: &StreamJobContext,
@@ -744,7 +1115,22 @@ mod tests {
             ("a-segment".to_owned(), b"first".to_vec()),
             ("z-segment".to_owned(), b"last".to_vec()),
         ]);
-        let handles = write_bytes_batch(&mut store, &job, "sink", segments.iter(), 7)
+        let previous = OpaqueHandleMap::new();
+        let mut batch = EpochEncodedBatch::default();
+        let mut opaque_ctx = EpochOpaqueContext::new(&previous);
+        let handles = stage_sink_segments(
+            &store,
+            &job,
+            &mut batch,
+            &mut opaque_ctx,
+            "sink",
+            segments.iter(),
+            7,
+        )
+        .await
+        .unwrap();
+        store
+            .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
             .await
             .unwrap();
         assert_eq!(
@@ -791,7 +1177,8 @@ mod tests {
             .unwrap()
         };
         let result = {
-            let mut managed = ManagedNativeStore::new(&mut store, &job);
+            let mut batch = EpochEncodedBatch::default();
+            let mut managed = ManagedNativeStore::new(&mut store, &job, &mut batch);
             persist_native(&mut managed, "join", capture(), 1, BTreeMap::new(), None).await
         };
         assert!(matches!(result, Err(CalcFlowError::Cancelled { .. })));
@@ -803,15 +1190,22 @@ mod tests {
             None,
             crate::CancellationToken::new(),
         );
-        let mut managed = ManagedNativeStore::new(&mut store, &job);
-        let operator = persist_native(&mut managed, "join", capture(), 1, BTreeMap::new(), None)
+        let mut batch = EpochEncodedBatch::default();
+        let operator = {
+            let mut managed = ManagedNativeStore::new(&mut store, &job, &mut batch);
+            persist_native(&mut managed, "join", capture(), 1, BTreeMap::new(), None)
+                .await
+                .unwrap()
+        };
+        store
+            .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
             .await
             .unwrap();
         let OperatorV4::Table { partitions, .. } = operator else {
             panic!("native write must produce table state")
         };
         assert_eq!(partitions.len(), 1);
-        assert!(managed.store.stats().content_hashes > 0);
+        assert!(store.stats().content_hashes > 0);
     }
 
     #[tokio::test]
@@ -882,5 +1276,307 @@ mod tests {
         let bytes = history.load("file-0").await.unwrap();
         assert_eq!(bytes.bytes(), b"payload");
         assert!(history.drain().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_morsel_encoding_preserves_order_for_opaque_and_native() {
+        use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+        use crate::state::v4::ObjectKind;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lineage");
+        let owner = JobMorselOwner::new(960, 4, Arc::new(AtomicU64::new(0)));
+        owner.set_worker_limit_for_test(4);
+        let job = StreamJobContext::new(
+            960,
+            "v4-parallel-encode",
+            crate::JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        )
+        .with_morsel_owner(owner);
+
+        let opaque_inputs: Vec<OpaqueObject> = (0..12)
+            .map(|idx| {
+                let bytes = format!("opaque-{idx}").into_bytes();
+                OpaqueObject {
+                    owner: "op".into(),
+                    object_id: format!("seg-{idx:02}"),
+                    generation: 1,
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    bytes: bytes.into(),
+                }
+            })
+            .collect();
+        let encoded_opaque = encode_objects(&job, "op", opaque_inputs, root.clone(), 1)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = encoded_opaque
+            .iter()
+            .map(|o| o.handle.object_id.as_str())
+            .collect();
+        let expected: Vec<String> = (0..12).map(|idx| format!("seg-{idx:02}")).collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+
+        let native_inputs: Vec<NewObject> = (0..10)
+            .map(|idx| NewObject {
+                kind: ObjectKind::Page,
+                owner: "native".into(),
+                object_id: format!("0/{idx}/1"),
+                generation: 1,
+                payload: ObjectPayload::Bytes(format!("page-{idx}").into_bytes()),
+            })
+            .collect();
+        let encoded_native = encode_new_objects(&job, "native", native_inputs, root, 1)
+            .await
+            .unwrap();
+        assert_eq!(encoded_native.len(), 10);
+        for (idx, item) in encoded_native.iter().enumerate() {
+            assert_eq!(item.handle.object_id, format!("0/{idx}/1"));
+        }
+    }
+
+    fn test_manifest(
+        epoch: u64,
+        operators: BTreeMap<String, OperatorV4>,
+        sinks: BTreeMap<String, SinkV4>,
+    ) -> V4Manifest {
+        let mut manifest = V4Manifest {
+            format_version: 4,
+            pipeline_name: "carry".into(),
+            pipeline_fingerprint: "f".repeat(64),
+            runtime_config_hash: "cfg".into(),
+            epoch,
+            created_at: Utc::now(),
+            recovery_status: "final".into(),
+            job_kind: JobKind::Runner,
+            recovery_fingerprint: "f".repeat(64),
+            sources: BTreeMap::from([(
+                "src".into(),
+                SourceV4 {
+                    cursor: None,
+                    identity_hash: "id".into(),
+                    next_sequence: 0,
+                    ended: false,
+                    watermark_policy: crate::SourceWatermarkManifestState::Disabled { idle: false },
+                    session_ordered_max: None,
+                    session_watermark: None,
+                    history: None,
+                },
+            )]),
+            operators,
+            sinks,
+            static_inputs: BTreeMap::new(),
+            manifest_fingerprint: String::new(),
+        };
+        manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
+        manifest
+    }
+
+    fn opaque_snap(epoch: u64, seg: &str, data: &[u8]) -> OperatorStateSnapshot {
+        OperatorStateSnapshot {
+            inline_metadata: BTreeMap::from([("epoch".into(), serde_json::json!(epoch))]),
+            segments: BTreeMap::from([(seg.into(), crate::StateSegment::new(data.to_vec()))]),
+        }
+    }
+
+    async fn persist_opaque_test_epoch(
+        lineage: &Path,
+        job: &StreamJobContext,
+        epoch: u64,
+        op_snaps: &BTreeMap<String, OperatorStateSnapshot>,
+        sink_caps: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+        previous: &OpaqueHandleMap,
+    ) -> (V4Manifest, V4Store) {
+        use crate::state::{OperatorManifestEntry, SinkDeliveryManifest, SinkManifestEntry};
+
+        let op_entry = || OperatorManifestEntry {
+            progress: BTreeMap::new(),
+            inline_metadata: BTreeMap::new(),
+            segments: Vec::new(),
+        };
+        let op_progress =
+            BTreeMap::from([("op_a".into(), op_entry()), ("op_b".into(), op_entry())]);
+        let sink_outputs = BTreeMap::from([(
+            "out".into(),
+            BTreeMap::from([(
+                "sink_a".into(),
+                SinkManifestEntry {
+                    delivery: SinkDeliveryManifest::Ordinary,
+                    pre_commit: None,
+                    segments: Vec::new(),
+                },
+            )]),
+        )]);
+        let (frontiers, native_captures, sources) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let view = AssemblyView {
+            sources: &sources,
+            operator_snapshots: op_snaps,
+            native_captures: &native_captures,
+            operator_progress: &op_progress,
+            operator_frontiers: &frontiers,
+            sink_outputs: &sink_outputs,
+            sink_captures: sink_caps,
+        };
+        let mut store = V4Store::new(lineage);
+        let mut batch = EpochEncodedBatch::default();
+        let mut ctx = EpochOpaqueContext::new(previous);
+        let (ops, _) = persist_operators(&mut store, job, &mut batch, &mut ctx, view, epoch)
+            .await
+            .unwrap();
+        let sinks = persist_sinks(&store, job, &mut batch, &mut ctx, view, epoch)
+            .await
+            .unwrap();
+        store.record_carried(ctx.carried);
+        store
+            .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
+            .await
+            .unwrap();
+        let manifest = test_manifest(epoch, ops, sinks);
+        store.publish_manifest(&manifest).unwrap();
+        (manifest, store)
+    }
+
+    #[tokio::test]
+    async fn carry_forward_batched_persist_and_retention_preserve_operator_and_sink_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_root = dir.path().join("manifests");
+        let lineage = manifest_root.join("lineage");
+        let job = StreamJobContext::new(
+            961,
+            "v4-carry-forward",
+            crate::JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+
+        let op_snaps_e1 = BTreeMap::from([
+            ("op_a".into(), opaque_snap(1, "s1", b"unchanged-op")),
+            ("op_b".into(), opaque_snap(1, "s1", b"mutating-v1")),
+        ]);
+        let sink_caps_e1 = BTreeMap::from([(
+            "sink_a".into(),
+            BTreeMap::from([("blk".into(), b"unchanged-sink".to_vec())]),
+        )]);
+        let (m1, store1) = persist_opaque_test_epoch(
+            &lineage,
+            &job,
+            1,
+            &op_snaps_e1,
+            &sink_caps_e1,
+            &OpaqueHandleMap::new(),
+        )
+        .await;
+        assert_eq!(store1.stats().directory_creation_syncs, 1);
+        assert_eq!(store1.stats().opaque_blocks, 3);
+
+        let seeded = seed_previous_opaque(Some(&m1));
+        assert_eq!(seeded.len(), 3);
+
+        let op_snaps_e2 = BTreeMap::from([
+            ("op_a".into(), opaque_snap(2, "s2", b"unchanged-op")),
+            ("op_b".into(), opaque_snap(2, "s2", b"mutating-v2")),
+        ]);
+        let sink_caps_e2 = BTreeMap::from([(
+            "sink_a".into(),
+            BTreeMap::from([("blk2".into(), b"unchanged-sink".to_vec())]),
+        )]);
+        let (m2, store2) =
+            persist_opaque_test_epoch(&lineage, &job, 2, &op_snaps_e2, &sink_caps_e2, &seeded)
+                .await;
+        assert_eq!(store2.stats().carried_objects, 2);
+        assert_eq!(store2.stats().opaque_blocks, 1);
+        assert_eq!(store2.stats().directory_creation_syncs, 1);
+
+        let removed = super::super::checkpoint_v4_retention::retain_root(&manifest_root, 1)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        let restored_a = V4OpaqueAdapter::restore_parallel(&store2, &m2, "op_a", 4).unwrap();
+        assert_eq!(restored_a.segments["s2"].bytes(), b"unchanged-op");
+        let restored_b = V4OpaqueAdapter::restore_parallel(&store2, &m2, "op_b", 4).unwrap();
+        assert_eq!(restored_b.segments["s2"].bytes(), b"mutating-v2");
+        assert_eq!(
+            store2
+                .read_opaque_owned(&m2.sinks["sink_a"].blocks[0])
+                .unwrap(),
+            b"unchanged-sink"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_native_restore_hashes_body_not_header_envelope() {
+        use crate::state::v4::native::{NativeCapture, NativePage, NativePageSet, NativePartition};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(dir.path().join("lineage"));
+        let job = StreamJobContext::new(
+            962,
+            "v4-typed-digest",
+            crate::JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+        let capture = NativeCapture::new(
+            crate::JsonMap::new(),
+            vec![NativePartition {
+                key_group: 0,
+                pages: NativePageSet::full(vec![NativePage::json(
+                    "control",
+                    serde_json::json!({"rows": 42}),
+                    0,
+                    0..0,
+                )])
+                .unwrap(),
+            }],
+        )
+        .unwrap();
+        let mut batch = EpochEncodedBatch::default();
+        let operator = {
+            let mut managed = ManagedNativeStore::new(&mut store, &job, &mut batch);
+            persist_native(&mut managed, "join", capture, 1, BTreeMap::new(), None)
+                .await
+                .unwrap()
+        };
+        let page_handle = batch
+            .encoded
+            .iter()
+            .find(|obj| obj.handle.object_id == "0/0/0")
+            .unwrap()
+            .handle
+            .clone();
+        store
+            .persist_epoch_batch(batch.encoded, batch.content_hashes, batch.opaque_blocks)
+            .await
+            .unwrap();
+        let mut manifest = V4Manifest {
+            format_version: 4,
+            pipeline_name: "typed".into(),
+            pipeline_fingerprint: "f".repeat(64),
+            runtime_config_hash: "cfg".into(),
+            epoch: 1,
+            created_at: Utc::now(),
+            recovery_status: "final".into(),
+            job_kind: JobKind::Runner,
+            recovery_fingerprint: "f".repeat(64),
+            sources: BTreeMap::new(),
+            operators: BTreeMap::from([("join".into(), operator)]),
+            sinks: BTreeMap::new(),
+            static_inputs: BTreeMap::new(),
+            manifest_fingerprint: String::new(),
+        };
+        manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
+
+        let restored = load_native_parallel(&store, &manifest, "join", 4).unwrap();
+        let seg = &restored.segments["control"];
+        let body_digest = hex::encode(Sha256::digest(seg.bytes()));
+        assert_eq!(seg.sha256(), body_digest);
+        assert_ne!(
+            seg.sha256(),
+            page_handle.sha256,
+            "typed v4 handles hash HEADER||body while StateSegment::sha256 must hash body only"
+        );
     }
 }

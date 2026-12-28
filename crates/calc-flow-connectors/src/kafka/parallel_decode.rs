@@ -14,6 +14,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use calc_flow::ArrowFieldSpec;
 
+use super::avro::{AvroGroupDecoder, Reader as AvroReader, Writer as AvroWriter};
 use crate::fixed_json::FixedGroupDecoder;
 use crate::protobuf::{ProtoGroupDecoder, ProtobufCodec};
 
@@ -31,6 +32,12 @@ enum JobKind {
         codec: ProtobufCodec,
         spec: Arc<[ArrowFieldSpec]>,
         max_rows: usize,
+    },
+    Avro {
+        reader: Arc<AvroReader>,
+        writer: Arc<AvroWriter>,
+        max_rows: usize,
+        byte_limit: usize,
     },
 }
 
@@ -55,6 +62,7 @@ struct PoolShared {
 struct WorkerLocal {
     fixed: Option<FixedGroupDecoder>,
     proto: Option<ProtoGroupDecoder>,
+    avro: Option<AvroGroupDecoder>,
 }
 
 impl WorkerLocal {
@@ -62,6 +70,7 @@ impl WorkerLocal {
         Self {
             fixed: None,
             proto: None,
+            avro: None,
         }
     }
 
@@ -75,6 +84,12 @@ impl WorkerLocal {
                 spec,
                 max_rows,
             } => self.run_proto_borrowed(payloads, codec, spec, *max_rows),
+            JobKind::Avro {
+                reader,
+                writer,
+                max_rows,
+                byte_limit,
+            } => self.run_avro_borrowed(payloads, reader, writer, *max_rows, *byte_limit),
         }
     }
 
@@ -119,6 +134,35 @@ impl WorkerLocal {
         Some((batch, vec![1; payloads.len()]))
     }
 
+    fn take_avro_decoder(
+        &mut self,
+        reader: &Arc<AvroReader>,
+        max_rows: usize,
+    ) -> Option<AvroGroupDecoder> {
+        let cached = self
+            .avro
+            .take()
+            .filter(|dec| Arc::ptr_eq(dec.reader(), reader));
+        cached.or_else(|| AvroGroupDecoder::new(Arc::clone(reader), max_rows).ok())
+    }
+
+    fn run_avro_borrowed(
+        &mut self,
+        payloads: &[&[u8]],
+        reader: &Arc<AvroReader>,
+        writer: &AvroWriter,
+        max_rows: usize,
+        byte_limit: usize,
+    ) -> ChunkOutcome {
+        let mut decoder = self.take_avro_decoder(reader, max_rows)?;
+        for &payload in payloads {
+            decoder.push_record(writer, payload, byte_limit).ok()?;
+        }
+        let batch = decoder.flush()?;
+        self.avro = Some(decoder);
+        Some((batch, vec![1; payloads.len()]))
+    }
+
     fn run_chunk(
         &mut self,
         slab: &[u8],
@@ -134,6 +178,12 @@ impl WorkerLocal {
                 spec,
                 max_rows,
             } => self.run_proto_chunk(slab, ranges, codec, spec, *max_rows),
+            JobKind::Avro {
+                reader,
+                writer,
+                max_rows,
+                byte_limit,
+            } => self.run_avro_chunk(slab, ranges, reader, writer, *max_rows, *byte_limit),
         }
     }
 
@@ -177,6 +227,26 @@ impl WorkerLocal {
         }
         let batch = decoder.flush()?;
         self.proto = Some(decoder);
+        Some((batch, vec![1; ranges.len()]))
+    }
+
+    fn run_avro_chunk(
+        &mut self,
+        slab: &[u8],
+        ranges: &[(usize, usize)],
+        reader: &Arc<AvroReader>,
+        writer: &AvroWriter,
+        max_rows: usize,
+        byte_limit: usize,
+    ) -> ChunkOutcome {
+        let mut decoder = self.take_avro_decoder(reader, max_rows)?;
+        for &(start, end) in ranges {
+            decoder
+                .push_record(writer, &slab[start..end], byte_limit)
+                .ok()?;
+        }
+        let batch = decoder.flush()?;
+        self.avro = Some(decoder);
         Some((batch, vec![1; ranges.len()]))
     }
 }
@@ -298,6 +368,23 @@ impl DecodePool {
             max_rows,
         });
         self.dispatch(payloads, &kind, max_rows, byte_budget)
+    }
+
+    pub(crate) fn decode_avro(
+        &mut self,
+        reader: &Arc<AvroReader>,
+        writer: &Arc<AvroWriter>,
+        bodies: &[&[u8]],
+        max_rows: usize,
+        byte_budget: usize,
+    ) -> Option<(Vec<RecordBatch>, Vec<usize>)> {
+        let kind = Arc::new(JobKind::Avro {
+            reader: Arc::clone(reader),
+            writer: Arc::clone(writer),
+            max_rows,
+            byte_limit: byte_budget,
+        });
+        self.dispatch(bodies, &kind, max_rows, byte_budget)
     }
 
     fn dispatch(
@@ -553,5 +640,82 @@ mod tests {
         assert_eq!(counts.len(), 160);
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 160);
+    }
+
+    #[test]
+    fn decode_pool_handles_avro_in_fifo_order_and_fails_closed_on_poison() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let reader = Arc::new(AvroReader::new(schema, std::collections::BTreeMap::new()).unwrap());
+        let writer = Arc::new(
+            reader
+                .compile(
+                    "Event",
+                    r#"{"type":"record","name":"Event","fields":[{"name":"id","type":"long"},{"name":"tag","type":["null","string"]}]}"#,
+                )
+                .unwrap(),
+        );
+        let encode_zigzag = |v: i64| -> Vec<u8> {
+            let mut zz = ((v << 1) ^ (v >> 63)).cast_unsigned();
+            let mut out = Vec::new();
+            loop {
+                let mut byte = (zz & 0x7f) as u8;
+                zz >>= 7;
+                if zz != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if zz == 0 {
+                    break;
+                }
+            }
+            out
+        };
+        let msgs: Vec<Vec<u8>> = (0..192_i64)
+            .map(|i| {
+                let mut buf = encode_zigzag(i);
+                let tag = format!("t{i}");
+                buf.extend_from_slice(&encode_zigzag(1)); // string branch
+                buf.extend_from_slice(&encode_zigzag(i64::try_from(tag.len()).unwrap()));
+                buf.extend_from_slice(tag.as_bytes());
+                buf
+            })
+            .collect();
+        let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+        let mut pool = DecodePool::new(4);
+        for _ in 0..2 {
+            let (batches, counts) = pool
+                .decode_avro(&reader, &writer, &refs, 256, 8 * 1024 * 1024)
+                .unwrap();
+            assert_eq!(counts.len(), 192);
+            let ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let expected: Vec<i64> = (0..192).collect();
+            assert_eq!(ids, expected);
+        }
+        // Corrupt message returns None so ReadyBatching isolates valid prefix 0..k.
+        let mut bad_refs = refs.clone();
+        bad_refs[150] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(
+            pool.decode_avro(&reader, &writer, &bad_refs, 256, 8 * 1024 * 1024)
+                .is_none()
+        );
+        // Tight row budget returns None cleanly.
+        assert!(
+            pool.decode_avro(&reader, &writer, &refs, 100, 8 * 1024 * 1024)
+                .is_none()
+        );
     }
 }

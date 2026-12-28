@@ -305,13 +305,25 @@ async fn pre_commit_is_side_effect_free_and_carries_the_stable_block() {
         ))
     );
     assert_eq!(evidence["segment_id"], json!("insert-block"));
+    assert_eq!(evidence["insert_format"], json!("arrow_stream"));
     let segments = sink
         .pre_commit_segments(calc_flow::Epoch::INITIAL)
         .await
         .expect("insert block becomes a state segment");
+    let reader = arrow::ipc::reader::StreamReader::try_new(
+        std::io::Cursor::new(&segments["insert-block"]),
+        None,
+    )
+    .expect("arrow stream decodes");
+    let decoded: Vec<_> = reader
+        .collect::<Result<Vec<_>, _>>()
+        .expect("record batches");
     assert_eq!(
-        segments["insert-block"],
-        b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}"
+        decoded
+            .iter()
+            .map(arrow::record_batch::RecordBatch::num_rows)
+            .sum::<usize>(),
+        2
     );
 
     let error = sink
@@ -568,13 +580,13 @@ fn snapshot_reads_and_dedup_sink_commits() {
             .pre_commit_segments(calc_flow::Epoch::INITIAL)
             .await
             .expect("insert block becomes a state segment");
-        assert_eq!(
-            segments["insert-block"]
-                .split(|byte| *byte == b'\n')
-                .count(),
-            2,
-            "the exact two-row block is durable before commit"
-        );
+        let reader = arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(&segments["insert-block"]),
+            None,
+        )
+        .expect("arrow stream decodes");
+        let rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
+        assert_eq!(rows, 2, "the exact two-row block is durable before commit");
         sink.commit(calc_flow::Epoch::INITIAL, &evidence)
             .await
             .expect("commits insert block");

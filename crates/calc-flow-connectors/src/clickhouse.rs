@@ -29,7 +29,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::task::{JoinError, JoinHandle};
 
-mod arrow_stream;
+pub(crate) mod arrow_stream;
 
 mod finite;
 
@@ -1279,6 +1279,7 @@ const SINK_ONLY_OPTIONS: &[&str] = &[
     "retry_deduplicated",
     "max_block_rows",
     "max_block_bytes",
+    "insert_format",
 ];
 
 #[async_trait]
@@ -1424,6 +1425,7 @@ fn clickhouse_connector_descriptor() -> ConnectorDescriptor {
             ("retry_deduplicated".to_string(), serde_json::json!("bool")),
             ("max_block_rows".to_string(), serde_json::json!("u64")),
             ("max_block_bytes".to_string(), serde_json::json!("u64")),
+            ("insert_format".to_string(), serde_json::json!("string")),
         ]),
         secret_slots: ["url".to_string()].into_iter().collect(),
         required_secret_slots: ["url".to_string()].into_iter().collect(),
