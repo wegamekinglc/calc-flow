@@ -433,11 +433,12 @@ impl OpLaneState {
         for local in 0..ticks {
             let denom = (self.ticks_seen + local + 1) as f64;
             let enter = self.row_slice(values, local);
-            for (sum_slot, &val) in self.sums_a.iter_mut().zip(enter) {
-                let sum = *sum_slot + val;
-                *sum_slot = sum;
-                out.push(sum / denom);
-            }
+            // Extend by one exact-size tick. Entities are independent within
+            // a tick, while each sum still advances in input order.
+            out.extend(self.sums_a.iter_mut().zip(enter).map(|(sum, &val)| {
+                *sum += val;
+                *sum / denom
+            }));
         }
     }
 
@@ -461,11 +462,12 @@ impl OpLaneState {
         for local in prefix..ticks {
             let enter = self.row_slice(values, local);
             let leave = self.row_slice(values, local - window);
-            for j in 0..self.lane_w {
-                let sum = (self.sums_a[j] + enter[j]) - leave[j];
-                self.sums_a[j] = sum;
-                out.push(if divide { sum / denom } else { sum });
-            }
+            let sums = &mut self.sums_a[..self.lane_w];
+            out.extend((0..self.lane_w).map(|j| {
+                let sum = (sums[j] + enter[j]) - leave[j];
+                sums[j] = sum;
+                if divide { sum / denom } else { sum }
+            }));
         }
     }
 
@@ -520,14 +522,16 @@ impl OpLaneState {
             let enter = self.row_slice(values, local);
             let fl = self.row_slice(values, local - fast);
             let sl = self.row_slice(values, local - slow);
-            for j in 0..self.lane_w {
+            let fast_sums = &mut self.sums_a[..self.lane_w];
+            let slow_sums = &mut self.sums_b[..self.lane_w];
+            out.extend((0..self.lane_w).map(|j| {
                 let val = enter[j];
-                let sf = (self.sums_a[j] + val) - fl[j];
-                self.sums_a[j] = sf;
-                let ss = (self.sums_b[j] + val) - sl[j];
-                self.sums_b[j] = ss;
-                out.push(sf / fast_div - ss / slow_div);
-            }
+                let sf = (fast_sums[j] + val) - fl[j];
+                fast_sums[j] = sf;
+                let ss = (slow_sums[j] + val) - sl[j];
+                slow_sums[j] = ss;
+                sf / fast_div - ss / slow_div
+            }));
         }
     }
 

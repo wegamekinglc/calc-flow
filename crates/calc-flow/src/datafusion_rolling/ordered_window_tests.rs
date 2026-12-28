@@ -333,7 +333,10 @@ async fn ordered_rolling_non_exact_floats_scale_entity_lanes_and_stay_bit_exact(
     .unwrap();
     for sql in [SMA20_SQL, DUAL_SMA_SQL, CUMULATIVE_SQL] {
         let (metric, actual) = run_single(sql, &non_exact, 4, 8192, true).await;
+        let (serial_metric, serial) = run_single(sql, &non_exact, 1, 8192, true).await;
         let (_, expected) = run_single(sql, &non_exact, 1, 8192, false).await;
+        assert!(serial_metric.physical_plan.contains("parallelism=1"));
+        assert_eq!(sorted_by_sequence(&serial), sorted_by_sequence(&expected));
         assert!(
             metric.physical_plan.contains("parallelism=4"),
             "{}",

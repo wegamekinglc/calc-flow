@@ -383,6 +383,12 @@ enum KeyPattern<'a> {
     Unsigned(&'a [u64]),
 }
 
+// Check a bounded chunk without a branch after each comparison, so LLVM
+// can combine adjacent comparisons. Cancellation stays between chunks.
+fn all_in_chunk(checks: impl Iterator<Item = bool>) -> bool {
+    checks.fold(true, std::ops::BitAnd::bitand)
+}
+
 impl<'a> KeyPattern<'a> {
     fn from_prefix(col: &'a dyn Array, width: usize) -> Option<Self> {
         match OrderedKeys::from_array(col)? {
@@ -406,10 +412,11 @@ impl<'a> KeyPattern<'a> {
                 let data = &arr.value_data()[base.as_usize()..raw[count].as_usize()];
                 let expected_bytes = &bytes[..offsets[count].as_usize()];
                 data == expected_bytes
-                    && raw
-                        .iter()
-                        .zip(&offsets[..=count])
-                        .all(|(&actual, &expected)| actual - base == expected)
+                    && all_in_chunk(
+                        raw.iter()
+                            .zip(&offsets[..=count])
+                            .map(|(&actual, &expected)| actual - base == expected),
+                    )
             }
             (Self::Signed(prefix), OrderedKeys::Signed(vals)) => {
                 vals[row..row + count] == prefix[..count]
@@ -490,25 +497,30 @@ fn is_exact_value(value: f64, max_abs: f64) -> bool {
 }
 
 fn chunk_strict_order(times: &[i64], seqs: OrderedSeqs<'_>, start: usize, end: usize) -> bool {
-    for i in (start + 1)..end {
-        let prev = (times[i - 1], seqs.ord_key(i - 1));
-        let curr = (times[i], seqs.ord_key(i));
-        if prev >= curr {
-            return false;
-        }
+    // Choose the sequence type once per chunk.
+    fn ordered<T: Ord>(times: &[i64], seqs: &[T]) -> bool {
+        all_in_chunk(
+            times
+                .array_windows::<2>()
+                .zip(seqs.array_windows::<2>())
+                .map(|([t0, t1], [s0, s1])| (t0, s0) < (t1, s1)),
+        )
     }
-    true
+    let times = &times[start..end];
+    match seqs {
+        OrderedSeqs::Unsigned(values) => ordered(times, &values[start..end]),
+        OrderedSeqs::Signed(values) => ordered(times, &values[start..end]),
+    }
 }
 
 fn chunk_floats_finite(value: ValueCheck<'_>, extra: &[&[f64]], start: usize, end: usize) -> bool {
+    let finite = |values: &[f64]| all_in_chunk(values[start..end].iter().map(|v| v.is_finite()));
     if let ValueCheck::Float64(vals) = value
-        && !vals[start..end].iter().all(|v| v.is_finite())
+        && !finite(vals)
     {
         return false;
     }
-    extra
-        .iter()
-        .all(|col| col[start..end].iter().all(|v| v.is_finite()))
+    extra.iter().all(|col| finite(col))
 }
 
 fn chunk_floats_exact(
@@ -1031,5 +1043,49 @@ pub(crate) fn prepare_ordered_input_ext(
         PeriodicStatus::NonPeriodic => {
             prepare_indexed(input, columns, extra_value_cols, allow_integer_value, stop)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CancellationToken, KeyPattern, OrderedArrays, OrderedKeys, OrderedSeqs, StringArray,
+        ValueCheck, validate_strict_and_finite,
+    };
+
+    #[test]
+    fn periodic_order_checks_signed_sequences_and_chunk_boundaries() {
+        let mut times = vec![0; 4_100];
+        let mut seqs = (-4_096_i64..4).collect::<Vec<_>>();
+        let mut values = vec![1.0; times.len()];
+        let stop = CancellationToken::new();
+        let valid = |times: &[i64], seqs: &[i64], values: &[f64]| {
+            let arrays = OrderedArrays {
+                times,
+                seqs: OrderedSeqs::Signed(seqs),
+                keys: OrderedKeys::Signed(seqs),
+                value: ValueCheck::Float64(values),
+                extra_floats: Vec::new(),
+            };
+            validate_strict_and_finite(&arrays, 0.0, &stop).is_some()
+        };
+        assert!(valid(&times, &seqs, &values));
+        seqs[4_096] = -1;
+        assert!(!valid(&times, &seqs, &values));
+        times[4_096..].fill(1);
+        assert!(valid(&times, &seqs, &values));
+        seqs[4_097] = -2;
+        assert!(!valid(&times, &seqs, &values));
+        seqs[4_097] = 1;
+        values[4_099] = f64::INFINITY;
+        assert!(!valid(&times, &seqs, &values));
+    }
+
+    #[test]
+    fn repeated_utf8_keys_check_offsets_even_when_bytes_match() {
+        let keys = StringArray::from(vec!["a", "bc", "a", "bc", "ab", "c"]);
+        let pattern = KeyPattern::from_prefix(&keys, 2).unwrap();
+        assert!(pattern.matches(OrderedKeys::Utf8(&keys), 2, 2));
+        assert!(!pattern.matches(OrderedKeys::Utf8(&keys), 4, 2));
     }
 }
