@@ -42,7 +42,10 @@ use datafusion::{
 };
 use parking_lot::Mutex;
 
-use crate::{Batch, datafusion::split_record_batches};
+use crate::{
+    Batch,
+    datafusion::{native::NativeTemplate, split_record_batches},
+};
 
 mod compiled;
 #[cfg(test)]
@@ -61,16 +64,22 @@ pub(crate) struct QueryTemplate {
     /// The alias and partition count of each in-memory scan, in plan
     /// traversal order.
     scans: Vec<(String, usize)>,
-    plan: Arc<dyn ExecutionPlan>,
+    plan: TemplatePlan,
     stream_topk: Option<StreamTopK>,
     pub(crate) logical_plan: String,
     pub(crate) physical_plan_text: String,
     compiled: OnceLock<Option<Arc<CompiledExpression>>>,
 }
 
+enum TemplatePlan {
+    Physical(Arc<dyn ExecutionPlan>),
+    Native(NativeTemplate),
+}
+
 impl QueryTemplate {
     pub(crate) fn is_direct_scan(&self) -> bool {
-        self.stream_topk.is_none() && direct_scan(self.plan.as_ref())
+        self.stream_topk.is_none()
+            && matches!(&self.plan, TemplatePlan::Physical(plan) if direct_scan(plan.as_ref()))
     }
 
     /// Compiled row-local steps for a single-table template, when eligible.
@@ -78,17 +87,21 @@ impl QueryTemplate {
         if self.inputs.len() != 1 || self.stream_topk.is_some() {
             return None;
         }
+        let TemplatePlan::Physical(plan) = &self.plan else {
+            return None;
+        };
         self.compiled
-            .get_or_init(|| CompiledExpression::try_new(&self.plan).map(Arc::new))
+            .get_or_init(|| CompiledExpression::try_new(plan).map(Arc::new))
             .clone()
     }
 
     fn rebind_scans(
         &self,
+        plan: &Arc<dyn ExecutionPlan>,
         tables: &BTreeMap<String, Batch>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let mut scans = self.scans.iter();
-        let bound = Arc::clone(&self.plan)
+        let bound = Arc::clone(plan)
             .transform_up(|node| {
                 if memory_scan(node.as_ref()).is_none() {
                     return Ok(Transformed::no(node));
@@ -111,24 +124,25 @@ impl QueryTemplate {
         Ok(bound)
     }
 
-    /// Returns a fresh plan tree whose scans read each alias's current rows.
+    /// A native plan can decline a new batch even when its schema matches.
+    /// Return a cache miss so the normal planner can choose a different route.
     pub(crate) fn bind(
         &self,
         tables: &BTreeMap<String, Batch>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if let Some(bound) =
-            crate::datafusion::native::rebind_projection(self.plan.as_ref(), tables)
-        {
-            return Ok(bound);
-        }
-        let bound = self.rebind_scans(tables)?;
+        allow_group_by: bool,
+        batch_size: usize,
+    ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+        let bound = match &self.plan {
+            TemplatePlan::Physical(plan) => self.rebind_scans(plan, tables)?,
+            TemplatePlan::Native(plan) => return Ok(plan.bind(tables, allow_group_by, batch_size)),
+        };
         if let Some(sort) = &self.stream_topk {
             // The cutoff, metrics and execution state belong to this input only.
-            return Ok(Arc::new(
+            return Ok(Some(Arc::new(
                 SortExec::new(sort.order.clone(), bound).with_fetch(Some(sort.fetch)),
-            ));
+            )));
         }
-        Ok(bound)
+        Ok(Some(bound))
     }
 
     fn matches(&self, query: &str, tables: &BTreeMap<String, Batch>, partitions: usize) -> bool {
@@ -160,7 +174,7 @@ pub(crate) struct TemplateCandidate<'a> {
     pub(crate) physical_plan_text: &'a str,
 }
 
-/// Runtime-owned, first-in first-out bounded template cache.
+/// Runtime-owned, bounded least-recently-used template cache.
 #[derive(Default)]
 pub(crate) struct QueryTemplates {
     entries: Mutex<Vec<Arc<QueryTemplate>>>,
@@ -190,6 +204,11 @@ impl QueryTemplates {
             return;
         };
         let mut entries = self.entries.lock();
+        // A fallback after a declined native bind can produce a more general
+        // template for the same key. Keep one route for repeated inputs.
+        entries.retain(|entry| {
+            !entry.matches(candidate.query, candidate.tables, candidate.partitions)
+        });
         if entries.len() >= MAX_TEMPLATES {
             entries.remove(0);
         }
@@ -206,7 +225,10 @@ impl QueryTemplates {
             .iter()
             .filter_map(|template| {
                 let mut rows = 0;
-                Arc::clone(&template.plan)
+                let TemplatePlan::Physical(plan) = &template.plan else {
+                    return None;
+                };
+                Arc::clone(plan)
                     .apply(|node| {
                         if let Some(scan) = memory_scan(node.as_ref()) {
                             rows += scan
@@ -295,25 +317,6 @@ fn stream_topk<'a>(
     Some((sort.input(), StreamTopK::from_sort(sort)?))
 }
 
-fn native_projection_template(
-    candidate: &TemplateCandidate<'_>,
-    source: &Arc<dyn ExecutionPlan>,
-    inputs: Vec<(String, SchemaRef)>,
-) -> Option<QueryTemplate> {
-    let stripped = crate::datafusion::native::strip_projection_rows(source.as_ref())?;
-    Some(QueryTemplate {
-        query: candidate.query.to_owned(),
-        inputs,
-        partitions: candidate.partitions,
-        scans: Vec::new(),
-        plan: stripped,
-        stream_topk: None,
-        logical_plan: candidate.logical_plan.to_owned(),
-        physical_plan_text: candidate.physical_plan_text.to_owned(),
-        compiled: OnceLock::new(),
-    })
-}
-
 fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
     let inputs = candidate
         .tables
@@ -330,24 +333,26 @@ fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
     if !only_immutable_functions(candidate.logical) {
         return None;
     }
-    if stream_topk.is_none()
-        && let Some(template) = native_projection_template(candidate, source, inputs.clone())
+    let (plan, scans) = if let Some(native) =
+        NativeTemplate::capture(source.as_ref(), candidate.logical, candidate.tables)
     {
-        return Some(template);
-    }
-    if !reusable_tree(source.as_ref()) {
-        return None;
-    }
-    let scans = scan_bindings(source, candidate.tables)?;
-    // Empty scans keep the cached tree from retaining the first input rows.
-    let plan = Arc::clone(source)
-        .transform_up(|node| {
-            let partitions =
-                memory_scan(node.as_ref()).map_or(1, |scan| scan.partitions().len().max(1));
-            rebind_scan(node, &[], partitions)
-        })
-        .ok()?
-        .data;
+        (TemplatePlan::Native(native), Vec::new())
+    } else {
+        if !reusable_tree(source.as_ref()) {
+            return None;
+        }
+        let scans = scan_bindings(source, candidate.tables)?;
+        // Empty scans keep the cached tree from retaining the first input rows.
+        let plan = Arc::clone(source)
+            .transform_up(|node| {
+                let partitions =
+                    memory_scan(node.as_ref()).map_or(1, |scan| scan.partitions().len().max(1));
+                rebind_scan(node, &[], partitions)
+            })
+            .ok()?
+            .data;
+        (TemplatePlan::Physical(plan), scans)
+    };
     Some(QueryTemplate {
         query: candidate.query.to_owned(),
         inputs,

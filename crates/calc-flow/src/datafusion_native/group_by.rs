@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Batch, datafusion_rolling::ordered_keys::split_ranges};
 
-const MAX_GROUPS: usize = 4096;
+pub(super) const MAX_GROUPS: usize = 4096;
 const BLOCK_ROWS: usize = 4096;
 const SLICE_ROWS: usize = 32_768;
 const MIN_PARALLEL_ROWS: usize = 32_768;

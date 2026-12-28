@@ -1105,6 +1105,15 @@ impl RollingKernelPlan {
         let [TypedGroupInput::Single(values)] = inputs else {
             return Err(internal_error("rolling EWMA slab input mismatch"));
         };
+        if let ([SlabBuilder::Float(builder)], [output]) = (&mut *builders, self.outputs.as_slice())
+        {
+            let minimum = output.min_periods;
+            indicator::fill_ewma(table, resolved, locals, values, seed, node_id, |state| {
+                builder.append_option((state.valid_count >= minimum).then_some(state.value));
+                Ok(())
+            })?;
+            return Ok(true);
+        }
         indicator::fill_ewma(table, resolved, locals, values, seed, node_id, |state| {
             for (builder, output) in builders.iter_mut().zip(&self.outputs) {
                 let SlabBuilder::Float(builder) = builder else {
@@ -1639,6 +1648,43 @@ mod tests {
             long <= short + 32,
             "same four entities required {short} allocations for 256 rows and {long} for 4096"
         );
+    }
+
+    #[test]
+    fn periodic_average_reserves_one_state_buffer_and_keeps_the_tail() {
+        let mut plan = average_plan();
+        plan.outputs.truncate(1);
+        let mut state = RollingKernelState::default();
+        plan.ensure_slab(&mut state);
+        let table = state.slab.as_mut().unwrap();
+        table.begin().unwrap();
+        let entities = (0..64)
+            .map(|key| {
+                table
+                    .resolve_or_append(super::EntityKey::new(vec![key]))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let locals = (0..entities.len()).collect::<Vec<_>>();
+        let input = Float64Array::from_iter_values((0..1_027).map(f64::from));
+        let seed = super::batch_ewma_seed(&plan.groups, &entities, input.len()).unwrap();
+        let mut values = Vec::with_capacity(64 + input.len());
+        let mut run = |input: &Float64Array| {
+            super::indicator::fill_ewma(table, &entities, &locals, input, seed, "r", |s| {
+                values.push(s.value);
+                Ok(())
+            })
+            .unwrap();
+        };
+        // Touch the state pages before measuring the recurrence scratch space.
+        run(&Float64Array::new_null(64));
+        let allocation = allocation_counter::measure(|| run(&input));
+        assert_eq!(
+            allocation.bytes_total,
+            u64::try_from(entities.len() * size_of::<super::TypedEwmaState>()).unwrap()
+        );
+        assert_eq!(values.len(), 64 + input.len());
+        assert_eq!(&values[values.len() - 3..], &[512.0, 513.0, 514.0]);
     }
 
     #[test]

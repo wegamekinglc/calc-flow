@@ -18,6 +18,7 @@ use datafusion::{
     },
 };
 use futures::{StreamExt, stream};
+use smallvec::SmallVec;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -62,10 +63,10 @@ fn slice_nulls(
 
 fn build_computed_arrays(
     plan: &PeriodicPlan,
-    op_vals: Vec<Vec<f64>>,
+    op_vals: impl IntoIterator<Item = Vec<f64>>,
     base_tick: usize,
     rows: usize,
-) -> Vec<ArrayRef> {
+) -> SmallVec<[ArrayRef; 1]> {
     plan.ops
         .iter()
         .zip(op_vals)
@@ -85,7 +86,7 @@ fn build_computed_arrays(
 fn emit_batch_slices(
     plan: &PeriodicPlan,
     batch: &RecordBatch,
-    op_vals: Vec<Vec<f64>>,
+    op_vals: impl IntoIterator<Item = Vec<f64>>,
     base_tick: usize,
     size: usize,
     schema: &SchemaRef,
@@ -118,16 +119,14 @@ fn eval_batch_all_ops(
     plan: &PeriodicPlan,
     states: &mut [OpLaneState],
     batch: &RecordBatch,
-) -> Vec<Vec<f64>> {
-    plan.ops
-        .iter()
-        .zip(states.iter_mut())
-        .map(|(wop, state)| {
-            let mut out = Vec::new();
-            state.eval_batch(batch_values(batch, wop.value_col), &mut out);
-            out
-        })
-        .collect()
+) -> impl Iterator<Item = Vec<f64>> {
+    // Full-width results go straight into Arrow. Only split entity lanes
+    // need to retain intermediate values until the other lanes finish.
+    plan.ops.iter().zip(states).map(|(wop, state)| {
+        let mut out = Vec::new();
+        state.eval_batch(batch_values(batch, wop.value_col), &mut out);
+        out
+    })
 }
 
 fn run_parallel_chunk(
@@ -215,7 +214,7 @@ fn eval_lane_super_chunk(
         if stop.is_cancelled() {
             return None;
         }
-        per_batch.push(eval_batch_all_ops(plan, states, batch));
+        per_batch.push(eval_batch_all_ops(plan, states, batch).collect());
     }
     Some(per_batch)
 }
@@ -538,5 +537,60 @@ impl PeriodicPlan {
                 stream::iter(items)
             });
         Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ArrayRef, Float64Array, MultiOutputCol, PeriodicExecMode, PeriodicPlan, PeriodicWindowOp,
+        RecordBatch, eval_batch_all_ops, make_op_states,
+    };
+    use crate::datafusion_rolling::ordered_periodic_ops::PeriodicOp;
+    use std::sync::Arc;
+
+    #[test]
+    fn serial_mean_windows_allocate_only_the_result_values() {
+        let prices = Float64Array::from_iter_values((0..20).map(f64::from));
+        let batch = RecordBatch::try_from_iter([("price", Arc::new(prices) as ArrayRef)]).unwrap();
+        for (op, tail) in [
+            (PeriodicOp::Cumulative, [9.0, 10.0]),
+            (
+                PeriodicOp::Single {
+                    window: 3,
+                    min_periods: 3,
+                },
+                [15.0, 16.0],
+            ),
+            (
+                PeriodicOp::Diff {
+                    fast: 2,
+                    slow: 3,
+                    min_periods: 3,
+                },
+                [1.5, 1.5],
+            ),
+        ] {
+            let plan = PeriodicPlan {
+                batches: Arc::from([batch.clone()]),
+                ops: Arc::from([PeriodicWindowOp { value_col: 0, op }]),
+                output_cols: Arc::from([MultiOutputCol::Computed(0)]),
+                width: 3,
+                mode: PeriodicExecMode::Serial,
+                lanes: 1,
+                offload: false,
+                batch_prefix_sums: None,
+            };
+            let mut states = make_op_states(&plan, 0..plan.width);
+            let mut result = Vec::new();
+            let allocations = allocation_counter::measure(|| {
+                for column in eval_batch_all_ops(&plan, &mut states, &batch) {
+                    result = column;
+                }
+            });
+            assert_eq!(result.len(), batch.num_rows());
+            assert_eq!(&result[18..], &tail);
+            assert_eq!(allocations.count_total, 1, "{op:?}: {allocations:?}");
+        }
     }
 }

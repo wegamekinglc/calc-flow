@@ -160,6 +160,15 @@ pub(in super::super) struct BatchFastArgs<'a> {
     pub(in super::super) node_id: &'a str,
 }
 
+impl BatchFastArgs<'_> {
+    // Routing retains either one ID per row or the first verified cycle.
+    // Serial execution includes any partial last cycle. Parallel lanes still
+    // require whole cycles because they produce equal-length outputs.
+    fn row_locals(&self) -> impl Iterator<Item = usize> {
+        self.locals.iter().copied().cycle().take(self.input_rows)
+    }
+}
+
 type FastHandler = fn(&mut StateTable, &BatchFastArgs<'_>) -> Result<Option<Vec<ArrayRef>>>;
 
 pub(in super::super) fn try_fill_indicators_fast(
@@ -242,16 +251,9 @@ fn eval_rsi_serial(
     field: &str,
     period: u64,
 ) -> Result<ArrayRef> {
-    let width = kernels.len();
-    let periodic = is_periodic_cycle(width, args.locals, args.input_rows);
     let mut out = FloatOut::with_capacity(args.input_rows);
     let mut pos = args.positions.to_vec();
-    for row in 0..args.input_rows {
-        let local = if periodic {
-            row % width
-        } else {
-            args.locals[row]
-        };
+    for (row, local) in args.row_locals().enumerate() {
         let ordered = pos[local];
         pos[local] += 1;
         let sample = input.is_valid(row).then_some(input.value(row));
@@ -431,17 +433,10 @@ fn eval_atr_serial(
     fields: [&str; 3],
     period: u64,
 ) -> Result<ArrayRef> {
-    let width = kernels.len();
-    let periodic = is_periodic_cycle(width, args.locals, args.input_rows);
     let dense = inputs.iter().all(|a| a.null_count() == 0);
     let mut out = FloatOut::with_capacity(args.input_rows);
     let mut pos = args.positions.to_vec();
-    for row in 0..args.input_rows {
-        let local = if periodic {
-            row % width
-        } else {
-            args.locals[row]
-        };
+    for (row, local) in args.row_locals().enumerate() {
         let ordered = pos[local];
         pos[local] += 1;
         let val = kernels[local]
@@ -608,17 +603,10 @@ fn eval_macd_serial(
     params: &MacdParameters,
     comps: &[usize],
 ) -> Result<Vec<ArrayRef>> {
-    let width = kernels.len();
-    let periodic = is_periodic_cycle(width, args.locals, args.input_rows);
     let mut outs: Vec<FloatOut> = (0..comps.len())
         .map(|_| FloatOut::with_capacity(args.input_rows))
         .collect();
-    for row in 0..args.input_rows {
-        let local = if periodic {
-            row % width
-        } else {
-            args.locals[row]
-        };
+    for (row, local) in args.row_locals().enumerate() {
         let sample = input.is_valid(row).then_some(input.value(row));
         let vals = kernels[local].push(sample, params)?;
         for (out, &comp) in outs.iter_mut().zip(comps) {
@@ -792,17 +780,10 @@ fn eval_lag1_serial(
     input: &Float64Array,
     is_delta: &[bool],
 ) -> Vec<ArrayRef> {
-    let width = prev.len();
-    let periodic = is_periodic_cycle(width, args.locals, args.input_rows);
     let mut outs: Vec<FloatOut> = (0..is_delta.len())
         .map(|_| FloatOut::with_capacity(args.input_rows))
         .collect();
-    for row in 0..args.input_rows {
-        let local = if periodic {
-            row % width
-        } else {
-            args.locals[row]
-        };
+    for (row, local) in args.row_locals().enumerate() {
         let current = input.is_valid(row).then_some(input.value(row));
         let reference = prev[local];
         prev[local] = current;
@@ -999,17 +980,10 @@ fn eval_cum_serial(
     specs: &[CumGroupSpec<'_>],
     args: &BatchFastArgs<'_>,
 ) -> Result<Vec<ArrayRef>> {
-    let width = args.resolved.len();
-    let periodic = is_periodic_cycle(width, args.locals, args.input_rows);
     let mut outs: Vec<FloatOut> = (0..args.outputs.len())
         .map(|_| FloatOut::with_capacity(args.input_rows))
         .collect();
-    for row in 0..args.input_rows {
-        let local = if periodic {
-            row % width
-        } else {
-            args.locals[row]
-        };
+    for (row, local) in args.row_locals().enumerate() {
         step_cum_row(states, specs, args, local, row, &mut outs)?;
     }
     Ok(outs.into_iter().map(FloatOut::finish).collect())
@@ -1125,6 +1099,7 @@ mod tests {
 
     use datafusion::arrow::{
         array::{ArrayRef, Float64Array, StringArray, TimestampMicrosecondArray, UInt64Array},
+        compute::concat_batches,
         datatypes::{DataType, Field, Schema, TimeUnit},
         record_batch::RecordBatch,
     };
@@ -1259,6 +1234,63 @@ mod tests {
             out.push(recs);
         }
         Ok(out)
+    }
+
+    #[tokio::test]
+    async fn partial_entity_cycle_matches_uncompressed_indicator_batches() {
+        let schema = ohlc_schema();
+        let batch = |start_row, rows| {
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows,
+                    entities: 4,
+                    start_row,
+                    with_nulls: true,
+                    infs: &[],
+                },
+            )
+        };
+        // A single batch retains only the first four routing IDs. Splitting at
+        // a time boundary keeps both batches below the UTF-8 compression limit.
+        for (layout, output) in [
+            (
+                6,
+                json!({"kind":"macd_component","primitive_version":1,"input":"px","output":"line","component":"line"}),
+            ),
+            (
+                5,
+                json!({"kind":"rsi","primitive_version":1,"input":"px","output":"rsi","period":14}),
+            ),
+            (
+                5,
+                json!({"kind":"atr","primitive_version":1,"high":"hi","low":"lo","close":"px","output":"atr","period":14}),
+            ),
+            (
+                1,
+                json!({"kind":"lag","primitive_version":1,"input":"px","output":"lag1","periods":1}),
+            ),
+            (
+                5,
+                json!({"kind":"cumulative_sum","primitive_version":1,"input":"px","output":"csum","min_periods":1}),
+            ),
+        ] {
+            let spec = rolling_spec(&json!([output]), layout);
+            let mut whole = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
+            let mut split = RollingOperator::new("r", Arc::clone(&schema), spec).unwrap();
+            let actual = run_batches(&mut whole, vec![batch(0, 1027)], 1)
+                .await
+                .unwrap();
+            let expected = run_batches(&mut split, vec![batch(0, 512), batch(512, 515)], 2)
+                .await
+                .unwrap();
+            let output_schema = actual[0][0].schema();
+            assert_eq!(
+                concat_batches(&output_schema, actual.iter().flatten()).unwrap(),
+                concat_batches(&output_schema, expected.iter().flatten()).unwrap(),
+                "{output}"
+            );
+        }
     }
 
     async fn assert_stream_matches_serial_warm(

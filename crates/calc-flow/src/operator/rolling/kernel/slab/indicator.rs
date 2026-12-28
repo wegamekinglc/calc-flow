@@ -728,11 +728,6 @@ fn save_ewma_states(
     Ok(())
 }
 
-#[inline]
-fn ewma_local_slot(periodic: bool, row: usize, width: usize, locals: &[usize]) -> usize {
-    if periodic { row % width } else { locals[row] }
-}
-
 pub(super) fn fill_ewma(
     table: &mut StateTable,
     entities: &[EntityId],
@@ -743,16 +738,25 @@ pub(super) fn fill_ewma(
     mut emit: impl FnMut(&TypedEwmaState) -> Result<()>,
 ) -> Result<()> {
     // Column zero counts transitions; a sole EWMA group owns columns one and two.
-    let mut states = entities
-        .iter()
-        .map(|&entity| seed.load(table, entity, 1))
-        .collect::<Result<Vec<_>>>()?;
-    let width = entities.len();
-    let periodic = locals.len() == width && input.len() > width;
-    for row in 0..input.len() {
-        let state = &mut states[ewma_local_slot(periodic, row, width, locals)];
-        state.update(valid_float64(input, row, false), node_id)?;
-        emit(state)?;
+    let mut states = Vec::with_capacity(entities.len());
+    for &entity in entities {
+        states.push(seed.load(table, entity, 1)?);
+    }
+    if locals.len() < input.len() && input.null_count() == 0 {
+        // Verified cycles assign local IDs in first-appearance order. Zip the
+        // last, possibly short, tick with just the states it touches.
+        for tick in input.values().chunks(states.len()) {
+            for (state, &value) in states.iter_mut().zip(tick) {
+                state.update((!value.is_nan()).then_some(value), node_id)?;
+                emit(state)?;
+            }
+        }
+    } else {
+        for (row, &local) in locals.iter().cycle().take(input.len()).enumerate() {
+            let state = &mut states[local];
+            state.update(valid_float64(input, row, false), node_id)?;
+            emit(state)?;
+        }
     }
     save_ewma_states(table, entities, states)
 }

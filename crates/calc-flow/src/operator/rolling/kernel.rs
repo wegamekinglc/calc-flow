@@ -5546,6 +5546,7 @@ impl TypedEwmaState {
         }
     }
 
+    #[inline]
     fn update(&mut self, sample: Option<f64>, node_id: &str) -> Result<()> {
         let (valid_count, value) = crate::array::rolling::next_ewma(
             self.valid_count,

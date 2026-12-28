@@ -333,7 +333,10 @@ async fn ordered_rolling_non_exact_floats_scale_entity_lanes_and_stay_bit_exact(
     .unwrap();
     for sql in [SMA20_SQL, DUAL_SMA_SQL, CUMULATIVE_SQL] {
         let (metric, actual) = run_single(sql, &non_exact, 4, 8192, true).await;
+        let (serial_metric, serial) = run_single(sql, &non_exact, 1, 8192, true).await;
         let (_, expected) = run_single(sql, &non_exact, 1, 8192, false).await;
+        assert!(serial_metric.physical_plan.contains("parallelism=1"));
+        assert_eq!(sorted_by_sequence(&serial), sorted_by_sequence(&expected));
         assert!(
             metric.physical_plan.contains("parallelism=4"),
             "{}",
@@ -753,6 +756,82 @@ fn sorted_group_rows(batch: &RecordBatch) -> Vec<(String, Vec<String>)> {
         .collect();
     rows.sort();
     rows
+}
+
+#[tokio::test]
+async fn small_group_by_rechecks_null_keys_and_unordered_admission() {
+    let tables = |keys: Vec<Option<&str>>| {
+        let record = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("symbol", DataType::Utf8, true),
+                Field::new("price", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(keys)),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        BTreeMap::from([("input".to_owned(), batch)])
+    };
+    let sql = "SELECT symbol, SUM(price) AS value FROM input GROUP BY symbol";
+    let valid = tables(vec![Some("a"), Some("a"), Some("b")]);
+    let nullable = tables(vec![Some("a"), None, Some("b")]);
+    for (allow, current) in [(true, &nullable), (false, &valid)] {
+        let templates = Arc::default();
+        let runtime = |allowed| {
+            DataFusionRuntime::with_batch_templates(
+                DataFusionConfig::default(),
+                Arc::clone(&templates),
+                allowed,
+            )
+            .unwrap()
+        };
+        runtime(true).sql(sql, &valid, None).await.unwrap();
+        let next = runtime(allow);
+        let output = next.sql(sql, current, None).await.unwrap();
+        let metric = next.metrics().pop().unwrap();
+        assert!(!metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
+        assert_eq!(metric.physical_planning_count, 1);
+        assert_eq!(output.num_rows(), if allow { 3 } else { 2 });
+        // A reusable fallback should occupy the same slot as the native plan.
+        assert_eq!(templates.len(), 1);
+        let repeat = runtime(allow);
+        let repeated = repeat.sql(sql, current, None).await.unwrap();
+        assert_eq!(repeated.num_rows(), output.num_rows());
+        assert_eq!(repeat.metrics().pop().unwrap().physical_planning_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn small_group_by_reuses_planning_and_reads_each_input() {
+    let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+    let sql = "SELECT symbol, SUM(price) AS value FROM input GROUP BY symbol";
+    for (rows, groups, expected_plans) in [(100, 2, 1), (1_000, 25, 0), (40_000, 32, 1)] {
+        let input = periodic_batch(rows, groups, 8_192);
+        let runtime = DataFusionRuntime::with_batch_templates(
+            DataFusionConfig::default(),
+            Arc::clone(&templates),
+            true,
+        )
+        .unwrap();
+        let tables = BTreeMap::from([("input".to_owned(), input.clone())]);
+        let result = runtime.sql(sql, &tables, None).await.unwrap();
+        let metric = runtime.metrics().pop().unwrap();
+        assert_eq!(metric.physical_planning_count, expected_plans);
+        if expected_plans == 0 {
+            assert_eq!(metric.session_state_create_ns, 0);
+        }
+        if rows == 40_000 {
+            assert!(metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
+        }
+        let payload = result.table_payload().unwrap();
+        let actual = concat_batches(payload.schema(), payload.batches()).unwrap();
+        let (_, expected) = run_single(sql, &input, 1, 8192, false).await;
+        assert_eq!(sorted_group_rows(&actual), sorted_group_rows(&expected));
+        assert_eq!(templates.retained_rows(), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
