@@ -228,8 +228,11 @@ pub struct DataFusionQueryMetric {
 
 pub struct DataFusionRuntime {
     // An unordered SQL result can have consumers that observe its physical
-    // row order. Only optimize a standalone finite graph with no downstream.
+    // row order. Per-node overrides allow terminal or projection-only SQL
+    // stages in multi-node graphs to opt in without affecting upstream nodes.
     single_batch_node: bool,
+    allow_native_projection: bool,
+    unordered_native_nodes: Option<BTreeSet<String>>,
     memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     compact_pool: OnceLock<Arc<crate::state_memory_pool::OwnedStatePool>>,
     config: DataFusionConfig,
@@ -324,11 +327,23 @@ impl DataFusionRuntime {
     ) -> Result<Self> {
         let mut runtime = Self::new(config)?;
         runtime.single_batch_node = single_batch_node;
+        runtime.allow_native_projection = true;
         // Template reuse is keyed by the effective partition count. Adaptive
         // policies may choose a different count between runs, but only a count
         // that matches the captured plan can bind it.
         runtime.templates = templates;
         Ok(runtime)
+    }
+
+    pub(crate) fn set_unordered_native_nodes(&mut self, nodes: BTreeSet<String>) {
+        self.unordered_native_nodes = Some(nodes);
+    }
+
+    fn allow_unordered_native(&self, node_id: Option<&str>) -> bool {
+        if let (Some(allowed), Some(id)) = (&self.unordered_native_nodes, node_id) {
+            return allowed.contains(id);
+        }
+        self.single_batch_node
     }
 
     #[cfg(test)]
@@ -350,6 +365,8 @@ impl DataFusionRuntime {
             config,
             input_partitions: 1,
             single_batch_node: false,
+            allow_native_projection: false,
+            unordered_native_nodes: None,
             memory_pool: pool,
             compact_pool: OnceLock::new(),
             runtime_env: OnceLock::new(),
@@ -1179,14 +1196,20 @@ impl DataFusionRuntime {
 
         let physical_planning_start = Instant::now();
         let partitions = context.task_ctx().session_config().target_partitions();
+        let can_use_logical = self.input_partitions == 1 && self.selected_udfs.is_empty();
+        let allow_projection = can_use_logical && self.allow_native_projection;
+        let allow_unordered = can_use_logical && self.allow_unordered_native(node_id);
         let native_plan = native::plan(
             query,
             tables,
             Arc::new(dataframe.schema().as_arrow().clone()),
-            partitions,
-            (self.single_batch_node && self.input_partitions == 1 && self.selected_udfs.is_empty())
-                .then_some(dataframe.logical_plan()),
-            &self.config,
+            (allow_projection || allow_unordered).then_some(dataframe.logical_plan()),
+            native::NativePlanOptions {
+                partitions,
+                allow_native_projection: allow_projection,
+                allow_unordered_native: allow_unordered,
+                config: &self.config,
+            },
         )
         .await;
         let (physical_plan, native_audit) = match native_plan {
@@ -1553,7 +1576,11 @@ fn physical_plan_statistics(
         || name.contains("CalcFlowRollingExec")
         || matches!(
             name,
-            "CalcFlowOrderedAvgExec" | "CalcFlowOrderedCsMeanExec" | "CalcFlowOrderedRollingExec"
+            "CalcFlowOrderedAvgExec"
+                | "CalcFlowOrderedCsMeanExec"
+                | "CalcFlowOrderedRollingExec"
+                | "CalcFlowOrderedArgExtremaExec"
+                | "CalcFlowOrderedUniqueExec"
         );
     let is_repartition = name.contains("RepartitionExec");
     let is_sort = name.contains("SortExec");

@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 use super::{
     EnvelopeCost, OperatorEdgeSender, OperatorTaskInputs, control, send_emission_with_cost,
 };
@@ -22,6 +24,8 @@ pub(super) fn is_sync(operator: &CompiledStreamOperator) -> bool {
         CompiledStreamOperator::SyncArraySequence(_)
             | CompiledStreamOperator::SyncExpression(_)
             | CompiledStreamOperator::SyncRolling(_)
+            | CompiledStreamOperator::SyncUnion(_)
+            | CompiledStreamOperator::SyncCrossSection(_)
     )
 }
 
@@ -31,6 +35,8 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
         CompiledStreamOperator::Expression(_)
             | CompiledStreamOperator::NativeSequence(_)
             | CompiledStreamOperator::Rolling(_)
+            | CompiledStreamOperator::Union(_)
+            | CompiledStreamOperator::CrossSection(_)
     ) {
         return Ok(());
     }
@@ -47,8 +53,12 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
                 inputs, operator,
             )));
         }
-        CompiledStreamOperator::Rolling(operator) => prepare_rolling_adapter(inputs, operator),
-        _ => unreachable!("sync preparation only accepts Expression, NativeSequence or Rolling"),
+        CompiledStreamOperator::Rolling(operator) => prepare_rolling(inputs, operator),
+        CompiledStreamOperator::Union(operator) => prepare_union(inputs, operator),
+        CompiledStreamOperator::CrossSection(operator) => prepare_cross_section(inputs, operator),
+        _ => unreachable!(
+            "sync preparation only accepts Expression, NativeSequence, Rolling, Union or CrossSection"
+        ),
     }
     Ok(())
 }
@@ -63,7 +73,7 @@ fn ingress_max_rows(inputs: &OperatorTaskInputs) -> Option<usize> {
         .map(|budget| budget.max_rows)
 }
 
-fn prepare_rolling_adapter(inputs: &mut OperatorTaskInputs, operator: crate::RollingOperator) {
+fn prepare_rolling(inputs: &mut OperatorTaskInputs, operator: crate::RollingOperator) {
     let max_ingress_rows = inputs
         .checkpoint
         .is_none()
@@ -81,6 +91,28 @@ fn prepare_rolling_adapter(inputs: &mut OperatorTaskInputs, operator: crate::Rol
     }
 }
 
+fn prepare_union(inputs: &mut OperatorTaskInputs, operator: crate::UnionOperator) {
+    match operator.try_into_sync(inputs.ingresses.keys()) {
+        Ok(sync_union) => {
+            inputs.operator =
+                CompiledStreamOperator::SyncUnion(Box::new(make_sync_node(inputs, sync_union)));
+        }
+        Err(operator) => {
+            inputs.operator = CompiledStreamOperator::Union(operator);
+        }
+    }
+}
+
+fn prepare_cross_section(inputs: &mut OperatorTaskInputs, operator: crate::CrossSectionOperator) {
+    if operator.supports_sync() && !operator.prefers_parallel_columnar(inputs.context.job()) {
+        inputs.operator = CompiledStreamOperator::SyncCrossSection(Box::new(make_sync_node(
+            inputs,
+            operator.into_sync(),
+        )));
+    } else {
+        inputs.operator = CompiledStreamOperator::CrossSection(operator);
+    }
+}
 pub(super) fn install_prepared_expression(
     inputs: &mut OperatorTaskInputs,
     prepared: PreparedExpression,
@@ -105,6 +137,9 @@ fn make_sync_node<O: SyncStreamOperator>(
     inputs: &mut OperatorTaskInputs,
     operator: O,
 ) -> SyncNode<O> {
+    for (index, ingress) in inputs.ingresses.values_mut().enumerate() {
+        ingress.sync_ingress_index = index;
+    }
     let node_id: Arc<str> = Arc::from(inputs.node_id.as_str());
     let output_budget = inputs.progress.output_budget(&inputs.outputs);
     let late_metrics: Arc<dyn crate::operator::LateMetricSink> = Arc::new(inputs.progress.clone());
@@ -125,6 +160,7 @@ fn make_sync_node<O: SyncStreamOperator>(
 
 pub(super) async fn data(
     inputs: &mut OperatorTaskInputs,
+    ingress: usize,
     batch: crate::Batch,
     input_watermark: Option<EventTime>,
     rolling: Option<RollingMetricsRecorder>,
@@ -146,13 +182,14 @@ pub(super) async fn data(
         node.context_mut().check_cancelled()?;
         node.emitter_mut().emit(0, output)?;
     } else {
-        data_callback(inputs, batch, input_watermark, rolling.clone())?;
+        data_callback(inputs, ingress, batch, input_watermark, rolling.clone())?;
     }
     flush(inputs, rolling.as_ref()).await
 }
 
 fn data_callback(
     inputs: &mut OperatorTaskInputs,
+    ingress: usize,
     batch: crate::Batch,
     input_watermark: Option<EventTime>,
     rolling: Option<RollingMetricsRecorder>,
@@ -161,7 +198,7 @@ fn data_callback(
         let mut node = node_mut(&mut inputs.operator);
         node.context_mut().set_input_watermark(input_watermark);
         node.context_mut().set_rolling_metrics(rolling);
-        node.on_data(0, batch)
+        node.on_data(ingress, batch)
     };
     if result.is_err() {
         node_mut(&mut inputs.operator).emitter_mut().clear();
@@ -178,7 +215,8 @@ pub(super) fn data_direct(
     inputs.metrics.record_input(cost)?;
     inputs.progress.record_input()?;
     let timer = inputs.metrics.timer();
-    let result = data_callback(inputs, batch, watermark, None).and_then(|()| flush_direct(inputs));
+    let result =
+        data_callback(inputs, 0, batch, watermark, None).and_then(|()| flush_direct(inputs));
     inputs
         .progress
         .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());
@@ -215,7 +253,7 @@ pub(super) fn watermark_direct(
 
 fn apply_direct_watermarks(
     inputs: &mut OperatorTaskInputs,
-    emissions: Vec<ProgressEmissionKind>,
+    emissions: SmallVec<[ProgressEmissionKind; 2]>,
     mut previous: Option<EventTime>,
 ) -> Result<()> {
     for emission in emissions {
@@ -272,7 +310,7 @@ pub(super) fn direct_sender(
 
 pub(super) async fn progress(
     inputs: &mut OperatorTaskInputs,
-    emissions: Vec<ProgressEmissionKind>,
+    emissions: SmallVec<[ProgressEmissionKind; 2]>,
     mut previous_watermark: Option<EventTime>,
     ingress_progress: IngressProgressSnapshot,
     aggregate_input_frontier: Option<EventTime>,
@@ -432,28 +470,44 @@ pub(super) async fn forward_control(
     let OperatorTaskInputs {
         operator, context, ..
     } = inputs;
+    let cost = EnvelopeCost::of_message(&message)?;
     let cancellation = context.job().cancellation();
-    for output in node_mut(operator).emitter_mut().outputs_mut() {
-        if !control::forwards_control(output.late, &message) {
-            continue;
-        }
-        for sender in &mut output.senders {
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => {
-                    return Err(crate::CalcFlowError::Cancelled {
-                        run_id: context.job().job_id().to_string(),
-                    });
-                }
-                result = sender.send(message.clone()) => result?,
-            }
+    let job_id = context.job().job_id();
+    let mut node = node_mut(operator);
+    let outputs = node.emitter_mut().outputs_mut();
+    let last_eligible = outputs
+        .iter()
+        .rposition(|output| control::forwards_control(output.late, &message));
+    let Some(last_index) = last_eligible else {
+        return Ok(());
+    };
+    for output in &mut outputs[..last_index] {
+        if control::forwards_control(output.late, &message) {
+            send_emission_with_cost(
+                &mut output.senders,
+                message.clone(),
+                cost,
+                cancellation,
+                job_id,
+                None,
+            )
+            .await?;
         }
     }
-    Ok(())
+    send_emission_with_cost(
+        &mut outputs[last_index].senders,
+        message,
+        cost,
+        cancellation,
+        job_id,
+        None,
+    )
+    .await
 }
 
 pub(super) fn data_session(
     inputs: &mut OperatorTaskInputs,
+    ingress: usize,
     message: &StreamMessage,
     input_watermark: Option<EventTime>,
 ) -> Result<()> {
@@ -478,8 +532,8 @@ pub(super) fn data_session(
     let rolling = callback
         .as_ref()
         .map(|callback| callback.recorder().clone());
-    let result =
-        data_callback(inputs, batch, input_watermark, rolling).and_then(|()| flush_session(inputs));
+    let result = data_callback(inputs, ingress, batch, input_watermark, rolling)
+        .and_then(|()| flush_session(inputs));
     if let Some(callback) = callback {
         callback.complete(&result);
     }
@@ -494,7 +548,7 @@ pub(super) fn data_session(
 
 pub(super) fn progress_session(
     inputs: &mut OperatorTaskInputs,
-    emissions: Vec<ProgressEmissionKind>,
+    emissions: SmallVec<[ProgressEmissionKind; 2]>,
     mut previous_watermark: Option<EventTime>,
     ingress_progress: &IngressProgressSnapshot,
     aggregate_input_frontier: Option<EventTime>,
@@ -670,6 +724,8 @@ enum SyncOperatorNodeRef<'a> {
     ArraySequence(&'a mut SyncNode<crate::array::NativeStreamOperator>),
     Expression(&'a mut SyncNode<SyncExpressionOperator>),
     Rolling(&'a mut SyncNode<crate::operator::rolling::sync::SyncRollingOperator>),
+    Union(&'a mut SyncNode<crate::operator::union::SyncUnionOperator>),
+    CrossSection(&'a mut SyncNode<crate::operator::cross_section::sync::SyncCrossSectionOperator>),
 }
 
 impl SyncOperatorNodeRef<'_> {
@@ -678,6 +734,8 @@ impl SyncOperatorNodeRef<'_> {
             Self::ArraySequence(node) => node.context_mut(),
             Self::Expression(node) => node.context_mut(),
             Self::Rolling(node) => node.context_mut(),
+            Self::Union(node) => node.context_mut(),
+            Self::CrossSection(node) => node.context_mut(),
         }
     }
 
@@ -686,6 +744,8 @@ impl SyncOperatorNodeRef<'_> {
             Self::ArraySequence(node) => node.emitter(),
             Self::Expression(node) => node.emitter(),
             Self::Rolling(node) => node.emitter(),
+            Self::Union(node) => node.emitter(),
+            Self::CrossSection(node) => node.emitter(),
         }
     }
 
@@ -694,6 +754,8 @@ impl SyncOperatorNodeRef<'_> {
             Self::ArraySequence(node) => node.emitter_mut(),
             Self::Expression(node) => node.emitter_mut(),
             Self::Rolling(node) => node.emitter_mut(),
+            Self::Union(node) => node.emitter_mut(),
+            Self::CrossSection(node) => node.emitter_mut(),
         }
     }
 
@@ -708,6 +770,14 @@ impl SyncOperatorNodeRef<'_> {
                 operator.on_data(ingress, batch, context, emitter)
             }
             Self::Rolling(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_data(ingress, batch, context, emitter)
+            }
+            Self::Union(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_data(ingress, batch, context, emitter)
+            }
+            Self::CrossSection(node) => {
                 let (operator, context, emitter) = node.parts_mut();
                 operator.on_data(ingress, batch, context, emitter)
             }
@@ -728,6 +798,14 @@ impl SyncOperatorNodeRef<'_> {
                 let (operator, context, emitter) = node.parts_mut();
                 operator.on_watermark(watermark, context, emitter)
             }
+            Self::Union(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_watermark(watermark, context, emitter)
+            }
+            Self::CrossSection(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_watermark(watermark, context, emitter)
+            }
         }
     }
 
@@ -745,6 +823,14 @@ impl SyncOperatorNodeRef<'_> {
                 let (operator, context, emitter) = node.parts_mut();
                 operator.on_end(context, emitter)
             }
+            Self::Union(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_end(context, emitter)
+            }
+            Self::CrossSection(node) => {
+                let (operator, context, emitter) = node.parts_mut();
+                operator.on_end(context, emitter)
+            }
         }
     }
 }
@@ -754,6 +840,8 @@ fn node_mut(operator: &mut CompiledStreamOperator) -> SyncOperatorNodeRef<'_> {
         CompiledStreamOperator::SyncArraySequence(node) => SyncOperatorNodeRef::ArraySequence(node),
         CompiledStreamOperator::SyncExpression(node) => SyncOperatorNodeRef::Expression(node),
         CompiledStreamOperator::SyncRolling(node) => SyncOperatorNodeRef::Rolling(node),
+        CompiledStreamOperator::SyncUnion(node) => SyncOperatorNodeRef::Union(node),
+        CompiledStreamOperator::SyncCrossSection(node) => SyncOperatorNodeRef::CrossSection(node),
         _ => unreachable!("sync adapter called for an async operator"),
     }
 }

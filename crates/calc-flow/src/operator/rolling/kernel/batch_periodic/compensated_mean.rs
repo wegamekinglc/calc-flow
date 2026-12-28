@@ -6,10 +6,10 @@
 
 use std::ops::Range;
 
-use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{array::ArrayRef, record_batch::RecordBatch};
 
 use super::{
-    BatchOp, PeriodicOpPlan, append_column, batch_values, build_nulls, leave_row,
+    BatchOp, PeriodicOpPlan, batch_values, build_nulls, leave_row, make_f64_array,
     mean_parallel_lanes, split_ranges, tick_offsets, window_ops::collect_tail_slices,
 };
 use crate::{Result, accumulate::two_sum};
@@ -598,9 +598,7 @@ fn run_comp_chunk(
     base_tick: usize,
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut state = CompMeanState::primed(
         batches,
         op_plan.input_index,
@@ -616,31 +614,21 @@ fn run_comp_chunk(
         let batch = &batches[b_idx];
         let vals = state.eval_batch(batch_values(batch, op_plan.input_index));
         let nulls = build_nulls(cur_tick, width, min_periods, batch.num_rows());
-        out.push(append_column(batch, vals, nulls, output_schema, node_id)?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / width;
     }
-    Ok(out)
+    out
 }
 
 pub(super) fn execute_compensated_mean_parallel(
     batches: &[RecordBatch],
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = mean_parallel_lanes(batches, workers);
     if lanes <= 1 {
-        return run_comp_chunk(
-            batches,
-            0..batches.len(),
-            0,
-            width,
-            op_plan,
-            output_schema,
-            node_id,
-        );
+        return Ok(run_comp_chunk(batches, 0..batches.len(), 0, width, op_plan));
     }
     let offsets = tick_offsets(batches, width);
     let ranges = split_ranges(batches.len(), lanes);
@@ -649,26 +637,14 @@ pub(super) fn execute_compensated_mean_parallel(
             .into_iter()
             .map(|range| {
                 let base_tick = offsets[range.start];
-                scope.spawn(move || {
-                    run_comp_chunk(
-                        batches,
-                        range,
-                        base_tick,
-                        width,
-                        op_plan,
-                        output_schema,
-                        node_id,
-                    )
-                })
+                scope.spawn(move || run_comp_chunk(batches, range, base_tick, width, op_plan))
             })
             .collect::<Vec<_>>();
         handles
             .into_iter()
             .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(super::super::internal_error(
-                        "batch periodic compensated mean lane panicked",
-                    ))
+                handle.join().map_err(|_| {
+                    super::super::internal_error("batch periodic compensated mean lane panicked")
                 })
             })
             .collect::<Result<Vec<_>>>()

@@ -138,6 +138,18 @@ impl CompiledBatchOperator {
 
     fn is_lock_free_stateless(&self) -> bool {
         matches!(self, Self::Expression(_) | Self::Sql(_))
+            || matches!(
+                self,
+                Self::External(operator) if crate::array::is_stateless_native_operator(operator.as_ref())
+            )
+    }
+
+    fn is_sql(&self) -> bool {
+        matches!(self, Self::Sql(_))
+    }
+
+    fn is_pure_column_projection(&self) -> bool {
+        matches!(self, Self::Expression(expr) if expr.is_pure_column_projection())
     }
 
     fn batch_fusion_stage(&self) -> Option<ChainStageSpec> {
@@ -163,6 +175,20 @@ impl CompiledBatchOperator {
             Self::Sql(operator) => {
                 let datafusion = required_datafusion(datafusion, operator.name())?;
                 operator.process_table(inputs, run, datafusion).await
+            }
+            Self::External(operator) => {
+                if let Some(result) = crate::array::process_stateless_native_operator(
+                    operator.as_ref(),
+                    inputs,
+                    &BatchOperatorContext { run },
+                )
+                .await
+                {
+                    return result;
+                }
+                Err(CalcFlowError::Internal {
+                    message: "lock-free batch operator slot held a stateful operator".into(),
+                })
             }
             _ => Err(CalcFlowError::Internal {
                 message: "lock-free batch operator slot held a stateful operator".into(),
@@ -273,6 +299,14 @@ impl BatchOperatorSlot {
             Self::Shared(op) => op.batch_fusion_stage(),
             Self::Locked(_) => None,
         }
+    }
+
+    fn is_sql(&self) -> bool {
+        matches!(self, Self::Shared(op) if op.is_sql())
+    }
+
+    fn is_pure_column_projection(&self) -> bool {
+        matches!(self, Self::Shared(op) if op.is_pure_column_projection())
     }
 
     async fn uses_shared_datafusion_session(&self) -> bool {
@@ -497,6 +531,53 @@ fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScop
     } else {
         OrderedSqlScope::Shared
     }
+}
+
+/// Computes which SQL nodes may run unordered native physical plans.
+///
+/// Upstream nodes never block a downstream SQL node; only non-pure-projection
+/// downstream consumers of a SQL node prevent unordered execution on that node.
+fn unordered_native_sql_nodes(nodes: &[BatchNode]) -> BTreeSet<String> {
+    let index_by_id: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id.as_str(), i))
+        .collect();
+    let mut outbound: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (dst, node) in nodes.iter().enumerate() {
+        for ep in node.inbound.values() {
+            if let Some(&src) = index_by_id.get(ep.node_id.as_str()) {
+                outbound[src].push(dst);
+            }
+        }
+    }
+    let mut allowed = BTreeSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.operator.is_sql() && downstream_are_pure_projections(idx, nodes, &outbound) {
+            allowed.insert(node.node_id.clone());
+        }
+    }
+    allowed
+}
+
+fn downstream_are_pure_projections(
+    start: usize,
+    nodes: &[BatchNode],
+    outbound: &[Vec<usize>],
+) -> bool {
+    let mut stack = outbound[start].clone();
+    let mut visited = vec![false; nodes.len()];
+    while let Some(next) = stack.pop() {
+        if visited[next] {
+            continue;
+        }
+        visited[next] = true;
+        if !nodes[next].operator.is_pure_column_projection() {
+            return false;
+        }
+        stack.extend_from_slice(&outbound[next]);
+    }
+    true
 }
 
 enum WaveTaskOutcome {
@@ -780,10 +861,12 @@ impl PipelineBuilder {
         }
         let graph = compile_graph(&self, "batch", udfs)?;
         let name = self.name.clone();
-        let has_operator_state = self
-            .nodes
-            .values()
-            .any(|node| matches!(node.operator, NodeOperator::Batch(_)));
+        let has_operator_state = self.nodes.values().any(|node| {
+            matches!(
+                &node.operator,
+                NodeOperator::Batch(op) if !crate::array::is_stateless_native_operator(op.as_ref())
+            )
+        });
         let row_parallel_sql = self.nodes.values().any(
             |node| matches!(&node.operator, NodeOperator::Sql(sql) if sql.input_ports().len() > 1),
         );
@@ -1081,6 +1164,7 @@ impl BatchExecutionPlan {
             Arc::clone(&self.core.query_templates),
             self.core.ordered_sql_scope == OrderedSqlScope::Isolated,
         )?;
+        runtime.set_unordered_native_nodes(unordered_native_sql_nodes(&self.core.nodes));
         if !table.selected_udfs.is_empty() {
             runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
         }
@@ -2884,5 +2968,81 @@ mod join_tests {
             *first = serde_json::json!(1);
         }
         assert!(plan.restore(&invalid).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_array_plan_is_stateless_and_forks_for_concurrent_runs() {
+        use crate::{
+            Batch, BatchKind, BatchMetadata, BatchOperatorFactory, ExecutionOptions,
+            ExternalOperatorSpec, JsonMap, PipelineBuilder, Port, UdfRegistry,
+            array::{NativeArray, NativeArrayFactory},
+        };
+
+        let options: JsonMap = serde_json::from_value(serde_json::json!({
+            "ir_version": 2,
+            "inputs": [{"name": "x", "dtype": "float64", "shape": [null]}],
+            "nodes": [
+                {"id": "n0", "op": "input", "name": "x"},
+                {"id": "n1", "op": "binary", "function": "multiply", "left": "n0", "right": "n0"}
+            ],
+            "outputs": [{"name": "output", "node": "n1", "dtype": "float64", "shape": [null]}]
+        }))
+        .unwrap();
+        let spec = ExternalOperatorSpec::new("native", "array_expr", "1", options).unwrap();
+        let op = NativeArrayFactory::default()
+            .create(
+                &spec,
+                vec![Port::new("x", BatchKind::Array, true, None).unwrap()],
+                vec![Port::new("output", BatchKind::Array, true, None).unwrap()],
+            )
+            .unwrap();
+        let plan = PipelineBuilder::new("stateless-native-array")
+            .unwrap()
+            .add_node("sq", op)
+            .unwrap()
+            .compile_batch(&UdfRegistry::new().snapshot())
+            .unwrap();
+        assert!(!plan.core.has_operator_state);
+        let in_key = plan.single_external_input().unwrap().to_owned();
+        let input = Batch::external(
+            Arc::new(NativeArray::from_f64(vec![2.0, -3.0, 4.0], vec![3], None).unwrap()),
+            BatchMetadata::default(),
+        )
+        .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let forked = plan
+                .fork_stateless()
+                .expect("native array plan must fork as stateless");
+            let map = BTreeMap::from([(in_key.clone(), input.clone())]);
+            handles.push(tokio::spawn(async move {
+                forked
+                    .execute(map, ExecutionOptions::default())
+                    .await
+                    .unwrap()
+            }));
+        }
+        for handle in handles {
+            let res = handle.await.unwrap();
+            let out = res
+                .outputs
+                .values()
+                .next()
+                .unwrap()
+                .external_payload()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<NativeArray>()
+                .unwrap();
+            assert_eq!(
+                out.as_arrow()
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref(),
+                &[4.0, 9.0, 16.0]
+            );
+        }
     }
 }

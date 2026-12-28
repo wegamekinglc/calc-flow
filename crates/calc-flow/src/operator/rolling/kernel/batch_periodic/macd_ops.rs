@@ -10,16 +10,12 @@ use std::{
 
 use datafusion::arrow::{
     array::{ArrayRef, Float64Array},
-    datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
 use parking_lot::RwLock;
 
 use super::{batch_values, build_nulls, split_ranges, tick_offsets};
-use crate::{
-    Result,
-    array::{MacdOptions, indicators::MacdParameters, rolling::next_ewma},
-};
+use crate::array::{MacdOptions, indicators::MacdParameters, rolling::next_ewma};
 
 const MACD_MIN_PARALLEL_ROWS: usize = 131_072;
 const MACD_SUPER_BATCHES: usize = 2;
@@ -30,7 +26,6 @@ pub(super) struct MacdRunCtx<'a> {
     pub(super) input_index: usize,
     pub(super) width: usize,
     pub(super) options: MacdOptions,
-    pub(super) node_id: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -494,29 +489,4 @@ pub(super) fn execute_macd_arrays(
         out.push(cols);
     }
     out
-}
-
-/// Single-output MACD entry point returning output `RecordBatch`es directly.
-pub(super) fn execute_macd_single(
-    ctx: MacdRunCtx<'_>,
-    component: usize,
-    output_schema: &SchemaRef,
-    workers: usize,
-) -> Result<Vec<RecordBatch>> {
-    let arrays = execute_macd_arrays(ctx, &[component], workers);
-    ctx.batches
-        .iter()
-        .zip(arrays)
-        .map(|(batch, mut cols)| {
-            let arr = cols.pop().expect("single MACD component");
-            let mut columns = batch.columns().to_vec();
-            columns.push(arr);
-            RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
-                super::super::operator_error(
-                    ctx.node_id,
-                    &format!("periodic batch MACD output record is invalid: {error}"),
-                )
-            })
-        })
-        .collect()
 }

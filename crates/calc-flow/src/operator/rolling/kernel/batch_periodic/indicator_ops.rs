@@ -5,11 +5,11 @@
 
 use std::ops::Range;
 
-use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{array::ArrayRef, record_batch::RecordBatch};
 
 use super::{
-    EwmaGroupMeta, SUPER_BATCH_COUNT, append_column, batch_values, build_nulls,
-    ewma_parallel_lanes, interleave_ewma_group, split_ranges, tick_offsets,
+    EwmaGroupMeta, SUPER_BATCH_COUNT, batch_values, build_nulls, ewma_parallel_lanes,
+    interleave_ewma_group, make_f64_array, split_ranges, tick_offsets,
 };
 use crate::{Result, array::indicators::rsi_strength};
 
@@ -33,8 +33,6 @@ pub(super) struct IndicatorRunCtx<'a> {
     pub(super) input_index: usize,
     pub(super) width: usize,
     pub(super) op: IndicatorOp,
-    pub(super) output_schema: &'a SchemaRef,
-    pub(super) node_id: &'a str,
 }
 
 #[inline]
@@ -287,7 +285,7 @@ fn step_atr_steady(
     }
 }
 
-fn execute_rsi_serial(ctx: IndicatorRunCtx<'_>, period: usize) -> Result<Vec<RecordBatch>> {
+fn execute_rsi_serial(ctx: IndicatorRunCtx<'_>, period: usize) -> Vec<ArrayRef> {
     let mut lane = RsiLane::new(0..ctx.width, period);
     let mut out = Vec::with_capacity(ctx.batches.len());
     let mut cur_tick = 0_usize;
@@ -295,26 +293,20 @@ fn execute_rsi_serial(ctx: IndicatorRunCtx<'_>, period: usize) -> Result<Vec<Rec
     for batch in ctx.batches {
         let vals = lane.eval_batch(batch_values(batch, ctx.input_index), ctx.width);
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 fn execute_rsi_parallel(
     ctx: IndicatorRunCtx<'_>,
     period: usize,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lane_count = ewma_parallel_lanes(ctx.batches, ctx.width, workers);
     if lane_count <= 1 {
-        return execute_rsi_serial(ctx, period);
+        return Ok(execute_rsi_serial(ctx, period));
     }
     let lane_ranges = split_ranges(ctx.width, lane_count);
     let mut lanes: Vec<RsiLane> = lane_ranges
@@ -351,8 +343,6 @@ fn execute_rsi_parallel(
             base_tick,
             width: ctx.width,
             min_periods,
-            output_schema: ctx.output_schema,
-            node_id: ctx.node_id,
         };
         out.extend(interleave_ewma_group(&meta, lane_count)?);
         base_tick += group
@@ -368,7 +358,7 @@ fn execute_atr_serial(
     low_index: usize,
     close_index: usize,
     period: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut lane = AtrLane::new(0..ctx.width, period);
     let mut out = Vec::with_capacity(ctx.batches.len());
     let mut cur_tick = 0_usize;
@@ -381,16 +371,10 @@ fn execute_atr_serial(
         );
         let vals = lane.eval_batch(cols, ctx.width);
         let nulls = build_nulls(cur_tick, ctx.width, min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            ctx.output_schema,
-            ctx.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / ctx.width;
     }
-    Ok(out)
+    out
 }
 
 fn execute_atr_parallel(
@@ -399,10 +383,10 @@ fn execute_atr_parallel(
     close_index: usize,
     period: usize,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lane_count = ewma_parallel_lanes(ctx.batches, ctx.width, workers);
     if lane_count <= 1 {
-        return execute_atr_serial(ctx, low_index, close_index, period);
+        return Ok(execute_atr_serial(ctx, low_index, close_index, period));
     }
     let lane_ranges = split_ranges(ctx.width, lane_count);
     let mut lanes: Vec<AtrLane> = lane_ranges
@@ -446,8 +430,6 @@ fn execute_atr_parallel(
             base_tick,
             width: ctx.width,
             min_periods,
-            output_schema: ctx.output_schema,
-            node_id: ctx.node_id,
         };
         out.extend(interleave_ewma_group(&meta, lane_count)?);
         base_tick += group
@@ -461,7 +443,7 @@ fn execute_atr_parallel(
 pub(super) fn execute_indicator_parallel(
     ctx: IndicatorRunCtx<'_>,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     match ctx.op {
         IndicatorOp::Rsi { period } => execute_rsi_parallel(ctx, period, workers),
         IndicatorOp::Atr {

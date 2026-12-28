@@ -39,7 +39,7 @@ enum OutputMode {
     Table(Vec<String>),
     Array,
 }
-struct TableOperator {
+pub(super) struct TableOperator {
     plan: Arc<TablePlan>,
     workers: Arc<worker::Workers>,
     inputs: Vec<Port>,
@@ -237,10 +237,9 @@ fn validate_inputs(ports: &[Port], inputs: &BTreeMap<String, Batch>) -> Result<(
     Ok(())
 }
 
-#[async_trait]
-impl BatchOperator for TableOperator {
-    async fn process(
-        &mut self,
+impl TableOperator {
+    pub(super) async fn process_shared(
+        &self,
         inputs: &BTreeMap<String, Batch>,
         context: &BatchOperatorContext<'_>,
     ) -> Result<BTreeMap<String, Batch>> {
@@ -255,6 +254,17 @@ impl BatchOperator for TableOperator {
                     .map_err(|error| super::execute::reserved_error(error, reserved))
             })
             .await
+    }
+}
+
+#[async_trait]
+impl BatchOperator for TableOperator {
+    async fn process(
+        &mut self,
+        inputs: &BTreeMap<String, Batch>,
+        context: &BatchOperatorContext<'_>,
+    ) -> Result<BTreeMap<String, Batch>> {
+        self.process_shared(inputs, context).await
     }
 }
 

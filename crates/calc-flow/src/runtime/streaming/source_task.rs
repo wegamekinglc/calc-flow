@@ -13,6 +13,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use super::{
     EnvelopeCost, StreamJobContext, StreamMessage,
+    channel::TrySendOutcome,
     context::wait_for_task_gate,
     failure::panic_message,
     inline_pipeline::SharedInlinePipeline,
@@ -2028,21 +2029,8 @@ async fn process_source_data(
         &batch,
         inputs.keep_source_cursor.then_some(&cursor),
     )?;
-    if let Some(progress) = &inputs.live_progress {
-        inputs.metrics.record_data(cost, sequence)?;
-        let sequenced = message
-            .as_data()
-            .expect("sequenced source message always carries data")
-            .clone();
-        progress
-            .coordinator
-            .submit(
-                progress.binding.clone(),
-                RawIngressEvent::Data(sequenced),
-                data_upstream_position(&cursor, sequence)?,
-            )
-            .await?;
-        inputs.metrics.record_output(cost)?;
+    if inputs.live_progress.is_some() {
+        submit_live_source_data(inputs, message, cost, &cursor, sequence).await?;
         record_source_progress(inputs, order, cursor, sequence);
         return Ok(SourceLoopStep::Continue);
     }
@@ -2051,6 +2039,33 @@ async fn process_source_data(
     }
     record_source_progress(inputs, order, cursor, sequence);
     Ok(SourceLoopStep::Continue)
+}
+
+async fn submit_live_source_data(
+    inputs: &SourceTaskInputs,
+    message: StreamMessage,
+    cost: EnvelopeCost,
+    cursor: &Cursor,
+    sequence: u64,
+) -> Result<()> {
+    let progress = inputs
+        .live_progress
+        .as_ref()
+        .expect("live progress presence checked");
+    inputs.metrics.record_data(cost, sequence)?;
+    let sequenced = message
+        .into_data()
+        .expect("sequenced source message always carries data");
+    progress
+        .coordinator
+        .submit_data_with_cost(
+            progress.binding.clone(),
+            sequenced,
+            cost,
+            data_upstream_position(cursor, sequence)?,
+        )
+        .await?;
+    inputs.metrics.record_output(cost)
 }
 
 pub(super) fn sequenced_source_message(
@@ -2273,6 +2288,15 @@ async fn send_edge(
     cost: EnvelopeCost,
     cancellation: &crate::CancellationToken,
 ) -> Result<bool> {
+    if cancellation.is_cancelled() {
+        return Ok(false);
+    }
+    let message = match output.try_send_with_cost(message, cost) {
+        Ok(TrySendOutcome::Sent) => return Ok(true),
+        Ok(TrySendOutcome::Full(message)) => message,
+        Err(CalcFlowError::EdgeClosed { .. }) if cancellation.is_cancelled() => return Ok(false),
+        Err(error) => return Err(error),
+    };
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Ok(false),

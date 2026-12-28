@@ -22,28 +22,89 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DataFusionConfig, RollingRewriteAuditSnapshot,
-    datafusion_join::{self, AsofSpec, JoinSpec, ordered_asof::OrderedAsof},
+    datafusion_join::{
+        self, AsofSpec, JoinSpec, dimension::DimensionJoin, ordered_asof::OrderedAsof,
+    },
 };
 use crate::{
     Batch,
     datafusion_rolling::{
-        ordered_avg::OrderedAvg, ordered_cs_mean::OrderedCsMean, ordered_rolling::OrderedRolling,
+        ordered_argmax::OrderedArgExtrema, ordered_avg::OrderedAvg, ordered_cs_mean::OrderedCsMean,
+        ordered_rolling::OrderedRolling, ordered_unique::OrderedUnique,
     },
     expression::ValidatedQuery,
 };
 
+#[path = "datafusion_native/group_by.rs"]
+mod group_by;
 #[path = "datafusion_native/projection.rs"]
 mod projection;
 
+use group_by::NativeGroupBy;
 use projection::NativeProjection;
+
+#[derive(Debug)]
+enum WindowNativeQuery {
+    Average(OrderedAvg),
+    CsMean(OrderedCsMean),
+    ArgExtrema(OrderedArgExtrema),
+    Unique(OrderedUnique),
+    Rolling(OrderedRolling),
+}
+
+impl WindowNativeQuery {
+    fn audit(&self) -> RollingRewriteAuditSnapshot {
+        match self {
+            Self::Rolling(r) => RollingRewriteAuditSnapshot::ordered_windows(r.window_count()),
+            Self::Average(_) | Self::CsMean(_) | Self::ArgExtrema(_) | Self::Unique(_) => {
+                RollingRewriteAuditSnapshot::ordered_windows(1)
+            }
+        }
+    }
+
+    fn parallelism(&self) -> usize {
+        match self {
+            Self::Average(a) => a.parallelism(),
+            Self::CsMean(c) => c.parallelism(),
+            Self::ArgExtrema(a) => a.parallelism(),
+            Self::Unique(u) => u.parallelism(),
+            Self::Rolling(r) => r.parallelism(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Average(_) => "CalcFlowOrderedAvgExec",
+            Self::CsMean(_) => "CalcFlowOrderedCsMeanExec",
+            Self::ArgExtrema(_) => "CalcFlowOrderedArgExtremaExec",
+            Self::Unique(_) => "CalcFlowOrderedUniqueExec",
+            Self::Rolling(_) => "CalcFlowOrderedRollingExec",
+        }
+    }
+
+    fn execute(
+        &self,
+        schema: SchemaRef,
+        size: usize,
+        metrics: BaselineMetrics,
+    ) -> SendableRecordBatchStream {
+        match self {
+            Self::Average(avg) => avg.execute(schema, size, metrics),
+            Self::CsMean(cs) => cs.execute(schema, size, metrics),
+            Self::ArgExtrema(arg) => arg.execute(schema, size, metrics),
+            Self::Unique(unique) => unique.execute(schema, size, metrics),
+            Self::Rolling(rolling) => rolling.execute(schema, size, metrics),
+        }
+    }
+}
 
 #[derive(Debug)]
 enum NativeQuery {
     Join(JoinSpec),
     Exact(OrderedAsof),
-    Average(OrderedAvg),
-    CsMean(OrderedCsMean),
-    Rolling(OrderedRolling),
+    Window(WindowNativeQuery),
+    GroupBy(NativeGroupBy),
+    DimensionJoin(DimensionJoin),
     Projection(NativeProjection),
 }
 
@@ -80,6 +141,12 @@ impl NativeQuery {
         if let Some(plan) = Self::cs_mean(logical, tables, partitions).await {
             return Some(plan);
         }
+        if let Some(plan) = Self::arg_extrema(logical, tables, partitions).await {
+            return Some(plan);
+        }
+        if let Some(plan) = Self::unique(logical, tables, partitions).await {
+            return Some(plan);
+        }
         Self::rolling(logical, tables, partitions).await
     }
 
@@ -94,7 +161,7 @@ impl NativeQuery {
             OrderedAvg::try_new(columns, &input, partitions, stop)
         })
         .await
-        .map(Self::Average)
+        .map(|p| Self::Window(WindowNativeQuery::Average(p)))
     }
 
     async fn cs_mean(
@@ -108,7 +175,35 @@ impl NativeQuery {
             OrderedCsMean::try_new(spec, &input, partitions, stop)
         })
         .await
-        .map(Self::CsMean)
+        .map(|p| Self::Window(WindowNativeQuery::CsMean(p)))
+    }
+
+    async fn arg_extrema(
+        logical: &LogicalPlan,
+        tables: &BTreeMap<String, Batch>,
+        partitions: usize,
+    ) -> Option<Self> {
+        let (spec, table) = OrderedArgExtrema::spec(logical, tables)?;
+        let input = table.clone();
+        prepare(input.num_rows(), move |stop| {
+            OrderedArgExtrema::try_new(spec, &input, partitions, stop)
+        })
+        .await
+        .map(|p| Self::Window(WindowNativeQuery::ArgExtrema(p)))
+    }
+
+    async fn unique(
+        logical: &LogicalPlan,
+        tables: &BTreeMap<String, Batch>,
+        partitions: usize,
+    ) -> Option<Self> {
+        let (spec, table) = OrderedUnique::spec(logical, tables)?;
+        let input = table.clone();
+        prepare(input.num_rows(), move |stop| {
+            OrderedUnique::try_new(spec, &input, partitions, stop)
+        })
+        .await
+        .map(|p| Self::Window(WindowNativeQuery::Unique(p)))
     }
 
     async fn rolling(
@@ -122,18 +217,49 @@ impl NativeQuery {
             OrderedRolling::try_new(spec, &input, partitions, stop)
         })
         .await
-        .map(Self::Rolling)
+        .map(|p| Self::Window(WindowNativeQuery::Rolling(p)))
+    }
+
+    async fn group_by(
+        logical: &LogicalPlan,
+        tables: &BTreeMap<String, Batch>,
+        schema: &SchemaRef,
+        partitions: usize,
+    ) -> Option<Self> {
+        let (spec, table) = NativeGroupBy::spec(logical, tables, schema.as_ref())?;
+        let input = table.clone();
+        prepare(input.num_rows(), move |stop| {
+            NativeGroupBy::try_new(&spec, &input, partitions, stop)
+        })
+        .await
+        .map(Self::GroupBy)
+    }
+
+    async fn dimension_join(
+        logical: &LogicalPlan,
+        tables: &BTreeMap<String, Batch>,
+        schema: &SchemaRef,
+        partitions: usize,
+    ) -> Option<Self> {
+        let (spec, left, right) = DimensionJoin::spec(logical, tables, schema.as_ref())?;
+        let left = left.clone();
+        let right = right.clone();
+        let rows = left.num_rows().saturating_add(right.num_rows());
+        prepare(rows, move |stop| {
+            DimensionJoin::try_new(spec, &left, &right, partitions, stop)
+        })
+        .await
+        .map(Self::DimensionJoin)
     }
 
     fn audit(&self) -> RollingRewriteAuditSnapshot {
         match self {
-            Self::Average(_) | Self::CsMean(_) => RollingRewriteAuditSnapshot::ordered_windows(1),
-            Self::Rolling(rolling) => {
-                RollingRewriteAuditSnapshot::ordered_windows(rolling.window_count())
-            }
-            Self::Exact(_) | Self::Join(_) | Self::Projection(_) => {
-                RollingRewriteAuditSnapshot::default()
-            }
+            Self::Window(w) => w.audit(),
+            Self::Exact(_)
+            | Self::Join(_)
+            | Self::GroupBy(_)
+            | Self::DimensionJoin(_)
+            | Self::Projection(_) => RollingRewriteAuditSnapshot::default(),
         }
     }
 
@@ -141,9 +267,9 @@ impl NativeQuery {
         match self {
             Self::Join(_) => None,
             Self::Exact(asof) => Some(asof.parallelism()),
-            Self::Average(avg) => Some(avg.parallelism()),
-            Self::CsMean(cs) => Some(cs.parallelism()),
-            Self::Rolling(rolling) => Some(rolling.parallelism()),
+            Self::Window(w) => Some(w.parallelism()),
+            Self::GroupBy(gb) => Some(gb.parallelism()),
+            Self::DimensionJoin(dim) => Some(dim.parallelism()),
             Self::Projection(proj) => Some(proj.parallelism()),
         }
     }
@@ -152,9 +278,9 @@ impl NativeQuery {
         match self {
             Self::Join(join) => join.name(),
             Self::Exact(_) => "CalcFlowOrderedAsofExec",
-            Self::Average(_) => "CalcFlowOrderedAvgExec",
-            Self::CsMean(_) => "CalcFlowOrderedCsMeanExec",
-            Self::Rolling(_) => "CalcFlowOrderedRollingExec",
+            Self::Window(w) => w.name(),
+            Self::GroupBy(_) => "CalcFlowNativeGroupByExec",
+            Self::DimensionJoin(_) => "CalcFlowDimensionJoinExec",
             Self::Projection(_) => "CalcFlowNativeProjectionExec",
         }
     }
@@ -192,41 +318,61 @@ fn suitable_blocks(table: &Batch, batch_size: usize) -> bool {
     batch_size >= 512 && blocks <= rows / 512
 }
 
-async fn resolve_single_table(
+async fn resolve_logical_native(
     plan: &LogicalPlan,
     tables: &BTreeMap<String, Batch>,
     schema: &SchemaRef,
     partitions: usize,
+    allow_native_projection: bool,
+    allow_unordered_native: bool,
     enable_rolling_rewrite: bool,
 ) -> Option<NativeQuery> {
-    if enable_rolling_rewrite
-        && let Some(window) = NativeQuery::window(plan, tables, partitions).await
-    {
-        return Some(window);
+    if allow_unordered_native && enable_rolling_rewrite {
+        if let Some(window) = NativeQuery::window(plan, tables, partitions).await {
+            return Some(window);
+        }
+        if let Some(group_by) = NativeQuery::group_by(plan, tables, schema, partitions).await {
+            return Some(group_by);
+        }
+        if let Some(dim) = NativeQuery::dimension_join(plan, tables, schema, partitions).await {
+            return Some(dim);
+        }
     }
-    NativeProjection::try_new(plan, tables, schema, partitions).map(NativeQuery::Projection)
+    allow_native_projection
+        .then(|| NativeProjection::try_new(plan, tables, schema, partitions))
+        .flatten()
+        .map(NativeQuery::Projection)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativePlanOptions<'a> {
+    pub(super) partitions: usize,
+    pub(super) allow_native_projection: bool,
+    pub(super) allow_unordered_native: bool,
+    pub(super) config: &'a DataFusionConfig,
 }
 
 async fn resolve_spec(
     query: &ValidatedQuery,
     tables: &BTreeMap<String, Batch>,
     schema: &SchemaRef,
-    partitions: usize,
-    single: Option<&LogicalPlan>,
-    config: &DataFusionConfig,
+    logical: Option<&LogicalPlan>,
+    opts: NativePlanOptions<'_>,
 ) -> Option<NativeQuery> {
     match datafusion_join::plan(query, tables) {
-        Some(JoinSpec::Asof(spec)) if single.is_some() => {
-            Some(NativeQuery::asof(spec, partitions, config.batch_size, tables).await)
+        Some(JoinSpec::Asof(spec)) if opts.allow_unordered_native && logical.is_some() => {
+            Some(NativeQuery::asof(spec, opts.partitions, opts.config.batch_size, tables).await)
         }
         Some(join) => Some(NativeQuery::Join(join)),
         None => {
-            resolve_single_table(
-                single?,
+            resolve_logical_native(
+                logical?,
                 tables,
                 schema,
-                partitions,
-                config.enable_rolling_rewrite,
+                opts.partitions,
+                opts.allow_native_projection,
+                opts.allow_unordered_native,
+                opts.config.enable_rolling_rewrite,
             )
             .await
         }
@@ -237,18 +383,20 @@ pub(super) async fn plan(
     query: &ValidatedQuery,
     tables: &BTreeMap<String, Batch>,
     schema: SchemaRef,
-    partitions: usize,
-    single: Option<&LogicalPlan>,
-    config: &DataFusionConfig,
+    logical: Option<&LogicalPlan>,
+    opts: NativePlanOptions<'_>,
 ) -> Option<(Arc<dyn ExecutionPlan>, RollingRewriteAuditSnapshot)> {
-    let single = single.filter(|_| {
+    let logical = logical.filter(|_| {
         tables
             .values()
-            .all(|table| suitable_blocks(table, config.batch_size))
+            .all(|table| suitable_blocks(table, opts.config.batch_size))
     });
-    let spec = resolve_spec(query, tables, &schema, partitions, single, config).await?;
+    let spec = resolve_spec(query, tables, &schema, logical, opts).await?;
     let audit = spec.audit();
-    Some((Arc::new(NativeExec::new(spec, schema, partitions)), audit))
+    Some((
+        Arc::new(NativeExec::new(spec, schema, opts.partitions)),
+        audit,
+    ))
 }
 
 pub(crate) fn strip_projection_rows(plan: &dyn ExecutionPlan) -> Option<Arc<dyn ExecutionPlan>> {
@@ -292,9 +440,9 @@ impl NativeExec {
     fn new(spec: NativeQuery, schema: SchemaRef, partitions: usize) -> Self {
         let partitions = match &spec {
             NativeQuery::Join(join) => join.partitions(partitions),
-            NativeQuery::Average(_)
-            | NativeQuery::CsMean(_)
-            | NativeQuery::Rolling(_)
+            NativeQuery::Window(_)
+            | NativeQuery::GroupBy(_)
+            | NativeQuery::DimensionJoin(_)
             | NativeQuery::Exact(_)
             | NativeQuery::Projection(_) => 1,
         };
@@ -386,9 +534,9 @@ impl ExecutionPlan for NativeExec {
                 partition,
                 self.partitions,
             ),
-            NativeQuery::Average(avg) => avg.execute(schema, size, metrics),
-            NativeQuery::CsMean(cs) => cs.execute(schema, size, metrics),
-            NativeQuery::Rolling(rolling) => rolling.execute(schema, size, metrics),
+            NativeQuery::Window(w) => w.execute(schema, size, metrics),
+            NativeQuery::GroupBy(gb) => gb.execute(schema, &metrics),
+            NativeQuery::DimensionJoin(dim) => dim.execute(schema, metrics),
             NativeQuery::Exact(asof) => asof.execute(schema, size, metrics),
             NativeQuery::Projection(proj) => proj.execute(schema, metrics),
         })

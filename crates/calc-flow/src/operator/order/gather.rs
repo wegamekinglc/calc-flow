@@ -10,9 +10,9 @@ use datafusion::arrow::{
     buffer::{BooleanBuffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer},
     compute::interleave,
     datatypes::{
-        ArrowPrimitiveType, DataType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        ArrowPrimitiveType, DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type,
+        Int16Type, Int32Type, Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
+        TimestampMillisecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
     record_batch::RecordBatch,
 };
@@ -22,14 +22,14 @@ const MAX_GATHER_LANES: usize = 8;
 
 /// Row locator indexing directly into `&[RecordBatch]` without `concat_batches`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(in crate::operator) struct RowLoc {
-    pub(in crate::operator) batch: u32,
-    pub(in crate::operator) row: u32,
+pub(crate) struct RowLoc {
+    pub(crate) batch: u32,
+    pub(crate) row: u32,
 }
 
 /// Gathers `col_indices` from `batches` according to `locs` into one freshly
 /// allocated, detached `RecordBatch` with `output_schema`.
-pub(in crate::operator) fn gather_batch_parallel(
+pub(crate) fn gather_batch_parallel(
     batches: &[RecordBatch],
     col_indices: &[usize],
     output_schema: &SchemaRef,
@@ -109,6 +109,20 @@ fn gather_unsigned(
         DataType::UInt16 => gather_prim::<UInt16Type>(batches, col_idx, locs, lanes, check),
         DataType::UInt32 => gather_prim::<UInt32Type>(batches, col_idx, locs, lanes, check),
         DataType::UInt64 => gather_prim::<UInt64Type>(batches, col_idx, locs, lanes, check),
+        _ => gather_float(batches, col_idx, locs, lanes, check),
+    }
+}
+
+fn gather_float(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    locs: &[RowLoc],
+    lanes: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<ArrayRef> {
+    match batches[0].column(col_idx).data_type() {
+        DataType::Float32 => gather_prim::<Float32Type>(batches, col_idx, locs, lanes, check),
+        DataType::Float64 => gather_prim::<Float64Type>(batches, col_idx, locs, lanes, check),
         _ => gather_temporal(batches, col_idx, locs, lanes, check),
     }
 }

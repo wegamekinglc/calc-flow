@@ -13,7 +13,7 @@ use datafusion::arrow::{
         Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray, UInt64Array,
     },
     buffer::NullBuffer,
-    datatypes::{ArrowNativeType, Schema, SchemaRef},
+    datatypes::{ArrowNativeType, SchemaRef},
     record_batch::RecordBatch,
 };
 use hashbrown::HashSet;
@@ -24,11 +24,12 @@ mod extra_chunk;
 mod indicator_ops;
 mod macd_ops;
 mod stateful_ops;
-mod window_ops;
+pub(in crate::operator::rolling) mod window_ops;
 
 use super::{
-    DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan, ScanKind, Statistic,
-    TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupPlan, TypedOutputKind,
+    DirectEntities, DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan,
+    ScanKind, Statistic, TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupPlan,
+    TypedOutputKind,
 };
 use crate::{
     Result, TableBatch,
@@ -776,61 +777,125 @@ fn match_periodic_ops(plan: &RollingKernelPlan) -> Option<Vec<PeriodicOpPlan>> {
         .collect()
 }
 
-struct KeyPattern<'a> {
-    bytes: &'a [u8],
-    offsets: Vec<i32>,
-    strictly_sorted: bool,
+enum KeyPattern<'a> {
+    Utf8 {
+        bytes: &'a [u8],
+        offsets: Vec<i32>,
+        strictly_sorted: bool,
+    },
+    Signed {
+        prefix: &'a [i64],
+        strictly_sorted: bool,
+    },
+    Unsigned {
+        prefix: &'a [u64],
+        strictly_sorted: bool,
+    },
 }
 
 impl<'a> KeyPattern<'a> {
-    fn from_prefix(keys: &'a StringArray, width: usize) -> Self {
+    fn from_utf8_prefix(keys: &'a StringArray, width: usize) -> Self {
         let raw = &keys.value_offsets()[0..=width];
         let base = raw[0];
         let bytes = &keys.value_data()[base.as_usize()..raw[width].as_usize()];
         let offsets = raw.iter().map(|&o| o - base).collect();
         let strictly_sorted = (1..width).all(|i| keys.value(i - 1) < keys.value(i));
-        Self {
+        Self::Utf8 {
             bytes,
             offsets,
             strictly_sorted,
         }
     }
 
-    fn matches(&self, keys: &StringArray, row: usize, count: usize) -> bool {
-        let raw = &keys.value_offsets()[row..=row + count];
-        let base = raw[0];
-        let data = &keys.value_data()[base.as_usize()..raw[count].as_usize()];
-        let expected_bytes = &self.bytes[..self.offsets[count].as_usize()];
-        data == expected_bytes
-            && raw
-                .iter()
-                .zip(&self.offsets[..=count])
-                .all(|(&actual, &expected)| actual - base == expected)
+    fn from_prefix(col: &'a dyn Array, width: usize) -> Option<Self> {
+        match DirectEntities::from_array(col)? {
+            DirectEntities::Utf8(keys) => Some(Self::from_utf8_prefix(keys, width)),
+            DirectEntities::Signed(vals) => {
+                let prefix = &vals[..width];
+                Some(Self::Signed {
+                    prefix,
+                    strictly_sorted: prefix.windows(2).all(|w| w[0] < w[1]),
+                })
+            }
+            DirectEntities::Unsigned(vals) => {
+                let prefix = &vals[..width];
+                Some(Self::Unsigned {
+                    prefix,
+                    strictly_sorted: prefix.windows(2).all(|w| w[0] < w[1]),
+                })
+            }
+        }
     }
+
+    const fn strictly_sorted(&self) -> bool {
+        match self {
+            Self::Utf8 {
+                strictly_sorted, ..
+            }
+            | Self::Signed {
+                strictly_sorted, ..
+            }
+            | Self::Unsigned {
+                strictly_sorted, ..
+            } => *strictly_sorted,
+        }
+    }
+
+    fn matches(&self, keys: DirectEntities<'_>, row: usize, count: usize) -> bool {
+        match (self, keys) {
+            (Self::Utf8 { bytes, offsets, .. }, DirectEntities::Utf8(arr)) => {
+                let raw = &arr.value_offsets()[row..=row + count];
+                let base = raw[0];
+                let data = &arr.value_data()[base.as_usize()..raw[count].as_usize()];
+                let expected_bytes = &bytes[..offsets[count].as_usize()];
+                data == expected_bytes
+                    && raw
+                        .iter()
+                        .zip(&offsets[..=count])
+                        .all(|(&actual, &expected)| actual - base == expected)
+            }
+            (Self::Signed { prefix, .. }, DirectEntities::Signed(vals)) => {
+                vals[row..row + count] == prefix[..count]
+            }
+            (Self::Unsigned { prefix, .. }, DirectEntities::Unsigned(vals)) => {
+                vals[row..row + count] == prefix[..count]
+            }
+            _ => false,
+        }
+    }
+}
+
+fn detect_period_iter<K: Copy + Eq + std::hash::Hash>(
+    len: usize,
+    mut key_at: impl FnMut(usize) -> K,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let limit = len.min(MAX_ENTITIES);
+    let first = key_at(0);
+    let mut seen: HashSet<K, RandomState> = HashSet::with_hasher(RandomState::new());
+    seen.insert(first);
+    for index in 1..limit {
+        let key = key_at(index);
+        if !seen.insert(key) {
+            return (key == first).then_some(index);
+        }
+    }
+    (len <= MAX_ENTITIES).then_some(len)
 }
 
 fn detect_period(first: &RecordBatch, key_col: usize) -> Option<usize> {
-    let keys = first
-        .column(key_col)
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    if keys.null_count() != 0 || keys.is_empty() {
-        return None;
+    match DirectEntities::from_array(first.column(key_col).as_ref())? {
+        DirectEntities::Utf8(keys) => detect_period_iter(keys.len(), |i| keys.value(i)),
+        DirectEntities::Signed(vals) => detect_period_iter(vals.len(), |i| vals[i]),
+        DirectEntities::Unsigned(vals) => detect_period_iter(vals.len(), |i| vals[i]),
     }
-    let limit = keys.len().min(MAX_ENTITIES);
-    let mut seen: HashSet<&str, RandomState> = HashSet::with_hasher(RandomState::new());
-    for index in 0..limit {
-        let key = keys.value(index);
-        if !seen.insert(key) {
-            return (key == keys.value(0)).then_some(index);
-        }
-    }
-    (keys.len() <= MAX_ENTITIES).then_some(keys.len())
 }
 
-fn slice_batches(table: &TableBatch, chunk_rows: usize) -> Vec<RecordBatch> {
+fn slice_batches(input_batches: &[RecordBatch], chunk_rows: usize) -> Vec<RecordBatch> {
     let mut out = Vec::new();
-    for batch in table.batches() {
+    for batch in input_batches {
         let rows = batch.num_rows();
         if rows == 0 {
             continue;
@@ -860,7 +925,7 @@ fn split_ranges(total: usize, parts: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-fn runtime_workers() -> usize {
+pub(in crate::operator::rolling) fn runtime_workers() -> usize {
     tokio::runtime::Handle::try_current()
         .ok()
         .map_or(1, |handle| handle.metrics().num_workers())
@@ -903,13 +968,13 @@ fn batch_order_strict(
     pattern: &KeyPattern<'_>,
     width: usize,
 ) -> bool {
-    if pattern.strictly_sorted && batch_times_follow_sorted_pattern(direct.times, width) {
+    if pattern.strictly_sorted() && batch_times_follow_sorted_pattern(direct.times, width) {
         return true;
     }
     (1..direct.times.len()).all(|row| direct.compare(row - 1, row) == Ordering::Less)
 }
 
-fn pattern_matches_all(keys: &StringArray, pattern: &KeyPattern<'_>, width: usize) -> bool {
+fn pattern_matches_all(keys: DirectEntities<'_>, pattern: &KeyPattern<'_>, width: usize) -> bool {
     let rows = keys.len();
     let full = rows / width;
     for tick in 0..full {
@@ -1088,12 +1153,9 @@ fn boundary_strictly_ascending(
         return false;
     };
     let li = left.num_rows() - 1;
-    let ord = a.times[li].cmp(&b.times[0]).then_with(|| {
-        a.entities
-            .value(li)
-            .as_bytes()
-            .cmp(b.entities.value(0).as_bytes())
-    });
+    let ord = a.times[li]
+        .cmp(&b.times[0])
+        .then_with(|| a.entities.compare_with(li, b.entities, 0));
     if ord != Ordering::Equal {
         return ord == Ordering::Less;
     }
@@ -1208,55 +1270,38 @@ fn build_nulls(
     Some(NullBuffer::new(builder.finish()))
 }
 
-fn append_column(
-    batch: &RecordBatch,
-    values: Vec<f64>,
-    nulls: Option<NullBuffer>,
-    output_schema: &SchemaRef,
-    node_id: &str,
-) -> Result<RecordBatch> {
-    let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(Float64Array::new(values.into(), nulls)) as ArrayRef);
-    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
-        super::operator_error(
-            node_id,
-            &format!("periodic batch rolling output record is invalid: {error}"),
-        )
-    })
+fn make_f64_array(values: Vec<f64>, nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(Float64Array::new(values.into(), nulls)) as ArrayRef
 }
 
-fn append_u64_column(
-    batch: &RecordBatch,
-    values: Vec<u64>,
-    nulls: Option<NullBuffer>,
-    output_schema: &SchemaRef,
-    node_id: &str,
-) -> Result<RecordBatch> {
-    let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(UInt64Array::new(values.into(), nulls)) as ArrayRef);
-    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
-        super::operator_error(
-            node_id,
-            &format!("periodic batch rolling output record is invalid: {error}"),
-        )
-    })
+fn make_u64_array(values: Vec<u64>, nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(UInt64Array::new(values.into(), nulls)) as ArrayRef
 }
 
-fn append_i64_column(
-    batch: &RecordBatch,
-    values: Vec<i64>,
-    nulls: Option<NullBuffer>,
+fn make_i64_array(values: Vec<i64>, nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(Int64Array::new(values.into(), nulls)) as ArrayRef
+}
+
+fn attach_single_column(
+    batches: &[RecordBatch],
+    arrays: Vec<ArrayRef>,
     output_schema: &SchemaRef,
     node_id: &str,
-) -> Result<RecordBatch> {
-    let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(Int64Array::new(values.into(), nulls)) as ArrayRef);
-    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
-        super::operator_error(
-            node_id,
-            &format!("periodic batch rolling output record is invalid: {error}"),
-        )
-    })
+) -> Result<Vec<RecordBatch>> {
+    batches
+        .iter()
+        .zip(arrays)
+        .map(|(batch, arr)| {
+            let mut columns = batch.columns().to_vec();
+            columns.push(arr);
+            RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
+                super::operator_error(
+                    node_id,
+                    &format!("periodic batch rolling output record is invalid: {error}"),
+                )
+            })
+        })
+        .collect()
 }
 
 struct MeanWindowState {
@@ -1697,9 +1742,7 @@ fn run_mean_chunk(
     base_tick: usize,
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut state = MeanWindowState::new(width, op_plan.op);
     state.prime(batches, op_plan.input_index, range.start, base_tick);
     let mut out = Vec::with_capacity(range.len());
@@ -1709,10 +1752,10 @@ fn run_mean_chunk(
         let batch = &batches[b_idx];
         let vals = state.eval_batch(batch_values(batch, op_plan.input_index));
         let nulls = build_nulls(cur_tick, width, min_periods, batch.num_rows());
-        out.push(append_column(batch, vals, nulls, output_schema, node_id)?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / width;
     }
-    Ok(out)
+    out
 }
 
 fn mean_parallel_lanes(batches: &[RecordBatch], workers: usize) -> usize {
@@ -1728,21 +1771,11 @@ fn execute_mean_parallel(
     batches: &[RecordBatch],
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = mean_parallel_lanes(batches, workers);
     if lanes <= 1 {
-        return run_mean_chunk(
-            batches,
-            0..batches.len(),
-            0,
-            width,
-            op_plan,
-            output_schema,
-            node_id,
-        );
+        return Ok(run_mean_chunk(batches, 0..batches.len(), 0, width, op_plan));
     }
     let offsets = tick_offsets(batches, width);
     let ranges = split_ranges(batches.len(), lanes);
@@ -1751,25 +1784,15 @@ fn execute_mean_parallel(
             .into_iter()
             .map(|range| {
                 let base_tick = offsets[range.start];
-                scope.spawn(move || {
-                    run_mean_chunk(
-                        batches,
-                        range,
-                        base_tick,
-                        width,
-                        op_plan,
-                        output_schema,
-                        node_id,
-                    )
-                })
+                scope.spawn(move || run_mean_chunk(batches, range, base_tick, width, op_plan))
             })
             .collect::<Vec<_>>();
         handles
             .into_iter()
             .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(super::internal_error("batch periodic mean lane panicked"))
-                })
+                handle
+                    .join()
+                    .map_err(|_| super::internal_error("batch periodic mean lane panicked"))
             })
             .collect::<Result<Vec<_>>>()
     })?;
@@ -2101,9 +2124,7 @@ fn execute_ewma_serial(
     batches: &[RecordBatch],
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
-) -> Result<Vec<RecordBatch>> {
+) -> Vec<ArrayRef> {
     let mut state = EwmaLaneState::new(0..width, op_plan.op);
     let mut out = Vec::with_capacity(batches.len());
     let mut cur_tick = 0_usize;
@@ -2111,10 +2132,10 @@ fn execute_ewma_serial(
     for batch in batches {
         let vals = state.eval_batch(batch_values(batch, op_plan.input_index), width);
         let nulls = build_nulls(cur_tick, width, min_periods, batch.num_rows());
-        out.push(append_column(batch, vals, nulls, output_schema, node_id)?);
+        out.push(make_f64_array(vals, nulls));
         cur_tick += batch.num_rows() / width;
     }
-    Ok(out)
+    out
 }
 
 fn ewma_parallel_lanes(batches: &[RecordBatch], width: usize, workers: usize) -> usize {
@@ -2130,13 +2151,11 @@ fn execute_ewma_parallel(
     batches: &[RecordBatch],
     width: usize,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     let lanes = ewma_parallel_lanes(batches, width, workers);
     if lanes <= 1 {
-        return execute_ewma_serial(batches, width, op_plan, output_schema, node_id);
+        return Ok(execute_ewma_serial(batches, width, op_plan));
     }
     let lane_ranges = split_ranges(width, lanes);
     let mut states: Vec<EwmaLaneState> = lane_ranges
@@ -2156,8 +2175,6 @@ fn execute_ewma_parallel(
             base_tick,
             width,
             min_periods: op_plan.op.min_periods(),
-            output_schema,
-            node_id,
         };
         out.extend(interleave_ewma_group(&meta, lanes)?);
         base_tick += group.iter().map(|b| b.num_rows() / width).sum::<usize>();
@@ -2198,14 +2215,9 @@ struct EwmaGroupMeta<'a> {
     base_tick: usize,
     width: usize,
     min_periods: usize,
-    output_schema: &'a SchemaRef,
-    node_id: &'a str,
 }
 
-fn interleave_ewma_slice(
-    meta: &EwmaGroupMeta<'_>,
-    range: Range<usize>,
-) -> Result<Vec<RecordBatch>> {
+fn interleave_ewma_slice(meta: &EwmaGroupMeta<'_>, range: Range<usize>) -> Vec<ArrayRef> {
     let mut out = Vec::with_capacity(range.len());
     for local_idx in range {
         let batch = &meta.group[local_idx];
@@ -2218,18 +2230,12 @@ fn interleave_ewma_slice(
         );
         let cur_tick = meta.base_tick + meta.offsets[local_idx];
         let nulls = build_nulls(cur_tick, meta.width, meta.min_periods, batch.num_rows());
-        out.push(append_column(
-            batch,
-            vals,
-            nulls,
-            meta.output_schema,
-            meta.node_id,
-        )?);
+        out.push(make_f64_array(vals, nulls));
     }
-    Ok(out)
+    out
 }
 
-fn interleave_ewma_group(meta: &EwmaGroupMeta<'_>, lanes: usize) -> Result<Vec<RecordBatch>> {
+fn interleave_ewma_group(meta: &EwmaGroupMeta<'_>, lanes: usize) -> Result<Vec<ArrayRef>> {
     let ranges = split_ranges(meta.group.len(), lanes.min(meta.group.len().max(1)));
     let parts = std::thread::scope(|scope| {
         let handles = ranges
@@ -2241,7 +2247,7 @@ fn interleave_ewma_group(meta: &EwmaGroupMeta<'_>, lanes: usize) -> Result<Vec<R
             .map(|handle| {
                 handle
                     .join()
-                    .unwrap_or_else(|_| Err(super::internal_error("ewma interleave lane panicked")))
+                    .map_err(|_| super::internal_error("ewma interleave lane panicked"))
             })
             .collect::<Result<Vec<_>>>()
     })?;
@@ -2292,36 +2298,45 @@ fn adaptive_chunk_rows(
     (target / width).max(1) * width
 }
 
+fn is_single_chunk_lone_decay(
+    ops: &[PeriodicOpPlan],
+    first_rows: usize,
+    total_rows: usize,
+    chunk_rows: usize,
+    width: usize,
+) -> bool {
+    let [single] = ops else {
+        return false;
+    };
+    matches!(
+        single.op,
+        BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Decay { .. })
+    ) && first_rows == total_rows
+        && total_rows > chunk_rows
+        && total_rows <= (CHUNK_ROWS / width) * width
+}
+
 fn prepare_periodic_batches(
-    table: &TableBatch,
+    input_batches: &[RecordBatch],
     plan: &RollingKernelPlan,
     workers: usize,
     ops: &[PeriodicOpPlan],
 ) -> Option<(Vec<RecordBatch>, usize, Vec<bool>)> {
-    let first = table.batches().iter().find(|b| b.num_rows() != 0)?;
+    let first = input_batches.iter().find(|b| b.num_rows() != 0)?;
     let width = detect_period(first, plan.partition_columns[0])?;
-    let total_rows: usize = table.batches().iter().map(RecordBatch::num_rows).sum();
+    let total_rows: usize = input_batches.iter().map(RecordBatch::num_rows).sum();
     let chunk_rows = adaptive_chunk_rows(total_rows, width, workers, ops);
-    let validate =
-        |batches: &[RecordBatch]| validated_periodic_plan(batches, plan, ops, width, workers);
 
     // When a lone Decay fits one chunk, only the certified kernel needs a split.
     // Validate before slicing so exact decay avoids per-lane thread and tail setup.
-    if let [single] = ops
-        && matches!(
-            single.op,
-            BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Decay { .. })
-        )
-        && first.num_rows() == total_rows
-        && total_rows > chunk_rows
-        && total_rows <= (CHUNK_ROWS / width) * width
-    {
-        let flags = validate(std::slice::from_ref(first))?;
+    if is_single_chunk_lone_decay(ops, first.num_rows(), total_rows, chunk_rows, width) {
+        let flags =
+            validated_periodic_plan(std::slice::from_ref(first), plan, ops, width, workers)?;
         let rows = if flags[0] { total_rows } else { chunk_rows };
-        return Some((slice_batches(table, rows), width, flags));
+        return Some((slice_batches(input_batches, rows), width, flags));
     }
-    let batches = slice_batches(table, chunk_rows);
-    let flags = validate(&batches)?;
+    let batches = slice_batches(input_batches, chunk_rows);
+    let flags = validated_periodic_plan(&batches, plan, ops, width, workers)?;
     Some((batches, width, flags))
 }
 
@@ -2332,11 +2347,8 @@ fn validated_periodic_plan(
     width: usize,
     workers: usize,
 ) -> Option<Vec<bool>> {
-    let first_keys = batches[0]
-        .column(plan.partition_columns[0])
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let pattern = KeyPattern::from_prefix(first_keys, width);
+    let pattern =
+        KeyPattern::from_prefix(batches[0].column(plan.partition_columns[0]).as_ref(), width)?;
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let val_lanes = if total_rows < VAL_PARALLEL_ROWS || batches.len() < 2 {
         1
@@ -2362,25 +2374,14 @@ fn execute_core_periodic_op(
     width: usize,
     op_plan: PeriodicOpPlan,
     is_exact: bool,
-    output_schema: &SchemaRef,
-    node_id: &str,
     workers: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     match op_plan.op {
         BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {
-            execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
+            execute_ewma_parallel(batches, width, op_plan, workers)
         }
-        _ if is_exact => {
-            execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
-        }
-        _ => compensated_mean::execute_compensated_mean_parallel(
-            batches,
-            width,
-            op_plan,
-            output_schema,
-            node_id,
-            workers,
-        ),
+        _ if is_exact => execute_mean_parallel(batches, width, op_plan, workers),
+        _ => compensated_mean::execute_compensated_mean_parallel(batches, width, op_plan, workers),
     }
 }
 
@@ -2389,7 +2390,7 @@ fn execute_extra_or_decay(
     op_plan: PeriodicOpPlan,
     op: extra_chunk::ExtraChunkOp,
     is_exact: bool,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     if !is_exact
         && let extra_chunk::ExtraChunkOp::Decay {
             window,
@@ -2403,8 +2404,6 @@ fn execute_extra_or_decay(
                 width: ctx.width,
                 window,
                 min_periods,
-                output_schema: ctx.output_schema,
-                node_id: ctx.node_id,
             },
             ctx.workers,
         );
@@ -2415,26 +2414,24 @@ fn execute_extra_or_decay(
             input_index: op_plan.input_index,
             width: ctx.width,
             op,
-            output_schema: ctx.output_schema,
-            node_id: ctx.node_id,
         },
         ctx.workers,
     )
 }
 
+#[derive(Clone, Copy)]
 struct ExecCtx<'a> {
     batches: &'a [RecordBatch],
     width: usize,
-    output_schema: &'a SchemaRef,
     node_id: &'a str,
     workers: usize,
 }
 
-fn execute_periodic_op(
+fn execute_periodic_op_arrays(
     ctx: &ExecCtx<'_>,
     op_plan: PeriodicOpPlan,
     is_exact: bool,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<ArrayRef>> {
     match op_plan.op {
         BatchOp::Window(op) => window_ops::execute_window_parallel(
             window_ops::WindowRunCtx {
@@ -2442,8 +2439,6 @@ fn execute_periodic_op(
                 input_index: op_plan.input_index,
                 width: ctx.width,
                 op,
-                output_schema: ctx.output_schema,
-                node_id: ctx.node_id,
             },
             ctx.workers,
         ),
@@ -2453,7 +2448,6 @@ fn execute_periodic_op(
                 input_index: op_plan.input_index,
                 width: ctx.width,
                 op,
-                output_schema: ctx.output_schema,
                 node_id: ctx.node_id,
             },
             ctx.workers,
@@ -2465,34 +2459,26 @@ fn execute_periodic_op(
                 input_index: op_plan.input_index,
                 width: ctx.width,
                 op,
-                output_schema: ctx.output_schema,
-                node_id: ctx.node_id,
             },
             ctx.workers,
         ),
         BatchOp::Macd {
             options, component, ..
-        } => macd_ops::execute_macd_single(
-            macd_ops::MacdRunCtx {
+        } => {
+            let macd_ctx = macd_ops::MacdRunCtx {
                 batches: ctx.batches,
                 input_index: op_plan.input_index,
                 width: ctx.width,
                 options,
-                node_id: ctx.node_id,
-            },
-            component,
-            ctx.output_schema,
-            ctx.workers,
-        ),
-        _ => execute_core_periodic_op(
-            ctx.batches,
-            ctx.width,
-            op_plan,
-            is_exact,
-            ctx.output_schema,
-            ctx.node_id,
-            ctx.workers,
-        ),
+            };
+            Ok(
+                macd_ops::execute_macd_arrays(macd_ctx, &[component], ctx.workers)
+                    .into_iter()
+                    .map(|mut cols| cols.pop().expect("single MACD component"))
+                    .collect(),
+            )
+        }
+        _ => execute_core_periodic_op(ctx.batches, ctx.width, op_plan, is_exact, ctx.workers),
     }
 }
 
@@ -2513,37 +2499,99 @@ fn collect_macd_siblings(
         .collect()
 }
 
-fn fill_macd_group_slots(
+enum MultiOpUnit {
+    Single {
+        out_idx: usize,
+        op_plan: PeriodicOpPlan,
+        is_exact: bool,
+    },
+    Macd {
+        input_index: usize,
+        options: MacdOptions,
+        siblings: Vec<(usize, usize)>,
+    },
+}
+
+fn build_multi_op_units(ops: &[PeriodicOpPlan], exact_flags: &[bool]) -> Vec<MultiOpUnit> {
+    let mut covered = vec![false; ops.len()];
+    let mut units = Vec::with_capacity(ops.len());
+    for (out_idx, &op_plan) in ops.iter().enumerate() {
+        if covered[out_idx] {
+            continue;
+        }
+        if let BatchOp::Macd { group, options, .. } = op_plan.op {
+            let siblings = collect_macd_siblings(ops, out_idx, group);
+            for &(slot_idx, _) in &siblings {
+                covered[slot_idx] = true;
+            }
+            units.push(MultiOpUnit::Macd {
+                input_index: op_plan.input_index,
+                options,
+                siblings,
+            });
+        } else {
+            covered[out_idx] = true;
+            units.push(MultiOpUnit::Single {
+                out_idx,
+                op_plan,
+                is_exact: exact_flags[out_idx],
+            });
+        }
+    }
+    units
+}
+
+fn execute_multi_unit(
     ctx: &ExecCtx<'_>,
-    ops: &[PeriodicOpPlan],
-    out_idx: usize,
-    group: usize,
-    options: MacdOptions,
-    slots: &mut [Vec<Option<ArrayRef>>],
-) {
-    let siblings = collect_macd_siblings(ops, out_idx, group);
-    let comps: Vec<usize> = siblings.iter().map(|&(_, c)| c).collect();
-    let macd_ctx = macd_ops::MacdRunCtx {
-        batches: ctx.batches,
-        input_index: ops[out_idx].input_index,
-        width: ctx.width,
-        options,
-        node_id: ctx.node_id,
-    };
-    let produced = macd_ops::execute_macd_arrays(macd_ctx, &comps, ctx.workers);
-    for (batch_slots, cols) in slots.iter_mut().zip(produced) {
-        for (&(slot_idx, _), arr) in siblings.iter().zip(cols) {
-            batch_slots[slot_idx] = Some(arr);
+    unit: &MultiOpUnit,
+) -> Result<Vec<(usize, Vec<ArrayRef>)>> {
+    match unit {
+        MultiOpUnit::Single {
+            out_idx,
+            op_plan,
+            is_exact,
+        } => {
+            let arrays = execute_periodic_op_arrays(ctx, *op_plan, *is_exact)?;
+            Ok(vec![(*out_idx, arrays)])
+        }
+        MultiOpUnit::Macd {
+            input_index,
+            options,
+            siblings,
+        } => {
+            let comps: Vec<usize> = siblings.iter().map(|&(_, c)| c).collect();
+            let macd_ctx = macd_ops::MacdRunCtx {
+                batches: ctx.batches,
+                input_index: *input_index,
+                width: ctx.width,
+                options: *options,
+            };
+            let produced = macd_ops::execute_macd_arrays(macd_ctx, &comps, ctx.workers);
+            let mut per_slot: Vec<Vec<ArrayRef>> = (0..siblings.len())
+                .map(|_| Vec::with_capacity(ctx.batches.len()))
+                .collect();
+            for cols in produced {
+                for (dst, arr) in per_slot.iter_mut().zip(cols) {
+                    dst.push(arr);
+                }
+            }
+            Ok(siblings
+                .iter()
+                .map(|&(slot_idx, _)| slot_idx)
+                .zip(per_slot)
+                .collect())
         }
     }
 }
 
 fn assemble_multi_records(
-    ctx: &ExecCtx<'_>,
+    batches: &[RecordBatch],
+    output_schema: &SchemaRef,
+    node_id: &str,
     slots: Vec<Vec<Option<ArrayRef>>>,
 ) -> Result<Vec<RecordBatch>> {
-    let in_cols = ctx.batches[0].num_columns();
-    ctx.batches
+    let in_cols = batches[0].num_columns();
+    batches
         .iter()
         .zip(slots)
         .map(|(batch, derived)| {
@@ -2552,9 +2600,9 @@ fn assemble_multi_records(
             for item in derived {
                 cols.push(item.expect("all multi-output periodic slots filled"));
             }
-            RecordBatch::try_new(Arc::clone(ctx.output_schema), cols).map_err(|error| {
+            RecordBatch::try_new(Arc::clone(output_schema), cols).map_err(|error| {
                 super::operator_error(
-                    ctx.node_id,
+                    node_id,
                     &format!("periodic multi-output rolling record is invalid: {error}"),
                 )
             })
@@ -2562,46 +2610,89 @@ fn assemble_multi_records(
         .collect()
 }
 
+type OpGroupResults = Vec<(usize, Vec<ArrayRef>)>;
+
+fn run_multi_units_concurrent(
+    ctx: &ExecCtx<'_>,
+    units: &[MultiOpUnit],
+) -> Result<Vec<OpGroupResults>> {
+    let outer_lanes = ctx.workers.min(units.len());
+    let inner_workers = (ctx.workers / outer_lanes).max(1);
+    let sub_ctx = ExecCtx {
+        workers: inner_workers,
+        ..*ctx
+    };
+    let ranges = split_ranges(units.len(), outer_lanes);
+    let parts = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                scope.spawn(move || {
+                    units[range]
+                        .iter()
+                        .map(|unit| execute_multi_unit(&sub_ctx, unit))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(super::internal_error(
+                        "periodic multi-output worker panicked",
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
 fn execute_multi_periodic_ops(
     ctx: &ExecCtx<'_>,
+    output_schema: &SchemaRef,
     ops: &[PeriodicOpPlan],
     exact_flags: &[bool],
 ) -> Result<Vec<RecordBatch>> {
-    let in_cols = ctx.batches[0].num_columns();
-    let base_fields = ctx.batches[0].schema();
+    let units = build_multi_op_units(ops, exact_flags);
+    let results = if units.len() >= 2 && ctx.workers >= 2 {
+        run_multi_units_concurrent(ctx, &units)?
+    } else {
+        units
+            .iter()
+            .map(|unit| execute_multi_unit(ctx, unit))
+            .collect::<Result<Vec<_>>>()?
+    };
     let mut slots: Vec<Vec<Option<ArrayRef>>> = (0..ctx.batches.len())
         .map(|_| vec![None; ops.len()])
         .collect();
-    for (out_idx, &op_plan) in ops.iter().enumerate() {
-        if slots[0][out_idx].is_some() {
-            continue;
-        }
-        if let BatchOp::Macd { group, options, .. } = op_plan.op {
-            fill_macd_group_slots(ctx, ops, out_idx, group, options, &mut slots);
-            continue;
-        }
-        let mut fields = base_fields.fields().iter().cloned().collect::<Vec<_>>();
-        fields.push(Arc::clone(&ctx.output_schema.fields()[in_cols + out_idx]));
-        let sub_schema: SchemaRef = Arc::new(Schema::new(fields));
-        let sub_ctx = ExecCtx {
-            batches: ctx.batches,
-            width: ctx.width,
-            output_schema: &sub_schema,
-            node_id: ctx.node_id,
-            workers: ctx.workers,
-        };
-        let produced = execute_periodic_op(&sub_ctx, op_plan, exact_flags[out_idx])?;
-        for (dst, rec) in slots.iter_mut().zip(produced) {
-            dst[out_idx] = Some(Arc::clone(rec.column(in_cols)));
+    for unit_slots in results {
+        for (slot_idx, arrays) in unit_slots {
+            for (dst, arr) in slots.iter_mut().zip(arrays) {
+                dst[slot_idx] = Some(arr);
+            }
         }
     }
-    assemble_multi_records(ctx, slots)
+    assemble_multi_records(ctx.batches, output_schema, ctx.node_id, slots)
 }
 
 /// Evaluates periodic canonical-order batch rolling queries directly over input
 /// `RecordBatch` slices without `concat_batches` or Arrow row encoding.
 pub(in crate::operator::rolling) fn build_periodic_batch_output(
     table: &TableBatch,
+    plan: &RollingKernelPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    budget: StateBudget,
+) -> Result<Option<Vec<RecordBatch>>> {
+    build_periodic_batch_output_slices(table.batches(), plan, output_schema, node_id, budget)
+}
+
+/// Evaluates periodic canonical-order batch rolling queries over raw
+/// `RecordBatch` slices (including freshly canonicalized batches).
+pub(in crate::operator::rolling) fn build_periodic_batch_output_slices(
+    input_batches: &[RecordBatch],
     plan: &RollingKernelPlan,
     output_schema: &SchemaRef,
     node_id: &str,
@@ -2614,19 +2705,20 @@ pub(in crate::operator::rolling) fn build_periodic_batch_output(
         return Ok(None);
     };
     let workers = runtime_workers();
-    let Some((batches, width, exact_flags)) = prepare_periodic_batches(table, plan, workers, &ops)
+    let Some((batches, width, exact_flags)) =
+        prepare_periodic_batches(input_batches, plan, workers, &ops)
     else {
         return Ok(None);
     };
     let ctx = ExecCtx {
         batches: &batches,
         width,
-        output_schema,
         node_id,
         workers,
     };
     if let [single] = ops.as_slice() {
-        return execute_periodic_op(&ctx, *single, exact_flags[0]).map(Some);
+        let arrays = execute_periodic_op_arrays(&ctx, *single, exact_flags[0])?;
+        return attach_single_column(&batches, arrays, output_schema, node_id).map(Some);
     }
-    execute_multi_periodic_ops(&ctx, &ops, &exact_flags).map(Some)
+    execute_multi_periodic_ops(&ctx, output_schema, &ops, &exact_flags).map(Some)
 }

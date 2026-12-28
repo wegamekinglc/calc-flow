@@ -1,6 +1,14 @@
 //! Safe bounded multi-threading helpers for dense `NativeArray` kernels.
 
+use std::sync::OnceLock;
+
 const MAX_ARRAY_LANES: usize = 8;
+static AVAILABLE_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+fn cached_available_parallelism() -> usize {
+    *AVAILABLE_PARALLELISM
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
 
 /// Returns the worker lane count for a dense array operation of `len` elements.
 ///
@@ -15,8 +23,9 @@ pub(crate) fn array_lanes(len: usize, min_parallel_len: usize) -> usize {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|&count| count >= 1);
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    requested.unwrap_or(available).clamp(1, MAX_ARRAY_LANES)
+    requested
+        .unwrap_or_else(cached_available_parallelism)
+        .clamp(1, MAX_ARRAY_LANES)
 }
 
 /// Processes disjoint mutable slices of `output` across up to `lanes` threads.

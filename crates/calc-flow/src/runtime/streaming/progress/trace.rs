@@ -252,6 +252,26 @@ enum TraceMode {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveDrainCommitStats {
+    pub(crate) inbox_fences: u64,
+    pub(crate) selected_items: u64,
+    pub(crate) due_timers: u64,
+    pub(crate) gate_transitions: u64,
+    pub(crate) commit_settlements: u64,
+    pub(crate) post_end_tail_settlements: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveDrainFailureStats {
+    pub(crate) inbox_fences: u64,
+    pub(crate) selected_items: u64,
+    pub(crate) due_timers: u64,
+    pub(crate) gate_transitions: u64,
+    pub(crate) transaction_error_settlements: u64,
+    pub(crate) fatal_settlements: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TraceController {
     completed: ProgressExecutionTrace,
@@ -374,6 +394,76 @@ impl TraceController {
         Ok(())
     }
 
+    pub(crate) const fn is_live(&self) -> bool {
+        matches!(self.mode, TraceMode::Live)
+    }
+
+    pub(crate) const fn has_live_room(&self, records: u64) -> bool {
+        self.is_live()
+            && self.next_record.checked_add(records).is_some()
+            && self.next_position.checked_add(records).is_some()
+    }
+
+    fn ensure_live_room(&self, records: u64) -> Result<()> {
+        debug_assert!(self.is_live());
+        if self.next_record.checked_add(records).is_none()
+            || self.next_position.checked_add(records).is_none()
+        {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "runtime.progress.counters.trace_record".into(),
+                message: "trace record coordinate exhausted".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_live_admission(&mut self, accepted: bool) -> Result<()> {
+        self.ensure_live_room(1)?;
+        self.next_record += 1;
+        self.next_position += 1;
+        self.counters.trace_records = self.counters.trace_records.saturating_add(1);
+        self.counters.admission_attempts = self.counters.admission_attempts.saturating_add(1);
+        if accepted {
+            self.counters.accepted_envelopes = self.counters.accepted_envelopes.saturating_add(1);
+        } else {
+            self.counters.immediate_rejections =
+                self.counters.immediate_rejections.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_live_drain_commit(&mut self, stats: LiveDrainCommitStats) -> Result<()> {
+        let terminal_records = u64::from(stats.gate_transitions > 0);
+        let total_records = 1_u64
+            .checked_add(terminal_records)
+            .and_then(|count| count.checked_add(stats.commit_settlements))
+            .and_then(|count| count.checked_add(stats.post_end_tail_settlements))
+            .ok_or_else(|| CalcFlowError::InvalidArgument {
+                field: "runtime.progress.counters.trace_record".into(),
+                message: "trace record coordinate exhausted".into(),
+            })?;
+        self.ensure_live_room(total_records)?;
+        self.next_record += total_records;
+        self.next_position += total_records;
+        apply_live_drain_commit_counters(&mut self.counters, stats, total_records);
+        Ok(())
+    }
+
+    pub(crate) fn record_live_failed_drain(&mut self, stats: LiveDrainFailureStats) -> Result<()> {
+        let total_records = 2_u64
+            .checked_add(stats.transaction_error_settlements)
+            .and_then(|count| count.checked_add(stats.fatal_settlements))
+            .ok_or_else(|| CalcFlowError::InvalidArgument {
+                field: "runtime.progress.counters.trace_record".into(),
+                message: "trace record coordinate exhausted".into(),
+            })?;
+        self.ensure_live_room(total_records)?;
+        self.next_record += total_records;
+        self.next_position += total_records;
+        apply_live_drain_failure_counters(&mut self.counters, stats, total_records);
+        Ok(())
+    }
+
     pub(crate) fn use_live_mode(&mut self) -> Result<()> {
         if matches!(self.mode, TraceMode::Replay { .. }) {
             return Err(CalcFlowError::InvalidArgument {
@@ -443,6 +533,74 @@ impl TraceController {
             next_position,
         })
     }
+}
+
+fn apply_live_drain_commit_counters(
+    counters: &mut super::status::ProgressCounters,
+    stats: LiveDrainCommitStats,
+    total_records: u64,
+) {
+    counters.trace_records = counters.trace_records.saturating_add(total_records);
+    counters.drain_epochs = counters.drain_epochs.saturating_add(1);
+    counters.inbox_fences = counters.inbox_fences.saturating_add(stats.inbox_fences);
+    counters.due_timers = counters.due_timers.saturating_add(stats.due_timers);
+    counters.maximum_inbox_fences_per_drain = counters
+        .maximum_inbox_fences_per_drain
+        .max(stats.inbox_fences);
+    counters.maximum_selected_items_per_drain = counters
+        .maximum_selected_items_per_drain
+        .max(stats.selected_items);
+    counters.maximum_due_timers_per_drain =
+        counters.maximum_due_timers_per_drain.max(stats.due_timers);
+    if stats.gate_transitions > 0 {
+        counters.terminal_transitions = counters.terminal_transitions.saturating_add(1);
+        counters.gate_transitions = counters
+            .gate_transitions
+            .saturating_add(stats.gate_transitions);
+    }
+    let settlements = stats
+        .commit_settlements
+        .saturating_add(stats.post_end_tail_settlements);
+    counters.settlement_attempts = counters.settlement_attempts.saturating_add(settlements);
+    counters.commit_success_settlements = counters
+        .commit_success_settlements
+        .saturating_add(stats.commit_settlements);
+    counters.post_end_tail_settlements = counters
+        .post_end_tail_settlements
+        .saturating_add(stats.post_end_tail_settlements);
+}
+
+fn apply_live_drain_failure_counters(
+    counters: &mut super::status::ProgressCounters,
+    stats: LiveDrainFailureStats,
+    total_records: u64,
+) {
+    counters.trace_records = counters.trace_records.saturating_add(total_records);
+    counters.drain_epochs = counters.drain_epochs.saturating_add(1);
+    counters.inbox_fences = counters.inbox_fences.saturating_add(stats.inbox_fences);
+    counters.due_timers = counters.due_timers.saturating_add(stats.due_timers);
+    counters.maximum_inbox_fences_per_drain = counters
+        .maximum_inbox_fences_per_drain
+        .max(stats.inbox_fences);
+    counters.maximum_selected_items_per_drain = counters
+        .maximum_selected_items_per_drain
+        .max(stats.selected_items);
+    counters.maximum_due_timers_per_drain =
+        counters.maximum_due_timers_per_drain.max(stats.due_timers);
+    counters.terminal_transitions = counters.terminal_transitions.saturating_add(1);
+    counters.gate_transitions = counters
+        .gate_transitions
+        .saturating_add(stats.gate_transitions);
+    let settlements = stats
+        .transaction_error_settlements
+        .saturating_add(stats.fatal_settlements);
+    counters.settlement_attempts = counters.settlement_attempts.saturating_add(settlements);
+    counters.transaction_error_settlements = counters
+        .transaction_error_settlements
+        .saturating_add(stats.transaction_error_settlements);
+    counters.fatal_settlements = counters
+        .fatal_settlements
+        .saturating_add(stats.fatal_settlements);
 }
 
 #[derive(Clone, Debug)]

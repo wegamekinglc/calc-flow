@@ -227,6 +227,16 @@ pub(crate) enum CompiledStreamOperator {
             >,
         >,
     ),
+    SyncUnion(
+        Box<crate::operator::sync_operator::SyncNode<crate::operator::union::SyncUnionOperator>>,
+    ),
+    SyncCrossSection(
+        Box<
+            crate::operator::sync_operator::SyncNode<
+                crate::operator::cross_section::sync::SyncCrossSectionOperator,
+            >,
+        >,
+    ),
     Sql(crate::SqlOperator),
     SnapshotSql(crate::SnapshotSqlOperator),
     BoundedOrder(crate::BoundedOrderOperator),
@@ -490,6 +500,8 @@ impl CompiledStreamOperator {
             | Self::Expression(_)
             | Self::SyncExpression(_)
             | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_)
             | Self::Sql(_)
             | Self::SnapshotSql(_)
             | Self::BoundedOrder(_)
@@ -519,7 +531,11 @@ impl CompiledStreamOperator {
             }
             Self::NativeSequence(operator) => operator.on_ingress_progress(ingress, context).await,
             Self::Expression(operator) => operator.on_ingress_progress(ingress, context).await,
-            Self::SyncArraySequence(_) | Self::SyncExpression(_) | Self::SyncRolling(_) => Ok(()),
+            Self::SyncArraySequence(_)
+            | Self::SyncExpression(_)
+            | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_) => Ok(()),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.on_ingress_progress(ingress, context).await,
             Self::SnapshotSql(operator) => operator.on_ingress_progress(ingress, context).await,
@@ -624,6 +640,12 @@ impl CompiledStreamOperator {
             Self::SyncRolling(node) => {
                 crate::operator::sync_operator::SyncStreamOperator::reset(node.operator_mut())
             }
+            Self::SyncUnion(node) => {
+                crate::operator::sync_operator::SyncStreamOperator::reset(node.operator_mut())
+            }
+            Self::SyncCrossSection(node) => {
+                crate::operator::sync_operator::SyncStreamOperator::reset(node.operator_mut())
+            }
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.reset(),
             Self::SnapshotSql(operator) => operator.reset(),
@@ -646,9 +668,11 @@ impl CompiledStreamOperator {
             Self::External(operator) => operator.prepare_checkpoint_async(context).await,
             Self::NativeSequence(operator) => operator.prepare_checkpoint_async(context).await,
             Self::Expression(operator) => operator.prepare_checkpoint_async(context).await,
-            Self::SyncArraySequence(_) | Self::SyncExpression(_) | Self::SyncRolling(_) => {
-                context.check_cancelled()
-            }
+            Self::SyncArraySequence(_)
+            | Self::SyncExpression(_)
+            | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_) => context.check_cancelled(),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.prepare_checkpoint_async(context).await,
             Self::SnapshotSql(operator) => operator.prepare_checkpoint_async(context).await,
@@ -721,6 +745,18 @@ impl CompiledStreamOperator {
                     epoch,
                 )
             }
+            Self::SyncUnion(node) => {
+                crate::operator::sync_operator::SyncStreamOperator::checkpoint(
+                    node.operator_mut(),
+                    epoch,
+                )
+            }
+            Self::SyncCrossSection(node) => {
+                crate::operator::sync_operator::SyncStreamOperator::checkpoint(
+                    node.operator_mut(),
+                    epoch,
+                )
+            }
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.checkpoint(epoch),
             Self::SnapshotSql(operator) => operator.checkpoint(epoch),
@@ -760,6 +796,16 @@ impl CompiledStreamOperator {
                 node.operator_mut(),
                 snapshot,
             ),
+            Self::SyncUnion(node) => crate::operator::sync_operator::SyncStreamOperator::restore(
+                node.operator_mut(),
+                snapshot,
+            ),
+            Self::SyncCrossSection(node) => {
+                crate::operator::sync_operator::SyncStreamOperator::restore(
+                    node.operator_mut(),
+                    snapshot,
+                )
+            }
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.restore(snapshot),
             Self::SnapshotSql(operator) => operator.restore(snapshot),
@@ -839,9 +885,11 @@ impl CompiledStreamOperator {
             Self::NativeSequence(operator) => {
                 operator.process_data(ingress, batch, context, output).await
             }
-            Self::SyncArraySequence(_) | Self::SyncExpression(_) | Self::SyncRolling(_) => {
-                Err(sync_adapter_error())
-            }
+            Self::SyncArraySequence(_)
+            | Self::SyncExpression(_)
+            | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_) => Err(sync_adapter_error()),
             Self::Expression(operator) => {
                 operator.process_data(ingress, batch, context, output).await
             }
@@ -883,9 +931,11 @@ impl CompiledStreamOperator {
                 operator.on_watermark(watermark, context, output).await
             }
             Self::Expression(operator) => operator.on_watermark(watermark, context, output).await,
-            Self::SyncArraySequence(_) | Self::SyncExpression(_) | Self::SyncRolling(_) => {
-                Err(sync_adapter_error())
-            }
+            Self::SyncArraySequence(_)
+            | Self::SyncExpression(_)
+            | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_) => Err(sync_adapter_error()),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.on_watermark(watermark, context, output).await,
             Self::SnapshotSql(operator) => operator.on_watermark(watermark, context, output).await,
@@ -910,9 +960,11 @@ impl CompiledStreamOperator {
             Self::External(operator) => operator.on_end(context, output).await,
             Self::NativeSequence(operator) => operator.on_end(context, output).await,
             Self::Expression(operator) => operator.on_end(context, output).await,
-            Self::SyncArraySequence(_) | Self::SyncExpression(_) | Self::SyncRolling(_) => {
-                Err(sync_adapter_error())
-            }
+            Self::SyncArraySequence(_)
+            | Self::SyncExpression(_)
+            | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_) => Err(sync_adapter_error()),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             Self::Sql(operator) => operator.on_end(context, output).await,
             Self::SnapshotSql(operator) => operator.on_end(context, output).await,
@@ -945,6 +997,8 @@ impl CompiledStreamOperator {
             | Self::Window(_)
             | Self::Rolling(_)
             | Self::SyncRolling(_)
+            | Self::SyncUnion(_)
+            | Self::SyncCrossSection(_)
             | Self::CrossSection(_) => false,
         }
     }

@@ -356,18 +356,58 @@ fn apply_i32_op(op: IntArith, a: i32, b: i32) -> Option<i32> {
     }
 }
 
+#[inline]
+fn apply_i32_overflowing(op: IntArith, a: i32, b: i32) -> (i32, bool) {
+    match op {
+        IntArith::Add => a.overflowing_add(b),
+        IntArith::Sub => a.overflowing_sub(b),
+        IntArith::Mul => a.overflowing_mul(b),
+    }
+}
+
+fn apply_bin_i32_nonnull(op: IntArith, dst: &mut [i32], rhs: &[i32]) -> Result<(), EvalFallback> {
+    let mut overflow = false;
+    for (d, &r) in dst.iter_mut().zip(rhs) {
+        let (val, ov) = apply_i32_overflowing(op, *d, r);
+        *d = val;
+        overflow |= ov;
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
 fn apply_bin_i32(
     op: IntArith,
     dst: &mut [i32],
     rhs: &[i32],
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
+    let Some(mask) = nulls else {
+        return apply_bin_i32_nonnull(op, dst, rhs);
+    };
     for (i, (d, &r)) in dst.iter_mut().zip(rhs).enumerate() {
-        if nulls.is_none_or(|m| m.is_valid(i)) {
+        if mask.is_valid(i) {
             *d = apply_i32_op(op, *d, r).ok_or(EvalFallback)?;
         }
     }
     Ok(())
+}
+
+fn apply_unary_i32_nonnull(is_abs: bool, dst: &mut [i32]) -> Result<(), EvalFallback> {
+    let mut overflow = false;
+    if is_abs {
+        for d in dst.iter_mut() {
+            let (val, ov) = d.overflowing_abs();
+            *d = val;
+            overflow |= ov;
+        }
+    } else {
+        for d in dst.iter_mut() {
+            let (val, ov) = d.overflowing_neg();
+            *d = val;
+            overflow |= ov;
+        }
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
 }
 
 fn apply_unary_i32(
@@ -375,8 +415,11 @@ fn apply_unary_i32(
     dst: &mut [i32],
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
+    let Some(mask) = nulls else {
+        return apply_unary_i32_nonnull(is_abs, dst);
+    };
     for (i, d) in dst.iter_mut().enumerate() {
-        if nulls.is_none_or(|m| m.is_valid(i)) {
+        if mask.is_valid(i) {
             let next = if is_abs {
                 d.checked_abs()
             } else {

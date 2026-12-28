@@ -70,7 +70,11 @@ mod state_decode_requirements;
 pub(crate) use recovery::{IndicatorRollingRecord, RollingIoReservation};
 
 use datafusion::{
-    arrow::datatypes::{DataType, Schema},
+    arrow::{
+        array::{Array, Float32Array, Float64Array},
+        datatypes::{DataType, Schema},
+        record_batch::RecordBatch,
+    },
     common::ScalarValue,
 };
 
@@ -352,6 +356,131 @@ pub(super) fn validate_row(
         group
             .validate_row(row)
             .map_err(|error| numeric_error(error, node, coordinate))?;
+    }
+    Ok(())
+}
+
+enum FloatCol<'a> {
+    F64(&'a Float64Array),
+    F32(&'a Float32Array),
+}
+
+impl<'a> FloatCol<'a> {
+    fn from_column(array: &'a dyn Array) -> Result<Self> {
+        match array.data_type() {
+            DataType::Float64 => array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .map(Self::F64)
+                .ok_or_else(|| internal_error("expected Float64 indicator input")),
+            DataType::Float32 => array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .map(Self::F32)
+                .ok_or_else(|| internal_error("expected Float32 indicator input")),
+            other => Err(internal_error(format!(
+                "unexpected indicator input data type {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::F64(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::F32(arr) => arr.is_valid(row).then(|| f64::from(arr.value(row))),
+        }
+    }
+}
+
+enum BatchValidator<'a> {
+    Rsi {
+        values: FloatCol<'a>,
+        field: &'a str,
+    },
+    Atr {
+        high: FloatCol<'a>,
+        low: FloatCol<'a>,
+        close: FloatCol<'a>,
+        fields: [&'a str; 3],
+    },
+}
+
+impl<'a> BatchValidator<'a> {
+    fn from_group(group: &'a Group, batch: &'a RecordBatch) -> Result<Option<Self>> {
+        match group {
+            Group::Macd(_) => Ok(None),
+            Group::Rsi { input, field, .. } => Ok(Some(Self::Rsi {
+                values: FloatCol::from_column(batch.column(*input).as_ref())?,
+                field,
+            })),
+            Group::Atr { inputs, fields, .. } => Ok(Some(Self::Atr {
+                high: FloatCol::from_column(batch.column(inputs[0]).as_ref())?,
+                low: FloatCol::from_column(batch.column(inputs[1]).as_ref())?,
+                close: FloatCol::from_column(batch.column(inputs[2]).as_ref())?,
+                fields: fields.each_ref().map(String::as_str),
+            })),
+        }
+    }
+
+    fn validate_row(&self, row: usize) -> Result<()> {
+        use crate::array::indicators::{validate_atr_samples, validate_rsi_sample};
+        match self {
+            Self::Rsi { values, field } => {
+                validate_rsi_sample(values.get(row), field)?;
+            }
+            Self::Atr {
+                high,
+                low,
+                close,
+                fields,
+            } => {
+                validate_atr_samples([high.get(row), low.get(row), close.get(row)], *fields)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_single_batch_input_order(
+    groups: &[Group],
+    batch: &RecordBatch,
+    row_offset: usize,
+    node: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let validators: Vec<BatchValidator<'_>> = groups
+        .iter()
+        .filter_map(|group| BatchValidator::from_group(group, batch).transpose())
+        .collect::<Result<_>>()?;
+    for row in 0..batch.num_rows() {
+        if row.is_multiple_of(4_096) {
+            check()?;
+        }
+        for validator in &validators {
+            validator
+                .validate_row(row)
+                .map_err(|err| numeric_error(err, node, Coordinate::InputRow(row_offset + row)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates RSI/ATR domain constraints directly over Arrow float columns in
+/// original input order, preserving `Coordinate::InputRow(row)` diagnostics.
+pub(super) fn validate_batches_input_order(
+    groups: &[Group],
+    batches: &[RecordBatch],
+    node: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    if groups.iter().all(|g| matches!(g, Group::Macd(_))) {
+        return Ok(());
+    }
+    let mut row_offset = 0usize;
+    for batch in batches {
+        validate_single_batch_input_order(groups, batch, row_offset, node, check)?;
+        row_offset += batch.num_rows();
     }
     Ok(())
 }

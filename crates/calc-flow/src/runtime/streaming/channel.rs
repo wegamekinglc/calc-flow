@@ -28,10 +28,23 @@ use tokio::sync::Notify;
 
 use super::{
     StreamMessage,
-    edge_queue::{Dequeue, EdgeQueueCore},
+    edge_queue::{DequeueOutcome, EdgeQueueCore},
     metrics::{MetricsRecorder, MetricsTimer},
 };
 use crate::{CalcFlowError, EdgeBudget, Result, batch::checked_accumulate};
+
+/// Outcome of a non-blocking send attempt on a bounded edge channel.
+pub(crate) enum TrySendOutcome {
+    Sent,
+    Full(StreamMessage),
+}
+
+/// Outcome of a non-blocking receive attempt on a bounded edge channel.
+pub(crate) enum TryRecvOutcome {
+    Message(StreamMessage),
+    Empty,
+    Closed,
+}
 
 /// The logical queue charge of one edge message (spec S10.2).
 ///
@@ -325,13 +338,48 @@ impl EdgeSender {
             .await
     }
 
+    pub(crate) fn try_send_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+    ) -> Result<TrySendOutcome> {
+        self.shared.validate_cost(&cost)?;
+        let mut slot = Some(message);
+        let outcome = self
+            .shared
+            .try_enqueue_inner(&mut slot, cost, &mut None, &mut None, false, false)?;
+        if outcome.admitted {
+            #[cfg(test)]
+            fusion_observer::record(&self.shared.edge, fusion_observer::Event::Enqueue);
+            if outcome.wake_consumer {
+                self.shared.message_available.notify_one();
+            }
+            return Ok(TrySendOutcome::Sent);
+        }
+        Ok(TrySendOutcome::Full(
+            slot.expect("unadmitted non-blocking send keeps its message"),
+        ))
+    }
+
     pub(crate) async fn send_observed_with_cost(
         &mut self,
         message: StreamMessage,
         cost: EnvelopeCost,
         observation: Option<&crate::operator::rolling_metrics::RollingMetricsRecorder>,
     ) -> Result<()> {
-        self.shared.validate_cost(&cost)?;
+        let message = match self.try_send_with_cost(message, cost)? {
+            TrySendOutcome::Sent => return Ok(()),
+            TrySendOutcome::Full(message) => message,
+        };
+        self.send_slow_with_cost(message, cost, observation).await
+    }
+
+    async fn send_slow_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+        observation: Option<&crate::operator::rolling_metrics::RollingMetricsRecorder>,
+    ) -> Result<()> {
         let mut message = Some(message);
         let notified = self.shared.capacity_available.notified();
         tokio::pin!(notified);
@@ -339,15 +387,20 @@ impl EdgeSender {
         let mut metrics_blocked_since: Option<MetricsTimer> = None;
         loop {
             notified.as_mut().enable();
-            if self.shared.try_enqueue(
+            let outcome = self.shared.try_enqueue_inner(
                 &mut message,
                 cost,
                 &mut blocked_since,
                 &mut metrics_blocked_since,
-            )? {
+                true,
+                true,
+            )?;
+            if outcome.admitted {
                 #[cfg(test)]
                 fusion_observer::record(&self.shared.edge, fusion_observer::Event::Enqueue);
-                self.shared.message_available.notify_one();
+                if outcome.wake_consumer {
+                    self.shared.message_available.notify_one();
+                }
                 return Ok(());
             }
             {
@@ -356,7 +409,6 @@ impl EdgeSender {
                 });
                 notified.as_mut().await;
             }
-            self.shared.capacity_available.notify_waiters();
             notified.set(self.shared.capacity_available.notified());
         }
     }
@@ -396,19 +448,51 @@ impl EdgeReceiver {
     /// underflows, which is unreachable by construction: every dequeue
     /// releases exactly the cost reserved at enqueue.
     pub async fn recv(&mut self) -> Result<Option<StreamMessage>> {
+        match self.try_recv_nonblocking()? {
+            TryRecvOutcome::Message(message) => return Ok(Some(message)),
+            TryRecvOutcome::Closed => return Ok(None),
+            TryRecvOutcome::Empty => {}
+        }
+        self.recv_slow().await
+    }
+
+    pub(crate) fn try_recv_nonblocking(&mut self) -> Result<TryRecvOutcome> {
+        match self.shared.try_dequeue_inner(false)? {
+            DequeueOutcome::Message {
+                message,
+                wake_producer,
+            } => {
+                #[cfg(test)]
+                fusion_observer::record(&self.shared.edge, fusion_observer::Event::Dequeue);
+                if wake_producer {
+                    self.shared.capacity_available.notify_one();
+                }
+                Ok(TryRecvOutcome::Message(message))
+            }
+            DequeueOutcome::Empty => Ok(TryRecvOutcome::Empty),
+            DequeueOutcome::Closed => Ok(TryRecvOutcome::Closed),
+        }
+    }
+
+    async fn recv_slow(&mut self) -> Result<Option<StreamMessage>> {
         let notified = self.shared.message_available.notified();
         tokio::pin!(notified);
         loop {
             notified.as_mut().enable();
-            match self.shared.try_dequeue()? {
-                Dequeue::Message(message) => {
+            match self.shared.try_dequeue_inner(true)? {
+                DequeueOutcome::Message {
+                    message,
+                    wake_producer,
+                } => {
                     #[cfg(test)]
                     fusion_observer::record(&self.shared.edge, fusion_observer::Event::Dequeue);
-                    self.shared.capacity_available.notify_one();
+                    if wake_producer {
+                        self.shared.capacity_available.notify_one();
+                    }
                     return Ok(Some(message));
                 }
-                Dequeue::Closed => return Ok(None),
-                Dequeue::Empty => {}
+                DequeueOutcome::Closed => return Ok(None),
+                DequeueOutcome::Empty => {}
             }
             notified.as_mut().await;
             notified.set(self.shared.message_available.notified());
@@ -821,5 +905,62 @@ mod tests {
         assert_eq!(receiver.metrics().queue_depth, 0);
         assert_eq!(receiver.metrics().charged_bytes, 0);
         assert!(reference.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn try_send_full_preserves_s10_wait_metrics_and_async_wakeup_never_loses_messages() {
+        let (mut sender, mut receiver) =
+            edge_channel("fastpath", EdgeBudget::new(2, 1024).unwrap()).unwrap();
+        let cost = EnvelopeCost::new(1, 0, 0);
+        assert!(matches!(
+            sender
+                .try_send_with_cost(StreamMessage::idle(), cost)
+                .unwrap(),
+            TrySendOutcome::Sent
+        ));
+        assert!(matches!(
+            sender
+                .try_send_with_cost(StreamMessage::idle(), cost)
+                .unwrap(),
+            TrySendOutcome::Sent
+        ));
+        let returned = sender
+            .try_send_with_cost(StreamMessage::idle(), cost)
+            .unwrap();
+        assert!(matches!(returned, TrySendOutcome::Full(_)));
+        assert_eq!(receiver.metrics().blocked_sends, 0);
+        assert_eq!(receiver.metrics().blocked_duration, Duration::ZERO);
+
+        assert!(matches!(
+            receiver.try_recv_nonblocking().unwrap(),
+            TryRecvOutcome::Message(_)
+        ));
+        assert!(matches!(
+            receiver.try_recv_nonblocking().unwrap(),
+            TryRecvOutcome::Message(_)
+        ));
+        assert!(matches!(
+            receiver.try_recv_nonblocking().unwrap(),
+            TryRecvOutcome::Empty
+        ));
+
+        // Stress concurrent async send/recv across tight capacity to confirm no lost wakeups.
+        let producer = tokio::spawn(async move {
+            for index in 0..200_i64 {
+                sender
+                    .send(StreamMessage::watermark(EventTime::from_micros(index)))
+                    .await
+                    .unwrap();
+            }
+        });
+        for expected in 0..200_i64 {
+            let message = receiver.recv().await.unwrap().unwrap();
+            assert_eq!(
+                message.as_watermark(),
+                Some(EventTime::from_micros(expected))
+            );
+        }
+        producer.await.unwrap();
+        assert!(receiver.recv().await.unwrap().is_none());
     }
 }

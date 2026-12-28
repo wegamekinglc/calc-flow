@@ -55,7 +55,8 @@ use crate::{
     },
 };
 
-mod batch_periodic;
+mod batch_entity_parallel;
+pub(in crate::operator::rolling) mod batch_periodic;
 #[cfg(test)]
 mod batch_periodic_tests;
 mod cumulative;
@@ -491,11 +492,65 @@ enum CanonicalOrder {
     Proven(Option<OrderBounds>),
 }
 
-/// Non-null microsecond time, Utf8 entity, and 64-bit integer sequence columns,
-/// compared in place in the same order as their Arrow row encoding.
+/// Non-null single-column entity array compared and routed without row encoding.
+#[derive(Clone, Copy)]
+pub(super) enum DirectEntities<'a> {
+    Utf8(&'a StringArray),
+    Signed(&'a [i64]),
+    Unsigned(&'a [u64]),
+}
+
+impl<'a> DirectEntities<'a> {
+    pub(super) fn from_array(array: &'a dyn Array) -> Option<Self> {
+        if array.null_count() != 0 {
+            return None;
+        }
+        match array.data_type() {
+            DataType::Utf8 => array.as_string_opt::<i32>().map(Self::Utf8),
+            DataType::Int64 => array
+                .as_primitive_opt::<Int64Type>()
+                .map(|a| Self::Signed(a.values())),
+            DataType::UInt64 => array
+                .as_primitive_opt::<UInt64Type>()
+                .map(|a| Self::Unsigned(a.values())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Utf8(arr) => arr.len(),
+            Self::Signed(vals) => vals.len(),
+            Self::Unsigned(vals) => vals.len(),
+        }
+    }
+
+    pub(super) fn compare(self, left: usize, right: usize) -> Ordering {
+        match self {
+            Self::Utf8(arr) => arr.value(left).as_bytes().cmp(arr.value(right).as_bytes()),
+            Self::Signed(vals) => vals[left].cmp(&vals[right]),
+            Self::Unsigned(vals) => vals[left].cmp(&vals[right]),
+        }
+    }
+
+    pub(super) fn compare_with(self, left: usize, other: Self, right: usize) -> Ordering {
+        match (self, other) {
+            (Self::Utf8(a), Self::Utf8(b)) => {
+                a.value(left).as_bytes().cmp(b.value(right).as_bytes())
+            }
+            (Self::Signed(a), Self::Signed(b)) => a[left].cmp(&b[right]),
+            (Self::Unsigned(a), Self::Unsigned(b)) => a[left].cmp(&b[right]),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+/// Non-null microsecond time, Utf8/Int64/UInt64 entity, and 64-bit integer
+/// sequence columns, compared in place in the same order as their Arrow row
+/// encoding.
 struct DirectOrderColumns<'a> {
     times: &'a [i64],
-    entities: &'a StringArray,
+    entities: DirectEntities<'a>,
     sequences: DirectSequences<'a>,
 }
 
@@ -515,55 +570,13 @@ impl DirectSequences<'_> {
 
 impl<'a> DirectOrderColumns<'a> {
     fn new(plan: &RollingKernelPlan, input: &'a RecordBatch) -> Option<Self> {
-        // A repeated column cannot break a tie left by its first occurrence.
-        // Only the comparison view changes; encoded boundaries keep the plan.
-        let mut columns = plan
-            .order_columns
-            .iter()
-            .enumerate()
-            .filter_map(|(position, &index)| {
-                (!plan.order_columns[..position].contains(&index)).then_some(index)
-            });
-        let (Some(time), Some(entity), Some(sequence), None) = (
-            columns.next(),
-            columns.next(),
-            columns.next(),
-            columns.next(),
-        ) else {
-            return None;
-        };
-        if time != plan.event_time_index
-            || plan.partition_columns != [entity]
-            || !plan.sequence_columns.contains(&sequence)
-            || plan
-                .sequence_columns
-                .iter()
-                .any(|index| ![time, entity, sequence].contains(index))
-        {
-            return None;
-        }
+        let (time, entity, sequence) = direct_order_indices(plan)?;
         let times = input
             .column(time)
-            .as_primitive_opt::<TimestampMicrosecondType>()?;
-        let entities = input.column(entity).as_string_opt::<i32>()?;
-        let sequences = input.column(sequence);
-        if [
-            times.null_count(),
-            entities.null_count(),
-            sequences.null_count(),
-        ] != [0; 3]
-        {
-            return None;
-        }
-        let sequences = match sequences.data_type() {
-            DataType::Int64 => {
-                DirectSequences::Signed(sequences.as_primitive_opt::<Int64Type>()?.values())
-            }
-            DataType::UInt64 => {
-                DirectSequences::Unsigned(sequences.as_primitive_opt::<UInt64Type>()?.values())
-            }
-            _ => return None,
-        };
+            .as_primitive_opt::<TimestampMicrosecondType>()
+            .filter(|col| col.null_count() == 0)?;
+        let entities = DirectEntities::from_array(input.column(entity).as_ref())?;
+        let sequences = direct_sequences_from_array(input.column(sequence).as_ref())?;
         Some(Self {
             times: times.values(),
             entities,
@@ -576,11 +589,51 @@ impl<'a> DirectOrderColumns<'a> {
         DIRECT_ORDER_COMPARISONS.set(DIRECT_ORDER_COMPARISONS.get() + 1);
         self.times[left]
             .cmp(&self.times[right])
-            .then_with(|| {
-                let left = self.entities.value(left).as_bytes();
-                left.cmp(self.entities.value(right).as_bytes())
-            })
+            .then_with(|| self.entities.compare(left, right))
             .then_with(|| self.sequences.compare(left, right))
+    }
+}
+
+fn direct_order_indices(plan: &RollingKernelPlan) -> Option<(usize, usize, usize)> {
+    // A repeated column cannot break a tie left by its first occurrence.
+    // Only the comparison view changes; encoded boundaries keep the plan.
+    let mut columns = plan
+        .order_columns
+        .iter()
+        .enumerate()
+        .filter_map(|(position, &index)| {
+            (!plan.order_columns[..position].contains(&index)).then_some(index)
+        });
+    let (Some(time), Some(entity), Some(sequence), None) = (
+        columns.next(),
+        columns.next(),
+        columns.next(),
+        columns.next(),
+    ) else {
+        return None;
+    };
+    let valid = time == plan.event_time_index
+        && plan.partition_columns == [entity]
+        && plan.sequence_columns.contains(&sequence)
+        && plan
+            .sequence_columns
+            .iter()
+            .all(|index| [time, entity, sequence].contains(index));
+    valid.then_some((time, entity, sequence))
+}
+
+fn direct_sequences_from_array(array: &dyn Array) -> Option<DirectSequences<'_>> {
+    if array.null_count() != 0 {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Int64 => array
+            .as_primitive_opt::<Int64Type>()
+            .map(|col| DirectSequences::Signed(col.values())),
+        DataType::UInt64 => array
+            .as_primitive_opt::<UInt64Type>()
+            .map(|col| DirectSequences::Unsigned(col.values())),
+        _ => None,
     }
 }
 
@@ -1148,6 +1201,50 @@ impl RollingKernelPlan {
 
     /// Executes one already-final, canonical-order candidate batch.
     ///
+    pub(super) fn order_columns(&self) -> &[usize] {
+        &self.order_columns
+    }
+
+    pub(super) fn validate_required_values_batch(
+        &self,
+        input: &RecordBatch,
+        node_id: &str,
+    ) -> Result<()> {
+        self.validate_required_values(input, node_id)
+    }
+
+    pub(super) fn check_canonical_order(&self, input: &RecordBatch, node_id: &str) -> Result<bool> {
+        let CanonicalOrder::Proven(_) = self.canonical_order_bounds(input, None, node_id)? else {
+            return Ok(false);
+        };
+        Ok(true)
+    }
+
+    /// Executes a typed batch whose rows are already validated and strictly
+    /// ordered in canonical order.
+    pub(super) fn open_and_fill_canonical(
+        &self,
+        input: &RecordBatch,
+        node_id: &str,
+        options: &BatchFillOptions<'_>,
+    ) -> Result<RollingKernelExecution> {
+        let state = RollingKernelState::default();
+        let resolved = self.resolve_batch_entities(&state, input, node_id)?;
+        let stream = PreparedStreamState {
+            state: resolved.state,
+            entity_ids: resolved.entity_ids,
+            entity_rows: resolved.entity_rows,
+            last_identity: None,
+            metrics: RollingKernelMetrics {
+                entity_encode_ns: resolved.elapsed_ns,
+                input_rows: input.num_rows(),
+                output_rows: input.num_rows(),
+                ..RollingKernelMetrics::default()
+            },
+        };
+        self.fill_typed_with_options(input, stream, node_id, None, options)
+    }
+
     /// `Ok(None)` means ordering was not proven and the caller must use the
     /// general sort-capable path. Semantic or Arrow validation failures remain
     /// errors and never silently fall back.
@@ -1538,11 +1635,12 @@ impl RollingKernelPlan {
         let Some(columns) = DirectOrderColumns::new(self, input) else {
             return self.encoded_order_scan(input, node_id);
         };
-        let violation = if proves_periodic_order(columns.times, columns.entities) {
-            None
-        } else {
-            (1..input.num_rows())
-                .find_map(|row| self.order_violation(columns.compare(row - 1, row), row))
+        let violation = match columns.entities {
+            DirectEntities::Utf8(entities) if proves_periodic_order(columns.times, entities) => {
+                None
+            }
+            _ => (1..input.num_rows())
+                .find_map(|row| self.order_violation(columns.compare(row - 1, row), row)),
         };
         let bounds = input
             .num_rows()
@@ -1574,9 +1672,166 @@ impl RollingKernelPlan {
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<RollingKernelExecution> {
+        let options = BatchFillOptions {
+            workers: batch_periodic::runtime_workers(),
+            indicator_ordered_errors: false,
+            cancel: None,
+        };
+        self.fill_typed_with_options(input, stream, node_id, observer, &options)
+    }
+
+    fn fill_typed_with_options(
+        &self,
+        input: &RecordBatch,
+        stream: PreparedStreamState,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+        options: &BatchFillOptions<'_>,
+    ) -> Result<RollingKernelExecution> {
         let mut fill = self.prepare_typed_fill(input, stream, node_id, observer)?;
         decay::prepare_inputs(self, &mut fill, input, None, node_id, observer)?;
+        if batch_entity_parallel::should_run_parallel(
+            options.workers,
+            fill.row_count,
+            fill.stream.state.states.len(),
+        ) {
+            return self.finish_typed_fill_parallel(fill, node_id, observer, options);
+        }
+        if options.indicator_ordered_errors || options.cancel.is_some() {
+            return self.finish_typed_fill_checked_serial(fill, node_id, observer, options);
+        }
         self.finish_typed_fill(fill, node_id, observer)
+    }
+
+    fn finish_typed_fill_parallel(
+        &self,
+        fill: PreparedTypedFill,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+        options: &BatchFillOptions<'_>,
+    ) -> Result<RollingKernelExecution> {
+        let PreparedTypedFill {
+            columns: inputs,
+            event_times,
+            stream,
+            ..
+        } = fill;
+        let PreparedStreamState {
+            mut state,
+            entity_ids,
+            entity_rows,
+            last_identity,
+            mut metrics,
+        } = stream;
+        let row_inputs = TypedRowInputs {
+            columns: &inputs,
+            event_times: &event_times,
+            entity_ids: &entity_ids,
+        };
+        let par_opts = batch_entity_parallel::ParallelFillOptions {
+            workers: options.workers,
+            indicator_ordered_errors: options.indicator_ordered_errors,
+            cancel: options.cancel,
+        };
+        let out = batch_entity_parallel::fill_parallel(
+            self,
+            row_inputs,
+            &mut state.states,
+            node_id,
+            &par_opts,
+        )?;
+        if self.decay_pool.is_some() {
+            decay::record_work(&mut state.states, &entity_ids, &entity_rows, observer);
+        }
+        let state_bytes = state
+            .states
+            .iter()
+            .map(|entity| entity.estimated_bytes())
+            .sum();
+        if last_identity.is_some() {
+            state.last_identity = last_identity;
+        }
+        metrics.kernel_ns = out.kernel_ns;
+        metrics.output_build_ns = out.output_build_ns;
+        metrics.entities = state.states.len();
+        metrics.state_bytes = state_bytes;
+        Ok(RollingKernelExecution {
+            columns: out.columns,
+            entity_ids,
+            entity_rows,
+            metrics,
+            state,
+        })
+    }
+
+    fn finish_typed_fill_checked_serial(
+        &self,
+        fill: PreparedTypedFill,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+        options: &BatchFillOptions<'_>,
+    ) -> Result<RollingKernelExecution> {
+        let PreparedTypedFill {
+            columns: inputs,
+            event_times,
+            row_count,
+            stream,
+        } = fill;
+        let PreparedStreamState {
+            mut state,
+            entity_ids,
+            entity_rows,
+            last_identity,
+            mut metrics,
+        } = stream;
+        let row_inputs = TypedRowInputs {
+            columns: &inputs,
+            event_times: &event_times,
+            entity_ids: &entity_ids,
+        };
+        let mut builders = self
+            .outputs
+            .iter()
+            .map(|output| DerivedBuilder::new_with_inputs(*output, row_count, &inputs))
+            .collect::<Result<Vec<_>>>()?;
+        let kernel_start = Instant::now();
+        fill_checked_serial_rows(
+            self,
+            row_inputs,
+            &mut state.states,
+            &mut builders,
+            node_id,
+            options,
+        )?;
+        let kernel_ns = nanos(kernel_start.elapsed());
+        if self.decay_pool.is_some() {
+            decay::record_work(&mut state.states, &entity_ids, &entity_rows, observer);
+        }
+        let output_start = Instant::now();
+        let columns = builders
+            .into_iter()
+            .map(DerivedBuilder::finish)
+            .collect::<Result<Vec<_>>>()?;
+        let output_build_ns = nanos(output_start.elapsed());
+        let state_bytes = state
+            .states
+            .iter()
+            .map(|entity| entity.estimated_bytes())
+            .sum();
+        if last_identity.is_some() {
+            state.last_identity = last_identity;
+        }
+        metrics.kernel_ns = kernel_ns;
+        metrics.output_build_ns = output_build_ns;
+        metrics.entities = state.states.len();
+        metrics.state_bytes = state_bytes;
+        Ok(RollingKernelExecution {
+            columns,
+            entity_ids,
+            entity_rows,
+            metrics,
+            state,
+        })
     }
 
     fn prepare_typed_fill(
@@ -2209,6 +2464,75 @@ impl RollingKernelState {
         })
         .collect()
     }
+}
+
+pub(super) struct BatchFillOptions<'a> {
+    pub(super) workers: usize,
+    pub(super) indicator_ordered_errors: bool,
+    pub(super) cancel: Option<&'a (dyn Fn() -> Result<()> + Sync)>,
+}
+
+fn fill_checked_serial_rows(
+    plan: &RollingKernelPlan,
+    inputs: TypedRowInputs<'_>,
+    states: &mut [Arc<TypedEntityState>],
+    builders: &mut [DerivedBuilder],
+    node_id: &str,
+    options: &BatchFillOptions<'_>,
+) -> Result<()> {
+    numeric_rows::prepare_typed_entities(plan.shared_rows, states, inputs.entity_ids, None);
+    let has_decay = plan.decay_pool.is_some();
+    for (row_index, &entity_id) in inputs.entity_ids.iter().enumerate() {
+        if row_index.is_multiple_of(4_096)
+            && let Some(check) = options.cancel
+        {
+            check()?;
+        }
+        let entity = Arc::make_mut(&mut states[entity_id]);
+        entity.transition_count = entity
+            .transition_count
+            .checked_add(1)
+            .ok_or_else(|| operator_error(node_id, "rolling entity transition count overflowed"))?;
+        let update_res = update_typed_groups(
+            inputs.columns,
+            inputs.event_times.value(row_index),
+            entity,
+            row_index,
+            plan.nan_as_value,
+            node_id,
+        );
+        if let Err(err) = update_res {
+            return Err(if options.indicator_ordered_errors {
+                super::indicators::numeric_error(
+                    err,
+                    node_id,
+                    super::indicators::Coordinate::OrderedPosition(entity.transition_count - 1),
+                )
+            } else {
+                err
+            });
+        }
+        if has_decay {
+            append_typed_outputs::<true>(
+                &plan.outputs,
+                builders,
+                entity,
+                inputs.columns,
+                row_index,
+                node_id,
+            )?;
+        } else {
+            append_typed_outputs::<false>(
+                &plan.outputs,
+                builders,
+                entity,
+                inputs.columns,
+                row_index,
+                node_id,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -3260,18 +3584,51 @@ impl<K: Copy + Eq + std::hash::Hash> DenseRouter<K> {
     }
 }
 
-/// The single non-null Utf8 entity column routed without row encoding.
+/// The single non-null `Utf8`, `Int64`, or `UInt64` entity column routed without
+/// full-column row encoding.
 fn direct_entity_column<'a>(
     plan: &RollingKernelPlan,
     input: &'a RecordBatch,
-) -> Option<&'a StringArray> {
+) -> Option<DirectEntities<'a>> {
     let [entity] = *plan.partition_columns.as_slice() else {
         return None;
     };
-    input
-        .column(entity)
-        .as_string_opt::<i32>()
-        .filter(|entities| entities.null_count() == 0)
+    DirectEntities::from_array(input.column(entity).as_ref())
+}
+
+fn repeated_primitive_entity_ids<T: Copy + Eq + std::hash::Hash>(
+    values: &[T],
+    keep_cycle: bool,
+) -> Option<(Vec<T>, EntityRows, Vec<usize>)> {
+    if values.len() < 2 {
+        return None;
+    }
+    let max_period = values.len().min(REPEATED_UTF8_MAX_PERIOD);
+    let first = values[0];
+    let period = (1..max_period).find(|&idx| values[idx] == first)?;
+    if values[period..] != values[..values.len() - period] {
+        return None;
+    }
+    let (keys, mut rows, cycle) = dense_entity_ids(values[..period].iter().copied(), period);
+    if keys.len() != period {
+        return None;
+    }
+    let full_cycles = values.len() / period;
+    let tail = values.len() % period;
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.count = full_cycles + usize::from(index < tail);
+    }
+    if keep_cycle {
+        return Some((keys, rows, cycle));
+    }
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(values.len()).ok()?;
+    ids.extend_from_slice(&cycle);
+    while ids.len() < values.len() {
+        let copy = ids.len().min(values.len() - ids.len());
+        ids.extend_from_within(..copy);
+    }
+    Some((keys, rows, ids))
 }
 
 fn repeated_utf8_entity_ids(
@@ -3304,19 +3661,33 @@ fn repeated_utf8_entity_ids(
     Some((keys, rows, ids))
 }
 
-/// Routes by string value and row-encodes each distinct entity once.
+/// Routes by Utf8/Int64/UInt64 value and row-encodes each distinct entity once.
 fn direct_entity_routing(
-    entities: &StringArray,
+    entities: DirectEntities<'_>,
     expected_entities: usize,
     node_id: &str,
     keep_cycle: bool,
 ) -> Result<EntityRouting> {
-    let (distinct, entity_rows, entity_ids) = repeated_utf8_entity_ids(entities, keep_cycle)
-        .unwrap_or_else(|| {
-            let values = (0..entities.len()).map(|row| entities.value(row));
-            dense_entity_ids(values, expected_entities)
-        });
-    let distinct: ArrayRef = Arc::new(StringArray::from_iter_values(distinct));
+    let (distinct, entity_rows, entity_ids): (ArrayRef, EntityRows, Vec<usize>) = match entities {
+        DirectEntities::Utf8(arr) => {
+            let (distinct, rows, ids) =
+                repeated_utf8_entity_ids(arr, keep_cycle).unwrap_or_else(|| {
+                    let values = (0..arr.len()).map(|row| arr.value(row));
+                    dense_entity_ids(values, expected_entities)
+                });
+            (Arc::new(StringArray::from_iter_values(distinct)), rows, ids)
+        }
+        DirectEntities::Signed(vals) => {
+            let (distinct, rows, ids) = repeated_primitive_entity_ids(vals, keep_cycle)
+                .unwrap_or_else(|| dense_entity_ids(vals.iter().copied(), expected_entities));
+            (Arc::new(Int64Array::from(distinct)), rows, ids)
+        }
+        DirectEntities::Unsigned(vals) => {
+            let (distinct, rows, ids) = repeated_primitive_entity_ids(vals, keep_cycle)
+                .unwrap_or_else(|| dense_entity_ids(vals.iter().copied(), expected_entities));
+            (Arc::new(UInt64Array::from(distinct)), rows, ids)
+        }
+    };
     let rows = encode_arrays(&[distinct], node_id)?;
     #[cfg(test)]
     record_direct_entity_key_encodings(rows.num_rows());
@@ -7051,7 +7422,7 @@ mod tests {
 
     fn assert_repeated_utf8_routing_parity(entities: &StringArray) -> usize {
         DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.set(0));
-        let actual = direct_entity_routing(entities, 16, "r", false).unwrap();
+        let actual = direct_entity_routing(DirectEntities::Utf8(entities), 16, "r", false).unwrap();
         let visits = DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.replace(0));
         let encoded = encode_arrays(&[Arc::new(entities.clone())], "r").unwrap();
         let (keys, rows, entity_ids) = dense_entity_ids(encoded_keys(&encoded, entities.len()), 16);

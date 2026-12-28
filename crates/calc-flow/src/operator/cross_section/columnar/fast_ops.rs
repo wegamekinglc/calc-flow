@@ -1,13 +1,16 @@
 //! Zero-allocation, SIMD-friendly slice evaluators for every columnar
 //! cross-section primitive, shared across batch threads and stream morsels.
 
-use std::{cmp::Ordering, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use datafusion::arrow::{
     array::{Array, ArrayRef, BooleanArray, Float64Array, NullBufferBuilder, UInt64Array},
     buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer},
     record_batch::RecordBatch,
 };
+
+#[path = "fast_ops_fused.rs"]
+mod fused;
 
 use super::{
     CompiledCrossSectionSpec, CompiledEvaluation, groups,
@@ -19,8 +22,8 @@ use crate::{
     Result,
     operator::cross_section::{
         CompiledCrossSectionOutput, NullPlacement, RankTieMethod, SortDirection,
-        StatisticAccumulator, apply_statistic, regression_residual_pairs, statistic_transform,
-        winsorized_value,
+        StatisticAccumulator, apply_statistic, operator_error, regression_residual_pairs,
+        statistic_transform, winsorized_value,
     },
 };
 
@@ -841,7 +844,7 @@ fn eval_winsorize_slice(
 ) -> Result<ArrayRef> {
     let src = FloatSlice::from_array(column);
     let mut sink = MeanSink::with_capacity(range.len());
-    let mut scratch = Vec::with_capacity(128);
+    let mut scratch = Vec::with_capacity(first_group_len(&times[range.clone()]));
     for (idx, rel) in groups(&times[range.clone()]).enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
@@ -852,10 +855,32 @@ fn eval_winsorize_slice(
     Ok(finish_float_sink(sink))
 }
 
-fn collect_valid_pairs(
+const RADIX_MIN_LEN: usize = 1024;
+
+#[inline]
+fn f64_total_key(v: f64) -> u64 {
+    let bits = v.to_bits();
+    let mask = (bits.cast_signed() >> 63).cast_unsigned() | (1_u64 << 63);
+    bits ^ mask
+}
+
+#[inline]
+fn f64_from_total_key(key: u64) -> f64 {
+    let mask = ((!key).cast_signed() >> 63).cast_unsigned() | (1_u64 << 63);
+    f64::from_bits(key ^ mask)
+}
+
+fn first_group_len(times: &[i64]) -> usize {
+    let Some(&first) = times.first() else {
+        return 0;
+    };
+    times.partition_point(|&t| t == first)
+}
+
+fn collect_valid_key_pairs(
     src: FloatSlice<'_>,
     range: &Range<usize>,
-    pairs: &mut Vec<(f64, u32)>,
+    pairs: &mut Vec<(u64, u32)>,
 ) -> (usize, bool) {
     pairs.clear();
     let slice = &src.values[range.clone()];
@@ -868,7 +893,10 @@ fn collect_valid_pairs(
             } else if v.is_nan() {
                 has_nan = true;
             } else {
-                pairs.push((v, u32::try_from(off).expect("group fits u32")));
+                pairs.push((
+                    f64_total_key(v),
+                    u32::try_from(off).expect("group fits u32"),
+                ));
             }
         }
     } else {
@@ -876,11 +904,78 @@ fn collect_valid_pairs(
             if v.is_nan() {
                 has_nan = true;
             } else {
-                pairs.push((v, u32::try_from(off).expect("group fits u32")));
+                pairs.push((
+                    f64_total_key(v),
+                    u32::try_from(off).expect("group fits u32"),
+                ));
             }
         }
     }
     (null_count, has_nan)
+}
+
+fn compute_byte_histograms(pairs: &[(u64, u32)]) -> [[u32; 256]; 8] {
+    let mut counts = [[0_u32; 256]; 8];
+    for &(key, _) in pairs {
+        for (pass, hist) in counts.iter_mut().enumerate() {
+            hist[((key >> (pass * 8)) & 0xff) as usize] += 1;
+        }
+    }
+    counts
+}
+
+fn radix_scatter_pass(src: &[(u64, u32)], dst: &mut [(u64, u32)], hist: &[u32; 256], shift: usize) {
+    let mut offsets = [0_usize; 256];
+    let mut sum = 0_usize;
+    for (slot, &count) in offsets.iter_mut().zip(hist) {
+        *slot = sum;
+        sum += count as usize;
+    }
+    for &item in src {
+        let bucket = ((item.0 >> shift) & 0xff) as usize;
+        let pos = offsets[bucket];
+        dst[pos] = item;
+        offsets[bucket] = pos + 1;
+    }
+}
+
+fn radix_sort_key_pairs(pairs: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>) {
+    let len = pairs.len();
+    let counts = compute_byte_histograms(pairs);
+    let first_key = pairs[0].0;
+    scratch.resize(len, (0, 0));
+    let mut in_scratch = false;
+    for (pass, hist) in counts.iter().enumerate() {
+        let shift = pass * 8;
+        let first_byte = ((first_key >> shift) & 0xff) as usize;
+        if hist[first_byte] as usize == len {
+            continue;
+        }
+        if in_scratch {
+            radix_scatter_pass(&scratch[..len], pairs, hist, shift);
+        } else {
+            radix_scatter_pass(pairs, &mut scratch[..len], hist, shift);
+        }
+        in_scratch = !in_scratch;
+    }
+    if in_scratch {
+        pairs.copy_from_slice(&scratch[..len]);
+    }
+}
+
+fn sort_key_pairs(pairs: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>, stable_rows: bool) {
+    if pairs.windows(2).all(|w| w[0].0 <= w[1].0) {
+        return;
+    }
+    if pairs.len() < RADIX_MIN_LEN {
+        if stable_rows {
+            pairs.sort_unstable_by_key(|&(k, r)| (k, r));
+        } else {
+            pairs.sort_unstable_by_key(|&(k, _)| k);
+        }
+        return;
+    }
+    radix_sort_key_pairs(pairs, scratch);
 }
 
 #[inline]
@@ -903,16 +998,16 @@ struct RankSpec {
     percentile: bool,
 }
 
-fn write_sorted_ranks(pairs: &[(f64, u32)], spec: RankSpec, null_count: usize, out: &mut [f64]) {
+fn write_sorted_ranks(pairs: &[(u64, u32)], spec: RankSpec, null_count: usize, out: &mut [f64]) {
     let valid = pairs.len();
     let leading = usize::from(spec.placement == NullPlacement::First) * null_count;
     let ordered = valid + usize::from(spec.placement != NullPlacement::Exclude) * null_count;
     let desc = spec.direction == SortDirection::Descending;
     let mut start = 0;
     while start < valid {
-        let bits = pairs[start].0.to_bits();
+        let key = pairs[start].0;
         let mut end = start + 1;
-        while end < valid && pairs[end].0.to_bits() == bits {
+        while end < valid && pairs[end].0 == key {
             end += 1;
         }
         let pos = if desc {
@@ -954,7 +1049,7 @@ fn compute_null_rank(spec: RankSpec, valid: usize, null_count: usize) -> Option<
 fn emit_rank_nullable(
     src: FloatSlice<'_>,
     range: &Range<usize>,
-    pairs: &[(f64, u32)],
+    pairs: &[(u64, u32)],
     null_count: usize,
     spec: RankSpec,
     sink: &mut MeanSink,
@@ -981,7 +1076,7 @@ fn emit_rank_nullable(
 fn emit_rank_group(
     src: FloatSlice<'_>,
     range: &Range<usize>,
-    pairs: &[(f64, u32)],
+    pairs: &[(u64, u32)],
     missing: (usize, bool),
     spec: RankSpec,
     sink: &mut MeanSink,
@@ -1005,15 +1100,16 @@ fn eval_rank_slice(
 ) -> Result<ArrayRef> {
     let src = FloatSlice::from_array(column);
     let mut sink = MeanSink::with_capacity(range.len());
-    let mut pairs = Vec::with_capacity(128);
+    let mut pairs = Vec::with_capacity(first_group_len(&times[range.clone()]));
+    let mut scratch = Vec::new();
     for (idx, rel) in groups(&times[range.clone()]).enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
         let abs = (range.start + rel.start)..(range.start + rel.end);
-        let missing = collect_valid_pairs(src, &abs, &mut pairs);
+        let missing = collect_valid_key_pairs(src, &abs, &mut pairs);
         if (pairs.len() as u64) >= spec.min_samples {
-            pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            sort_key_pairs(&mut pairs, &mut scratch, false);
         }
         emit_rank_group(src, &abs, &pairs, missing, spec, &mut sink);
     }
@@ -1028,31 +1124,31 @@ struct TopBottomSpec {
     top: bool,
 }
 
-fn cmp_select(top: bool) -> impl Fn(&(f64, u32), &(f64, u32)) -> Ordering {
-    move |a, b| {
-        if top {
-            b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
-        } else {
-            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-        }
-    }
-}
-
-fn mark_selection_ties(pairs: &[(f64, u32)], pivot: f64, top: bool, flags: &mut [u8]) {
-    for &(val, row) in pairs {
-        let keep = if top {
-            val.total_cmp(&pivot).is_ge()
-        } else {
-            val.total_cmp(&pivot).is_le()
-        };
+fn mark_selection_ties(pairs: &[(u64, u32)], pivot: u64, top: bool, flags: &mut [u8]) {
+    for &(key, row) in pairs {
+        let keep = if top { key >= pivot } else { key <= pivot };
         if keep {
             flags[row as usize] = 2;
         }
     }
 }
 
+fn mark_selected_pairs(pairs: &mut [(u64, u32)], k: usize, spec: TopBottomSpec, flags: &mut [u8]) {
+    if spec.include_ties {
+        pairs.select_nth_unstable_by_key(k - 1, |&(key, _)| if spec.top { !key } else { key });
+        mark_selection_ties(pairs, pairs[k - 1].0, spec.top, flags);
+    } else {
+        pairs.select_nth_unstable_by_key(k - 1, |&(key, row)| {
+            (if spec.top { !key } else { key }, row)
+        });
+        for &(_, row) in &pairs[..k] {
+            flags[row as usize] = 2;
+        }
+    }
+}
+
 fn fill_selection_flags(
-    pairs: &mut [(f64, u32)],
+    pairs: &mut [(u64, u32)],
     spec: TopBottomSpec,
     len: usize,
     flags: &mut Vec<u8>,
@@ -1060,25 +1156,12 @@ fn fill_selection_flags(
     flags.clear();
     flags.resize(len, 0);
     let k = usize::try_from(spec.count).unwrap_or(usize::MAX);
-    if k >= pairs.len() {
-        for &(_, row) in pairs.iter() {
-            flags[row as usize] = 2;
-        }
-        return;
-    }
+    let base_flag = if k >= pairs.len() { 2 } else { 1 };
     for &(_, row) in pairs.iter() {
-        flags[row as usize] = 1;
+        flags[row as usize] = base_flag;
     }
-    if k == 0 {
-        return;
-    }
-    pairs.select_nth_unstable_by(k - 1, cmp_select(spec.top));
-    if spec.include_ties {
-        mark_selection_ties(pairs, pairs[k - 1].0, spec.top, flags);
-    } else {
-        for &(_, row) in &pairs[..k] {
-            flags[row as usize] = 2;
-        }
+    if k > 0 && k < pairs.len() {
+        mark_selected_pairs(pairs, k, spec, flags);
     }
 }
 
@@ -1091,14 +1174,15 @@ fn eval_selection_slice(
 ) -> Result<ArrayRef> {
     let src = FloatSlice::from_array(column);
     let mut sink = BoolSink::with_capacity(range.len());
-    let mut pairs = Vec::with_capacity(128);
-    let mut flags = Vec::with_capacity(128);
+    let cap = first_group_len(&times[range.clone()]);
+    let mut pairs = Vec::with_capacity(cap);
+    let mut flags = Vec::with_capacity(cap);
     for (idx, rel) in groups(&times[range.clone()]).enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
         let abs = (range.start + rel.start)..(range.start + rel.end);
-        let (null_count, has_nan) = collect_valid_pairs(src, &abs, &mut pairs);
+        let (null_count, has_nan) = collect_valid_key_pairs(src, &abs, &mut pairs);
         if (pairs.len() as u64) < spec.min_samples {
             sink.push_all_null(abs.len());
             continue;
@@ -1118,7 +1202,7 @@ fn eval_selection_slice(
     reason = "fraction selection uses the Float64 rank domain"
 )]
 fn fill_fraction_flags(
-    pairs: &[(f64, u32)],
+    pairs: &[(u64, u32)],
     fraction: f64,
     top: bool,
     len: usize,
@@ -1130,9 +1214,9 @@ fn fill_fraction_flags(
     let valid_f = valid as f64;
     let mut start = 0;
     while start < valid {
-        let bits = pairs[start].0.to_bits();
+        let key = pairs[start].0;
         let mut end = start + 1;
-        while end < valid && pairs[end].0.to_bits() == bits {
+        while end < valid && pairs[end].0 == key {
             end += 1;
         }
         let pos = if top {
@@ -1165,19 +1249,21 @@ fn eval_fraction_slice(
 ) -> Result<ArrayRef> {
     let src = FloatSlice::from_array(column);
     let mut sink = BoolSink::with_capacity(range.len());
-    let mut pairs = Vec::with_capacity(128);
-    let mut flags = Vec::with_capacity(128);
+    let cap = first_group_len(&times[range.clone()]);
+    let mut pairs = Vec::with_capacity(cap);
+    let mut scratch = Vec::new();
+    let mut flags = Vec::with_capacity(cap);
     for (idx, rel) in groups(&times[range.clone()]).enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
         let abs = (range.start + rel.start)..(range.start + rel.end);
-        let (null_count, has_nan) = collect_valid_pairs(src, &abs, &mut pairs);
+        let (null_count, has_nan) = collect_valid_key_pairs(src, &abs, &mut pairs);
         if (pairs.len() as u64) < spec.min_samples {
             sink.push_all_null(abs.len());
             continue;
         }
-        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        sort_key_pairs(&mut pairs, &mut scratch, false);
         fill_fraction_flags(&pairs, spec.fraction, spec.top, abs.len(), &mut flags);
         if null_count == 0 && !has_nan {
             sink.push_dense_flags(&flags);
@@ -1334,6 +1420,207 @@ fn eval_single_output(
     }
 }
 
+pub(super) enum ColumnGroup {
+    Moment {
+        input_index: usize,
+        outputs: Vec<usize>,
+    },
+    Order {
+        input_index: usize,
+        outputs: Vec<usize>,
+    },
+    Residual {
+        output_idx: usize,
+    },
+}
+
+pub(super) fn group_outputs(compiled: &CompiledCrossSectionSpec) -> Vec<ColumnGroup> {
+    let mut moments: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut orders: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut groups_out = Vec::new();
+    for (idx, output) in compiled.outputs.iter().enumerate() {
+        match output.evaluation {
+            CompiledEvaluation::Mean { .. }
+            | CompiledEvaluation::Moment { .. }
+            | CompiledEvaluation::ZScore { .. }
+            | CompiledEvaluation::MeanFill { .. } => {
+                moments.entry(output.input_index).or_default().push(idx);
+            }
+            CompiledEvaluation::Residual { .. } => {
+                groups_out.push(ColumnGroup::Residual { output_idx: idx });
+            }
+            _ => {
+                orders.entry(output.input_index).or_default().push(idx);
+            }
+        }
+    }
+    for (input_index, outputs) in moments {
+        groups_out.push(ColumnGroup::Moment {
+            input_index,
+            outputs,
+        });
+    }
+    for (input_index, outputs) in orders {
+        groups_out.push(ColumnGroup::Order {
+            input_index,
+            outputs,
+        });
+    }
+    groups_out
+}
+
+struct SliceEvalCtx<'a> {
+    input: &'a RecordBatch,
+    times: &'a [i64],
+    compiled: &'a CompiledCrossSectionSpec,
+}
+
+fn eval_fused_or_single(
+    ctx: &SliceEvalCtx<'_>,
+    range: Range<usize>,
+    input_index: usize,
+    outputs: &[usize],
+    is_moment: bool,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<(usize, ArrayRef)>> {
+    if let &[only] = outputs {
+        let arr = eval_single_output(
+            ctx.input,
+            ctx.times,
+            range,
+            &ctx.compiled.outputs[only],
+            check,
+        )?;
+        return Ok(vec![(only, arr)]);
+    }
+    let specs: Vec<(usize, &CompiledCrossSectionOutput)> = outputs
+        .iter()
+        .map(|&idx| (idx, &ctx.compiled.outputs[idx]))
+        .collect();
+    if is_moment {
+        fused::eval_fused_moment_group(ctx.input, ctx.times, range, input_index, &specs, check)
+    } else {
+        fused::eval_fused_order_group(ctx.input, ctx.times, range, input_index, &specs, check)
+    }
+}
+
+fn eval_column_group(
+    input: &RecordBatch,
+    times: &[i64],
+    range: Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    group: &ColumnGroup,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<(usize, ArrayRef)>> {
+    let ctx = SliceEvalCtx {
+        input,
+        times,
+        compiled,
+    };
+    match group {
+        ColumnGroup::Residual { output_idx } => {
+            let arr =
+                eval_single_output(input, times, range, &compiled.outputs[*output_idx], check)?;
+            Ok(vec![(*output_idx, arr)])
+        }
+        ColumnGroup::Moment {
+            input_index,
+            outputs,
+        } => eval_fused_or_single(&ctx, range, *input_index, outputs, true, check),
+        ColumnGroup::Order {
+            input_index,
+            outputs,
+        } => eval_fused_or_single(&ctx, range, *input_index, outputs, false, check),
+    }
+}
+
+fn eval_groups_parallel(
+    input: &RecordBatch,
+    times: &[i64],
+    range: &Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    col_groups: &[ColumnGroup],
+    workers: usize,
+) -> Result<Vec<Vec<(usize, ArrayRef)>>> {
+    let lanes = workers.min(col_groups.len()).max(1);
+    let chunk = col_groups.len().div_ceil(lanes);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = col_groups
+            .chunks(chunk)
+            .map(|slice| {
+                let r = range.clone();
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for group in slice {
+                        out.extend(eval_column_group(
+                            input,
+                            times,
+                            r.clone(),
+                            compiled,
+                            group,
+                            &|| Ok(()),
+                        )?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(operator_error(
+                        "cross_section",
+                        "cross-section column-group worker panicked",
+                    ))
+                })
+            })
+            .collect()
+    })
+}
+
+fn eval_groups_serial(
+    input: &RecordBatch,
+    times: &[i64],
+    range: &Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    col_groups: &[ColumnGroup],
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<(usize, ArrayRef)>>> {
+    col_groups
+        .iter()
+        .map(|group| eval_column_group(input, times, range.clone(), compiled, group, check))
+        .collect()
+}
+
+/// Evaluates all compiled cross-section outputs for one timestamp-aligned
+/// slice, optionally parallelizing independent column groups across `workers`.
+pub(super) fn eval_slice_columns_with_workers(
+    input: &RecordBatch,
+    times: &[i64],
+    range: Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    workers: usize,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<ArrayRef>> {
+    let col_groups = group_outputs(compiled);
+    let batches = if workers >= 2 && col_groups.len() >= 2 {
+        eval_groups_parallel(input, times, &range, compiled, &col_groups, workers)?
+    } else {
+        eval_groups_serial(input, times, &range, compiled, &col_groups, check)?
+    };
+    let mut slots: Vec<Option<ArrayRef>> = vec![None; compiled.outputs.len()];
+    for batch in batches {
+        for (idx, arr) in batch {
+            slots[idx] = Some(arr);
+        }
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.expect("every cross-section output slot filled"))
+        .collect())
+}
+
 /// Evaluates all compiled cross-section outputs for one timestamp-aligned slice.
 pub(super) fn eval_slice_columns(
     input: &RecordBatch,
@@ -1342,22 +1629,18 @@ pub(super) fn eval_slice_columns(
     compiled: &CompiledCrossSectionSpec,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Vec<ArrayRef>> {
-    let mut columns = Vec::with_capacity(compiled.outputs.len());
-    for output in &compiled.outputs {
-        columns.push(eval_single_output(
-            input,
-            times,
-            range.clone(),
-            output,
-            check,
-        )?);
-    }
-    Ok(columns)
+    eval_slice_columns_with_workers(input, times, range, compiled, 1, check)
 }
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{Array, BooleanArray};
+    use std::sync::Arc;
+
+    use datafusion::arrow::{
+        array::{Array, ArrayRef, BooleanArray, Float64Array},
+        datatypes::Schema,
+        record_batch::RecordBatch,
+    };
 
     use super::BoolSink;
 
@@ -1386,5 +1669,317 @@ mod tests {
             let actual = (!bools.is_null(idx)).then(|| bools.value(idx));
             assert_eq!(actual, *exp, "idx={idx}");
         }
+    }
+
+    #[test]
+    fn f64_total_key_roundtrips_and_radix_sort_matches_total_cmp_stably() {
+        use super::{f64_from_total_key, f64_total_key, sort_key_pairs};
+
+        let special = [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -10.5,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.0,
+            10.5,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        for (i, &v) in special.iter().enumerate() {
+            let key = f64_total_key(v);
+            assert_eq!(f64_from_total_key(key).to_bits(), v.to_bits());
+            if i > 0 {
+                assert!(f64_total_key(special[i - 1]) < key);
+            }
+        }
+
+        // Wide universe (2048 >= 1024) exercises LSD radix sort with ties & constant bytes.
+        let values: Vec<f64> = (0..2048_u32)
+            .map(|i| match i % 17 {
+                0 => -0.0,
+                1 => 0.0,
+                2 => f64::NEG_INFINITY,
+                3 => f64::INFINITY,
+                _ => 100.0 + f64::from((i.wrapping_mul(37)) % 53) * 0.25,
+            })
+            .collect();
+        let mut expected: Vec<(f64, u32)> = values
+            .iter()
+            .enumerate()
+            .map(|(r, &v)| (v, u32::try_from(r).unwrap()))
+            .collect();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut pairs: Vec<(u64, u32)> = values
+            .iter()
+            .enumerate()
+            .map(|(r, &v)| (f64_total_key(v), u32::try_from(r).unwrap()))
+            .collect();
+        let mut scratch = Vec::new();
+        sort_key_pairs(&mut pairs, &mut scratch, true);
+        let actual: Vec<(f64, u32)> = pairs
+            .iter()
+            .map(|&(k, r)| (f64_from_total_key(k), r))
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.0.to_bits(), e.0.to_bits());
+            assert_eq!(a.1, e.1);
+        }
+    }
+
+    fn build_wide_fused_batch(rows: usize) -> (Arc<Schema>, crate::Batch) {
+        use datafusion::arrow::array::{StringArray, TimestampMicrosecondArray, UInt64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("entity", DataType::Utf8, false),
+            Field::new("seq", DataType::UInt64, false),
+            Field::new("x", DataType::Float64, true),
+            Field::new("y", DataType::Float64, false),
+        ]));
+        let ts = vec![1_000_i64; rows];
+        let entities: Vec<String> = (0..rows).map(|i| format!("E{i:06}")).collect();
+        let seq: Vec<u64> = (0..rows).map(|i| u64::try_from(i).unwrap()).collect();
+        let x_vals: Vec<Option<f64>> = (0..rows)
+            .map(|i| match i % 41 {
+                0 => None,
+                1 => Some(f64::NAN),
+                2 => Some(-0.0),
+                3 => Some(0.0),
+                _ => Some(f64::from(u32::try_from((i * 19) % 127).unwrap()) * 0.5 - 30.0),
+            })
+            .collect();
+        let y_vals: Vec<f64> = (0..rows)
+            .map(|i| f64::from(u32::try_from((i * 29) % 97).unwrap()) * 0.25 + 1.0)
+            .collect();
+        let record = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    entities.iter().map(String::as_str),
+                )),
+                Arc::new(UInt64Array::from(seq)),
+                Arc::new(Float64Array::from(x_vals)),
+                Arc::new(Float64Array::from(y_vals)),
+            ],
+        )
+        .unwrap();
+        (
+            schema,
+            crate::Batch::table(vec![record], crate::BatchMetadata::default()).unwrap(),
+        )
+    }
+
+    fn assert_col_bit_exact(col_a: &ArrayRef, col_b: &ArrayRef, idx: usize) {
+        if let (Some(fa), Some(fb)) = (
+            col_a.as_any().downcast_ref::<Float64Array>(),
+            col_b.as_any().downcast_ref::<Float64Array>(),
+        ) {
+            for r in 0..fa.len() {
+                assert_eq!(fa.is_null(r), fb.is_null(r), "out={idx} row={r}");
+                if !fa.is_null(r) {
+                    assert_eq!(
+                        fa.value(r).to_bits(),
+                        fb.value(r).to_bits(),
+                        "out={idx} row={r} a={} b={}",
+                        fa.value(r),
+                        fb.value(r)
+                    );
+                }
+            }
+        } else {
+            let ba = col_a.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let bb = col_b.as_any().downcast_ref::<BooleanArray>().unwrap();
+            assert_eq!(ba, bb, "out={idx}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fused_order_and_moment_groups_and_wide_parallel_match_unfused_bits() {
+        use std::collections::BTreeMap;
+
+        use datafusion::arrow::compute::concat_batches;
+        use serde_json::json;
+
+        use crate::{
+            BatchOperator, BatchOperatorContext, CancellationToken, CrossSectionOperator,
+            CrossSectionSpec, JsonMap, RunContext,
+        };
+
+        let (schema, input) = build_wide_fused_batch(36_000);
+        let outputs = vec![
+            json!({"kind":"mean","primitive_version":1,"input":"x","output":"x_mean","min_samples":2}),
+            json!({"kind":"demean","primitive_version":1,"input":"x","output":"x_demean","min_samples":2}),
+            json!({"kind":"zscore","primitive_version":1,"input":"x","output":"x_z","min_samples":2,"ddof":1}),
+            json!({"kind":"mean_fill","primitive_version":1,"input":"x","output":"x_fill","min_samples":2}),
+            json!({"kind":"mean","primitive_version":1,"input":"y","output":"y_mean","min_samples":2}),
+            json!({"kind":"demean","primitive_version":1,"input":"y","output":"y_demean","min_samples":2}),
+            json!({"kind":"zscore","primitive_version":1,"input":"y","output":"y_z","min_samples":2,"ddof":1}),
+            json!({"kind":"mean_fill","primitive_version":1,"input":"y","output":"y_fill","min_samples":2}),
+            json!({"kind":"rank","primitive_version":1,"input":"x","output":"x_rk","direction":"descending","tie_method":"average","null_placement":"last","min_samples":2}),
+            json!({"kind":"percentile","primitive_version":1,"input":"x","output":"x_pct","direction":"ascending","tie_method":"min","null_placement":"exclude","min_samples":2}),
+            json!({"kind":"winsorize","primitive_version":1,"input":"x","output":"x_win","lower":0.05,"upper":0.95,"min_samples":2}),
+            json!({"kind":"top","primitive_version":1,"input":"x","output":"x_top_ties","count":500,"include_ties":true,"min_samples":2}),
+            json!({"kind":"top","primitive_version":1,"input":"x","output":"x_top_noties","count":500,"include_ties":false,"min_samples":2}),
+            json!({"kind":"bottom","primitive_version":1,"input":"x","output":"x_bot_ties","count":500,"include_ties":true,"min_samples":2}),
+            json!({"kind":"bottom","primitive_version":1,"input":"x","output":"x_bot_noties","count":500,"include_ties":false,"min_samples":2}),
+            json!({"kind":"top_quantile","primitive_version":1,"input":"x","output":"x_frac","fraction":0.2,"min_samples":2}),
+        ];
+        let make_spec = |outs: Vec<serde_json::Value>| -> CrossSectionSpec {
+            serde_json::from_value(json!({
+                "configuration_version": 1,
+                "state_layout_version": 1,
+                "partition_by": [],
+                "grouping": {"kind": "exact_time"},
+                "entity_by": ["entity"],
+                "event_time": "ts",
+                "sequence_by": ["seq"],
+                "outputs": outs,
+                "allowed_lateness_micros": 0,
+                "late_policy": {"kind": "error", "scope": "envelope"},
+                "value_policy": "nan_exclude_preserve_v1"
+            }))
+            .unwrap()
+        };
+        let mut fused_op =
+            CrossSectionOperator::new("cs", Arc::clone(&schema), make_spec(outputs.clone()))
+                .unwrap();
+        let run = RunContext::new(JsonMap::new(), None, CancellationToken::new()).unwrap();
+        let fused_out = fused_op
+            .process(
+                &BTreeMap::from([("input".into(), input.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap();
+        let ft = fused_out["output"].table_payload().unwrap();
+        let fused_rec = concat_batches(ft.schema(), ft.batches()).unwrap();
+
+        for (idx, out_json) in outputs.into_iter().enumerate() {
+            let mut single_op =
+                CrossSectionOperator::new("cs", Arc::clone(&schema), make_spec(vec![out_json]))
+                    .unwrap();
+            let single_out = single_op
+                .process(
+                    &BTreeMap::from([("input".into(), input.clone())]),
+                    &BatchOperatorContext { run: &run },
+                )
+                .await
+                .unwrap();
+            let st = single_out["output"].table_payload().unwrap();
+            let single_rec = concat_batches(st.schema(), st.batches()).unwrap();
+            assert_col_bit_exact(fused_rec.column(5 + idx), single_rec.column(5), idx);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wide_period_and_non_periodic_parallel_canonical_verify() {
+        use datafusion::arrow::{
+            array::{StringArray, TimestampMicrosecondArray, UInt64Array},
+            datatypes::{DataType, Field, TimeUnit},
+        };
+        use serde_json::json;
+
+        use crate::{CrossSectionOperator, CrossSectionSpec};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("entity", DataType::Utf8, false),
+            Field::new("seq", DataType::UInt64, false),
+            Field::new("x", DataType::Float64, false),
+        ]));
+        let spec: CrossSectionSpec = serde_json::from_value(json!({
+            "configuration_version": 1,
+            "state_layout_version": 1,
+            "partition_by": [],
+            "grouping": {"kind": "exact_time"},
+            "entity_by": ["entity"],
+            "event_time": "ts",
+            "sequence_by": ["seq"],
+            "outputs": [{"kind":"mean","primitive_version":1,"input":"x","output":"m","min_samples":1}],
+            "allowed_lateness_micros": 0,
+            "late_policy": {"kind": "error", "scope": "envelope"},
+            "value_policy": "nan_exclude_preserve_v1"
+        }))
+        .unwrap();
+        let op = CrossSectionOperator::new("cs", Arc::clone(&schema), spec).unwrap();
+
+        // Period = 512 (> old 128 cap!), total = 131_584 >= MIN_PERIODIC_VERIFY_ROWS.
+        let period = 512_usize;
+        let ticks = 257_usize;
+        let rows = period * ticks;
+        let mut ts = Vec::with_capacity(rows);
+        let mut ent = Vec::with_capacity(rows);
+        let mut seq = Vec::with_capacity(rows);
+        let names: Vec<String> = (0..period).map(|e| format!("S{e:04}")).collect();
+        for t in 0..ticks {
+            for (e, name) in names.iter().enumerate() {
+                ts.push(i64::try_from(t).unwrap() * 10);
+                ent.push(name.as_str());
+                seq.push(u64::try_from(t * period + e).unwrap());
+            }
+        }
+        let wide_rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+                Arc::new(StringArray::from(ent)),
+                Arc::new(UInt64Array::from(seq)),
+                Arc::new(Float64Array::from(vec![1.0; rows])),
+            ],
+        )
+        .unwrap();
+        assert!(
+            super::super::parallel::try_canonical_batch_parallel(&[wide_rec], &op.compiled)
+                .is_some()
+        );
+
+        // Non-periodic canonical (variable entities per tick) >= 131_072 rows.
+        let np_rows = 132_000_usize;
+        let mut np_ts = Vec::with_capacity(np_rows);
+        let mut np_ent = Vec::with_capacity(np_rows);
+        let mut np_seq = Vec::with_capacity(np_rows);
+        let mut cur_t = 0_i64;
+        let mut rem = 3_usize;
+        let mut pos_in_t = 0_usize;
+        for i in 0..np_rows {
+            if pos_in_t == rem {
+                cur_t += 1;
+                rem = 2 + (usize::try_from(cur_t).unwrap() % 5);
+                pos_in_t = 0;
+            }
+            np_ts.push(cur_t);
+            np_ent.push(names[pos_in_t].as_str());
+            np_seq.push(u64::try_from(i).unwrap());
+            pos_in_t += 1;
+        }
+        let np_rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(np_ts).with_timezone("UTC")) as ArrayRef,
+                Arc::new(StringArray::from(np_ent)),
+                Arc::new(UInt64Array::from(np_seq)),
+                Arc::new(Float64Array::from(vec![1.0; np_rows])),
+            ],
+        )
+        .unwrap();
+        assert!(
+            super::super::parallel::try_canonical_batch_parallel(&[np_rec], &op.compiled).is_some()
+        );
     }
 }

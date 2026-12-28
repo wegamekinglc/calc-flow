@@ -58,7 +58,7 @@ impl ArrayExecutionOptions {
         self.max_allocation_bytes
     }
 
-    pub(super) fn validate_allocation(
+    pub(in crate::array) fn validate_allocation(
         &self,
         elements: usize,
         output_bytes: usize,

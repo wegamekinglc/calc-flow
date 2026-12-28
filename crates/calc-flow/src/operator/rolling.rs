@@ -57,6 +57,7 @@ use history::PreparedHistoryUpdate;
 mod indicators;
 pub(crate) use indicators::{IndicatorRollingRecord, RollingIoReservation};
 mod kernel;
+pub(crate) use kernel::batch_periodic::window_ops::MonoDeque;
 mod late;
 mod ordered_stream;
 mod state_codec;
@@ -1611,14 +1612,14 @@ impl BatchOperator for RollingOperator {
                 self.process_indicator_finite(input.clone(), context)
                     .await?,
             )]));
-        } else if let Some(record) = build_typed_batch_output(
+        } else if let Some(batches) = build_typed_batch_output(
             table,
             &self.compiled,
             output_schema,
             &self.name,
             self.state_budget,
         )? {
-            vec![record]
+            batches
         } else {
             let rows = read_buffered_rows(table, &self.compiled, &self.name)?;
             if !self.compiled.indicator_groups.is_empty() {

@@ -494,3 +494,25 @@ assert not any(name.split('.')[0] in backends for name in sys.modules)
     subprocess.run(  # noqa: E501  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         [sys.executable, "-c", program], check=True
     )
+
+
+def test_collect_array_reuses_plan_template_cache() -> None:
+    values = cfa.from_numpy(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
+    source = cf.array_input("values", dtype="float64", shape=(None,))
+    expr = ((source * source) + 1.0).mean()
+    runtime = cf.Runtime()
+    cfa.register_native(runtime)
+
+    first = expr.collect_array({"values": values}, runtime=runtime)
+    assert len(runtime._collect_plan_cache) == 1
+    second = expr.collect_array({"values": values}, runtime=runtime)
+    assert len(runtime._collect_plan_cache) == 1
+    assert first.to_numpy() == second.to_numpy()
+
+    custom = expr.collect_array(
+        {"values": values},
+        runtime=runtime,
+        array_options=cfa.ArrayExecutionOptions(max_elements=1024),
+    )
+    assert len(runtime._collect_plan_cache) == 2
+    assert custom.to_numpy() == first.to_numpy()

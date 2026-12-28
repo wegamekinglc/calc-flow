@@ -1,7 +1,7 @@
 //! SIMD-friendly multi-group West means, `morsel_pool` parallel cross-section
 //! evaluation, and zero-copy periodic tie reordering.
 
-use std::{ops::Range, sync::Arc};
+use std::{cmp::Ordering, ops::Range, sync::Arc};
 
 use datafusion::arrow::{
     array::{
@@ -18,10 +18,7 @@ use futures::future::try_join_all;
 use super::{CompiledCrossSectionSpec, EventTime, Keys, groups};
 use crate::{
     CalcFlowError, Result, StreamOperatorContext,
-    operator::{
-        cross_section::{StatisticAccumulator, operator_error},
-        periodic_utf8::REPEATED_UTF8_MAX_PERIOD,
-    },
+    operator::cross_section::{StatisticAccumulator, operator_error},
     runtime::streaming::morsel_pool::{
         ManagedMorsel, ManagedMorselRunner, MorselCost, MorselLease,
     },
@@ -403,9 +400,16 @@ fn run_batch_slice(
     compiled: &CompiledCrossSectionSpec,
     output_schema: &SchemaRef,
     node_id: &str,
+    col_workers: usize,
 ) -> Result<RecordBatch> {
-    let derived =
-        super::fast_ops::eval_slice_columns(input, times, range.clone(), compiled, &|| Ok(()))?;
+    let derived = super::fast_ops::eval_slice_columns_with_workers(
+        input,
+        times,
+        range.clone(),
+        compiled,
+        col_workers,
+        &|| Ok(()),
+    )?;
     assemble_slice_record(input, &range, derived, output_schema, node_id)
 }
 
@@ -416,6 +420,7 @@ fn run_slice_lanes(
     compiled: &CompiledCrossSectionSpec,
     output_schema: &SchemaRef,
     node_id: &str,
+    col_workers: usize,
 ) -> Result<Vec<RecordBatch>> {
     let mut ranges = cuts.windows(2).map(|w| w[0]..w[1]);
     let first = ranges.next().expect("cuts has at least one range");
@@ -423,7 +428,15 @@ fn run_slice_lanes(
         let handles = ranges
             .map(|range| {
                 scope.spawn(move || {
-                    run_batch_slice(input, group_ids, range, compiled, output_schema, node_id)
+                    run_batch_slice(
+                        input,
+                        group_ids,
+                        range,
+                        compiled,
+                        output_schema,
+                        node_id,
+                        col_workers,
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -435,6 +448,7 @@ fn run_slice_lanes(
             compiled,
             output_schema,
             node_id,
+            col_workers,
         )?);
         for handle in handles {
             out.push(handle.join().unwrap_or_else(|_| {
@@ -443,6 +457,34 @@ fn run_slice_lanes(
         }
         Ok(out)
     })
+}
+
+fn build_single_slice_record(
+    input: &RecordBatch,
+    times: &[i64],
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    col_groups: usize,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    if col_groups > 1 {
+        return Ok(vec![run_batch_slice(
+            input,
+            times,
+            0..times.len(),
+            compiled,
+            output_schema,
+            node_id,
+            workers,
+        )?]);
+    }
+    Ok(vec![super::build_record(
+        input,
+        compiled,
+        output_schema,
+        node_id,
+    )?])
 }
 
 /// Evaluates all columnar cross-section outputs across timestamp-aligned batch
@@ -456,18 +498,41 @@ pub(in super::super) fn build_records_batch(
     let times = super::times(input, compiled).values();
     let workers = batch_workers();
     let min_rows = batch_min_parallel_rows(compiled);
-    let cuts = (workers >= 2 && times.len() >= min_rows)
-        .then(|| plan_time_group_cuts(times, workers))
-        .flatten();
-    let Some(cuts) = cuts else {
+    let col_groups = super::fast_ops::group_outputs(compiled).len();
+    if workers < 2 || times.len() < min_rows {
         return Ok(vec![super::build_record(
             input,
             compiled,
             output_schema,
             node_id,
         )?]);
+    }
+    let Some(cuts) = plan_time_group_cuts(times, workers) else {
+        return build_single_slice_record(
+            input,
+            times,
+            compiled,
+            output_schema,
+            node_id,
+            col_groups,
+            workers,
+        );
     };
-    run_slice_lanes(input, times, &cuts, compiled, output_schema, node_id)
+    let time_lanes = cuts.len() - 1;
+    let col_workers = if time_lanes < workers && col_groups > 1 {
+        (workers / time_lanes).max(1)
+    } else {
+        1
+    };
+    run_slice_lanes(
+        input,
+        times,
+        &cuts,
+        compiled,
+        output_schema,
+        node_id,
+        col_workers,
+    )
 }
 
 fn run_partitioned_time_lanes(
@@ -544,6 +609,7 @@ fn run_partitioned_single_stamp(
         compiled,
         output_schema,
         node_id,
+        1,
     )
 }
 
@@ -575,28 +641,71 @@ pub(super) fn build_partitioned_records_batch(
     run_partitioned_single_stamp(input, partition, workers, compiled, output_schema, node_id)
 }
 
-/// Parallel canonical periodic check for a single large batch-mode record.
-pub(super) fn try_canonical_batch_parallel(
-    records: &[RecordBatch],
-    compiled: &CompiledCrossSectionSpec,
-) -> Option<RecordBatch> {
-    let [record] = records else {
-        return None;
-    };
-    let workers = batch_workers();
-    if workers < 2 {
-        return None;
+fn pair_strictly_ordered(
+    times: &[i64],
+    entities: &StringArray,
+    sequences: &[u64],
+    left: usize,
+    right: usize,
+) -> bool {
+    match times[left].cmp(&times[right]) {
+        Ordering::Less => true,
+        Ordering::Equal => {
+            let left_ent = entities.is_valid(left).then(|| entities.value(left));
+            let right_ent = entities.is_valid(right).then(|| entities.value(right));
+            left_ent
+                .cmp(&right_ent)
+                .then_with(|| sequences[left].cmp(&sequences[right]))
+                .is_lt()
+        }
+        Ordering::Greater => false,
     }
-    let keys = Keys::read(record, compiled);
-    let times = keys.times.values();
-    if keys.times.null_count() != 0 || keys.sequences.null_count() != 0 {
-        return None;
-    }
-    let (period, displacement) = candidate_ordered_period(times, keys.entities)?;
-    let rows = record.num_rows();
+}
+
+fn verify_canonical_slice(
+    times: &[i64],
+    entities: &StringArray,
+    sequences: &[u64],
+    start: usize,
+    end: usize,
+) -> bool {
+    let limit = end.min(times.len().saturating_sub(1));
+    (start..limit).all(|left| pair_strictly_ordered(times, entities, sequences, left, left + 1))
+}
+
+fn verify_canonical_non_periodic_parallel(
+    times: &[i64],
+    entities: &StringArray,
+    sequences: &[u64],
+    workers: usize,
+) -> bool {
+    let rows = times.len();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .filter_map(|lane| {
+                let start = lane * rows / workers;
+                let end = (lane + 1) * rows / workers;
+                (start < end).then(|| {
+                    scope.spawn(move || {
+                        verify_canonical_slice(times, entities, sequences, start, end)
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().all(|h| h.join().unwrap_or(false))
+    })
+}
+
+fn verify_canonical_periodic_parallel(
+    times: &[i64],
+    entities: &StringArray,
+    period: usize,
+    displacement: i32,
+    workers: usize,
+) -> bool {
+    let rows = times.len();
     let total_cycles = rows.div_ceil(period);
-    let entities = keys.entities;
-    let ok = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .filter_map(|lane| {
                 let start = (lane * total_cycles / workers) * period;
@@ -609,7 +718,38 @@ pub(super) fn try_canonical_batch_parallel(
             })
             .collect();
         handles.into_iter().all(|h| h.join().unwrap_or(false))
-    });
+    })
+}
+
+/// Parallel canonical check for a single large batch-mode record (periodic or
+/// non-periodic).
+pub(super) fn try_canonical_batch_parallel(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+) -> Option<RecordBatch> {
+    let [record] = records else {
+        return None;
+    };
+    let workers = batch_workers();
+    let rows = record.num_rows();
+    if workers < 2 || rows < MIN_PERIODIC_VERIFY_ROWS {
+        return None;
+    }
+    let keys = Keys::read(record, compiled);
+    let times = keys.times.values();
+    if keys.times.null_count() != 0 || keys.sequences.null_count() != 0 {
+        return None;
+    }
+    let ok = if let Some((period, displacement)) = candidate_ordered_period(times, keys.entities) {
+        verify_canonical_periodic_parallel(times, keys.entities, period, displacement, workers)
+    } else {
+        verify_canonical_non_periodic_parallel(
+            times,
+            keys.entities,
+            keys.sequences.values(),
+            workers,
+        )
+    };
     ok.then(|| record.clone())
 }
 
@@ -1031,9 +1171,11 @@ fn slice_bytes_repeat(
     slice[..lag] == *template && slice[lag..] == slice[..prefix]
 }
 
-fn find_ordered_period(entities: &StringArray) -> Option<usize> {
-    let first = entities.value(0);
-    let period = (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)?;
+fn find_ordered_period(times: &[i64], entities: &StringArray) -> Option<usize> {
+    let period = times.partition_point(|&t| t == times[0]);
+    if period < 2 || period >= times.len() || entities.value(period) != entities.value(0) {
+        return None;
+    }
     let last = entities.len() - 1;
     let ordered = entities.value(last) == entities.value(last % period)
         && (2..period).all(|row| entities.value(row - 1) < entities.value(row));
@@ -1045,7 +1187,9 @@ fn candidate_ordered_period(times: &[i64], entities: &StringArray) -> Option<(us
         && times[0] == times[1]
         && entities.null_count() == 0
         && entities.value(0) < entities.value(1);
-    let period = eligible.then(|| find_ordered_period(entities)).flatten()?;
+    let period = eligible
+        .then(|| find_ordered_period(times, entities))
+        .flatten()?;
     let offsets = entities.value_offsets();
     let displacement = offsets[period] - offsets[0];
     (displacement > 0).then_some((period, displacement))

@@ -5,15 +5,19 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 use crate::{
     Batch, CalcFlowError, Epoch, EventTime, Result, SourceManifestEntry,
-    SourceWatermarkManifestState, runtime::streaming::source_task::Cursor,
+    SourceWatermarkManifestState,
+    runtime::streaming::{EnvelopeCost, channel::TrySendOutcome, source_task::Cursor},
 };
 
 use super::{
-    aggregate::{AggregateInput, IngressActivity, MultiInputProgress, ProgressEmission},
+    aggregate::{
+        AggregateInput, EvaluationRollback, IngressActivity, MultiInputProgress, ProgressEmission,
+    },
     durable::{DurableProgressRestore, DurableSourceCut},
     generated::{GeneratedWatermarkState, next_phase_deadline},
     prepare::{
@@ -29,10 +33,11 @@ use super::{
         AcceptedEnvelopeIdentity, AdmissionAttemptRecord, AdmissionDecisionRecord,
         AdmissionGateCloseCoordinate, AdmissionGateSnapshot, AdmissionGateState,
         BindingGateTransitionRecord, DrainEpochOutcomeRecord, DrainEpochRecord,
-        InboxFenceCoordinate, InboxUpperFence, ProgressExecutionTrace, ProgressReplayRequest,
-        ProgressTraceRecord, RawIngressEventKind, RawUpstreamPosition, ReadyItemIdentity,
-        ReadyKeyRange, SettlementDisposition, SettlementOwner, SettlementRecord,
-        TerminalTransitionCause, TerminalTransitionRecord, TraceController,
+        InboxFenceCoordinate, InboxUpperFence, LiveDrainCommitStats, LiveDrainFailureStats,
+        ProgressExecutionTrace, ProgressReplayRequest, ProgressTraceRecord, RawIngressEventKind,
+        RawUpstreamPosition, ReadyItemIdentity, ReadyKeyRange, SettlementDisposition,
+        SettlementOwner, SettlementRecord, TerminalTransitionCause, TerminalTransitionRecord,
+        TraceController,
     },
     types::{
         AdmissionAttemptOrdinal, AdmissionGateGeneration, CheckedSemanticAllocator, CurrentTimer,
@@ -987,6 +992,74 @@ mod checkpoint_cut_tests {
             .unwrap()
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn live_fast_submit_with_cost_updates_counters_and_rolls_back_on_error() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[generated_source("timed")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (sender, mut receiver) = edge_channel(
+            "timed",
+            EdgeBudget {
+                max_rows: 16,
+                max_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+        let coordinator = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([("timed".into(), vec![sender])]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let ok_batch = timestamp_batch(0, 50);
+        let ok_cost =
+            super::EnvelopeCost::of_message(&crate::StreamMessage::data(ok_batch.clone())).unwrap();
+        coordinator
+            .submit_data_with_cost(binding("timed"), ok_batch, ok_cost, exact(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::Data
+        );
+        let evidence = coordinator.status_handle().snapshot();
+        assert_eq!(evidence.maximum_unsettled_receipts, 1);
+        assert_eq!(evidence.current.counters.accepted_envelopes, 1);
+        assert_eq!(evidence.current.counters.commit_success_settlements, 1);
+        assert_eq!(evidence.current.counters.drain_epochs, 1);
+        assert_eq!(evidence.current.counters.trace_records, 3);
+        assert_eq!(
+            evidence.current.bindings[&binding("timed")].generated_max_nanos,
+            Some(50_000)
+        );
+
+        // An invalid batch (wrong column type for event_time) fails on the live fast path,
+        // rolls back the single-binding state, and transitions cleanly to Terminal.
+        let bad_batch = batch(1);
+        let bad_cost =
+            super::EnvelopeCost::of_message(&crate::StreamMessage::data(bad_batch.clone()))
+                .unwrap();
+        assert!(
+            coordinator
+                .submit_data_with_cost(binding("timed"), bad_batch, bad_cost, exact(2))
+                .await
+                .is_err()
+        );
+        let after_err = coordinator.status_handle().snapshot();
+        assert_eq!(after_err.current.phase, super::DriverPhase::Terminal);
+        assert_eq!(after_err.current.counters.transaction_error_settlements, 1);
+        assert_eq!(after_err.current.unsettled_receipts, 0);
+        assert_eq!(
+            after_err.current.bindings[&binding("timed")].generated_max_nanos,
+            Some(50_000)
+        );
+    }
 }
 
 impl RawIngressEvent {
@@ -1026,7 +1099,7 @@ impl RawCommitReceipt {
 
 struct RawIngressEnvelope {
     identity: AcceptedEnvelopeIdentity,
-    event: RawIngressEvent,
+    event: Option<RawIngressEvent>,
     settlement: oneshot::Sender<Result<CommittedRawInput>>,
 }
 
@@ -1074,10 +1147,6 @@ impl RawIngressSender {
         std::future::ready(self.submit_now(binding, event, upstream_position))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one lock-scoped admission transaction validates, traces, and commits atomically"
-    )]
     fn submit_now(
         &self,
         binding: BindingIdentity,
@@ -1097,8 +1166,8 @@ impl RawIngressSender {
                 message: format!("unknown source binding {:?}", binding.as_str()),
             }
         })?;
-        let attempt_probe = match state.next_admission_attempt.checked_peek_and_successor() {
-            Ok(probe) => probe,
+        let attempt = match state.next_admission_attempt.checked_peek_and_successor() {
+            Ok((next, _)) => AdmissionAttemptOrdinal(next),
             Err(error) => {
                 mark_admission_fatal(
                     &mut state,
@@ -1108,159 +1177,246 @@ impl RawIngressSender {
                 return Err(error);
             }
         };
-        let trace_coordinates = match state.trace.next_coordinates() {
-            Ok(coordinates) => coordinates,
-            Err(error) => {
-                mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
-                return Err(error);
-            }
-        };
-        let binding_state = state
-            .bindings
-            .get(&ordinal)
-            .expect("ordinal map and admission bindings are constructed together");
-        let observed_gate = binding_state.gate.clone();
-        let kind = event.kind();
-        let attempt = AdmissionAttemptOrdinal(attempt_probe.0);
-        if observed_gate.state != AdmissionGateState::Open {
-            let (path, reason) = rejection_for_gate(binding.as_str(), observed_gate.state);
-            let record = AdmissionAttemptRecord {
-                trace_record_ordinal: trace_coordinates.0,
-                trace_position: trace_coordinates.1,
-                attempt_ordinal: attempt,
+        if state.trace.is_live() {
+            return submit_now_live(
+                &mut state,
+                ordinal,
                 binding,
-                binding_ordinal: ordinal,
-                event_kind: kind,
+                event,
                 upstream_position,
-                observed_gate,
-                decision: AdmissionDecisionRecord::ImmediateRejected {
-                    path: path.clone(),
-                    reason: reason.clone(),
-                },
-            };
-            let mut trace = state.trace.clone();
-            if let Err(error) = trace.append(ProgressTraceRecord::Admission(record)) {
-                mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
-                return Err(error);
-            }
-            state
-                .next_admission_attempt
-                .allocate()
-                .expect("the attempt successor was probed");
-            state.trace = trace;
-            return Err(CalcFlowError::InvalidArgument {
-                field: path,
-                message: reason,
-            });
+                attempt,
+            );
         }
-        if binding_state.accepted.len() >= state.capacity {
-            let path = format!("runtime.progress.admission.{}.capacity", binding.as_str());
-            let reason = "per-binding raw inbox capacity is exhausted".to_string();
-            let record = AdmissionAttemptRecord {
-                trace_record_ordinal: trace_coordinates.0,
-                trace_position: trace_coordinates.1,
-                attempt_ordinal: attempt,
-                binding,
-                binding_ordinal: ordinal,
-                event_kind: kind,
-                upstream_position,
-                observed_gate,
-                decision: AdmissionDecisionRecord::ImmediateRejected {
-                    path: path.clone(),
-                    reason: reason.clone(),
-                },
-            };
-            let mut trace = state.trace.clone();
-            if let Err(error) = trace.append(ProgressTraceRecord::Admission(record)) {
-                mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
-                return Err(error);
-            }
-            state
-                .next_admission_attempt
-                .allocate()
-                .expect("the attempt successor was probed");
-            state.trace = trace;
-            return Err(CalcFlowError::InvalidArgument {
-                field: path,
-                message: reason,
-            });
-        }
-        let receipt_probe = match state.next_receipt_sequence.checked_peek_and_successor() {
-            Ok(probe) => probe,
-            Err(error) => {
-                mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
-                return Err(error);
-            }
-        };
-        let inbox_probe = match binding_state
-            .next_inbox_sequence
-            .checked_peek_and_successor()
-        {
-            Ok(probe) => probe,
-            Err(error) => {
-                mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
-                return Err(error);
-            }
-        };
-        let identity = AcceptedEnvelopeIdentity {
-            binding: binding.clone(),
-            binding_ordinal: ordinal,
-            admission_attempt: attempt,
-            receipt_sequence: ReceiptSequence(receipt_probe.0),
-            inbox_sequence: InboxSequence(inbox_probe.0),
-            upstream_position: upstream_position.clone(),
-        };
-        let record = AdmissionAttemptRecord {
-            trace_record_ordinal: trace_coordinates.0,
-            trace_position: trace_coordinates.1,
-            attempt_ordinal: attempt,
-            binding: binding.clone(),
-            binding_ordinal: ordinal,
-            event_kind: kind,
+        submit_now_recorded(
+            &mut state,
+            ordinal,
+            binding,
+            event,
             upstream_position,
-            observed_gate,
-            decision: AdmissionDecisionRecord::Accepted {
-                accepted: identity.clone(),
-            },
-        };
-        let mut trace = state.trace.clone();
-        if let Err(error) = trace.append(ProgressTraceRecord::Admission(record)) {
-            mark_admission_fatal(&mut state, DriverFailurePhase::AdmissionDecision, &error);
+            attempt,
+        )
+    }
+}
+
+fn submit_now_live(
+    state: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+    binding: BindingIdentity,
+    event: RawIngressEvent,
+    upstream_position: RawUpstreamPosition,
+    attempt: AdmissionAttemptOrdinal,
+) -> Result<RawCommitReceipt> {
+    let rejection = admission_rejection(state, ordinal, &binding);
+    if let Some((path, reason)) = rejection {
+        if let Err(error) = state.trace.record_live_admission(false) {
+            mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
             return Err(error);
         }
-        let (settlement, settled) = oneshot::channel();
         state
             .next_admission_attempt
             .allocate()
             .expect("the attempt successor was probed");
-        state
-            .next_receipt_sequence
-            .allocate()
-            .expect("the receipt successor was probed");
-        state
-            .bindings
-            .get_mut(&ordinal)
-            .expect("binding exists")
-            .next_inbox_sequence
-            .allocate()
-            .expect("the inbox successor was probed");
-        state
-            .bindings
-            .get_mut(&ordinal)
-            .expect("binding exists")
-            .accepted
-            .push_back(RawIngressEnvelope {
-                identity,
-                event,
-                settlement,
-            });
-        state.unsettled_receipts += 1;
-        let unsettled_after_accept = state.unsettled_receipts;
-        state.trace = trace;
-        Ok(RawCommitReceipt {
-            settled,
-            unsettled_after_accept,
-        })
+        return Err(CalcFlowError::InvalidArgument {
+            field: path,
+            message: reason,
+        });
+    }
+    let (receipt, inbox) = probe_accept_sequences(state, ordinal)?;
+    if let Err(error) = state.trace.record_live_admission(true) {
+        mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
+        return Err(error);
+    }
+    let identity = AcceptedEnvelopeIdentity {
+        binding,
+        binding_ordinal: ordinal,
+        admission_attempt: attempt,
+        receipt_sequence: receipt,
+        inbox_sequence: inbox,
+        upstream_position,
+    };
+    Ok(commit_accepted_envelope(state, ordinal, identity, event))
+}
+
+fn submit_now_recorded(
+    state: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+    binding: BindingIdentity,
+    event: RawIngressEvent,
+    upstream_position: RawUpstreamPosition,
+    attempt: AdmissionAttemptOrdinal,
+) -> Result<RawCommitReceipt> {
+    let trace_coordinates = match state.trace.next_coordinates() {
+        Ok(coordinates) => coordinates,
+        Err(error) => {
+            mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
+            return Err(error);
+        }
+    };
+    let observed_gate = state
+        .bindings
+        .get(&ordinal)
+        .expect("ordinal map and admission bindings are constructed together")
+        .gate
+        .clone();
+    let kind = event.kind();
+    if let Some((path, reason)) = admission_rejection(state, ordinal, &binding) {
+        let record = AdmissionAttemptRecord {
+            trace_record_ordinal: trace_coordinates.0,
+            trace_position: trace_coordinates.1,
+            attempt_ordinal: attempt,
+            binding,
+            binding_ordinal: ordinal,
+            event_kind: kind,
+            upstream_position,
+            observed_gate,
+            decision: AdmissionDecisionRecord::ImmediateRejected {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+        };
+        append_recorded_admission(state, record)?;
+        return Err(CalcFlowError::InvalidArgument {
+            field: path,
+            message: reason,
+        });
+    }
+    let (receipt, inbox) = probe_accept_sequences(state, ordinal)?;
+    let identity = AcceptedEnvelopeIdentity {
+        binding: binding.clone(),
+        binding_ordinal: ordinal,
+        admission_attempt: attempt,
+        receipt_sequence: receipt,
+        inbox_sequence: inbox,
+        upstream_position: upstream_position.clone(),
+    };
+    let record = AdmissionAttemptRecord {
+        trace_record_ordinal: trace_coordinates.0,
+        trace_position: trace_coordinates.1,
+        attempt_ordinal: attempt,
+        binding,
+        binding_ordinal: ordinal,
+        event_kind: kind,
+        upstream_position,
+        observed_gate,
+        decision: AdmissionDecisionRecord::Accepted {
+            accepted: identity.clone(),
+        },
+    };
+    append_recorded_admission(state, record)?;
+    Ok(commit_accepted_envelope_after_attempt(
+        state, ordinal, identity, event,
+    ))
+}
+
+fn admission_rejection(
+    state: &AdmissionState,
+    ordinal: BindingOrdinal,
+    binding: &BindingIdentity,
+) -> Option<(String, String)> {
+    let binding_state = state
+        .bindings
+        .get(&ordinal)
+        .expect("ordinal map and admission bindings are constructed together");
+    if binding_state.gate.state != AdmissionGateState::Open {
+        return Some(rejection_for_gate(
+            binding.as_str(),
+            binding_state.gate.state,
+        ));
+    }
+    if binding_state.accepted.len() >= state.capacity {
+        return Some((
+            format!("runtime.progress.admission.{}.capacity", binding.as_str()),
+            "per-binding raw inbox capacity is exhausted".to_string(),
+        ));
+    }
+    None
+}
+
+fn probe_accept_sequences(
+    state: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+) -> Result<(ReceiptSequence, InboxSequence)> {
+    let receipt_probe = match state.next_receipt_sequence.checked_peek_and_successor() {
+        Ok(probe) => probe,
+        Err(error) => {
+            mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
+            return Err(error);
+        }
+    };
+    let inbox_probe = match state
+        .bindings
+        .get(&ordinal)
+        .expect("binding exists")
+        .next_inbox_sequence
+        .checked_peek_and_successor()
+    {
+        Ok(probe) => probe,
+        Err(error) => {
+            mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
+            return Err(error);
+        }
+    };
+    Ok((
+        ReceiptSequence(receipt_probe.0),
+        InboxSequence(inbox_probe.0),
+    ))
+}
+
+fn append_recorded_admission(
+    state: &mut AdmissionState,
+    record: AdmissionAttemptRecord,
+) -> Result<()> {
+    let mut trace = state.trace.clone();
+    if let Err(error) = trace.append(ProgressTraceRecord::Admission(record)) {
+        mark_admission_fatal(state, DriverFailurePhase::AdmissionDecision, &error);
+        return Err(error);
+    }
+    state
+        .next_admission_attempt
+        .allocate()
+        .expect("the attempt successor was probed");
+    state.trace = trace;
+    Ok(())
+}
+
+fn commit_accepted_envelope(
+    state: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+    identity: AcceptedEnvelopeIdentity,
+    event: RawIngressEvent,
+) -> RawCommitReceipt {
+    state
+        .next_admission_attempt
+        .allocate()
+        .expect("the attempt successor was probed");
+    commit_accepted_envelope_after_attempt(state, ordinal, identity, event)
+}
+
+fn commit_accepted_envelope_after_attempt(
+    state: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+    identity: AcceptedEnvelopeIdentity,
+    event: RawIngressEvent,
+) -> RawCommitReceipt {
+    let (settlement, settled) = oneshot::channel();
+    state
+        .next_receipt_sequence
+        .allocate()
+        .expect("the receipt successor was probed");
+    let binding_state = state.bindings.get_mut(&ordinal).expect("binding exists");
+    binding_state
+        .next_inbox_sequence
+        .allocate()
+        .expect("the inbox successor was probed");
+    binding_state.accepted.push_back(RawIngressEnvelope {
+        identity,
+        event: Some(event),
+        settlement,
+    });
+    state.unsettled_receipts += 1;
+    RawCommitReceipt {
+        settled,
+        unsettled_after_accept: state.unsettled_receipts,
     }
 }
 
@@ -1368,6 +1524,40 @@ struct DriverProgressState {
     bindings: BTreeMap<BindingOrdinal, BindingProgressState>,
     aggregate: MultiInputProgress,
     timer_heap: BTreeMap<TimerIdentity, CurrentTimer>,
+    min_timer_deadline: Option<LogicalInstant>,
+}
+
+impl DriverProgressState {
+    const fn has_due_timers(&self, now: LogicalInstant) -> bool {
+        matches!(self.min_timer_deadline, Some(deadline) if deadline.0 <= now.0)
+    }
+
+    fn insert_timer(&mut self, identity: TimerIdentity, current: CurrentTimer) {
+        self.timer_heap.insert(identity, current);
+        self.min_timer_deadline = Some(
+            self.min_timer_deadline
+                .map_or(identity.deadline, |existing| {
+                    existing.min(identity.deadline)
+                }),
+        );
+    }
+
+    fn remove_timer_entry(&mut self, identity: &TimerIdentity) {
+        if self.timer_heap.remove(identity).is_some()
+            && self.min_timer_deadline == Some(identity.deadline)
+        {
+            self.refresh_min_timer_deadline();
+        }
+    }
+
+    fn clear_timers(&mut self) {
+        self.timer_heap.clear();
+        self.min_timer_deadline = None;
+    }
+
+    fn refresh_min_timer_deadline(&mut self) {
+        self.min_timer_deadline = self.timer_heap.keys().map(|id| id.deadline).min();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1454,7 +1644,12 @@ impl ReadyStep {
         match self {
             Self::Raw(raw) => ReadyItemIdentity::Raw {
                 accepted: raw.envelope.identity.clone(),
-                event_kind: raw.envelope.event.kind(),
+                event_kind: raw
+                    .envelope
+                    .event
+                    .as_ref()
+                    .expect("unevaluated raw envelope owns its event")
+                    .kind(),
             },
             Self::Timer(timer) => ReadyItemIdentity::Timer(timer.identity),
         }
@@ -1712,6 +1907,7 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
                 aggregate: MultiInputProgress::new(progress_bindings.keys().copied()),
                 bindings: progress_bindings,
                 timer_heap: BTreeMap::new(),
+                min_timer_deadline: None,
             },
             next_drain_epoch: CheckedSemanticAllocator::new(
                 0,
@@ -1768,24 +1964,17 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
 
     pub(crate) fn has_ready(&self) -> bool {
         let now = self.clock.coordinate().instant;
-        self.admission
-            .lock()
-            .bindings
-            .values()
-            .any(|binding| !binding.accepted.is_empty())
+        self.state.has_due_timers(now)
             || self
-                .state
-                .timer_heap
-                .keys()
-                .any(|identity| identity.deadline <= now)
+                .admission
+                .lock()
+                .bindings
+                .values()
+                .any(|binding| !binding.accepted.is_empty())
     }
 
-    pub(crate) fn next_central_wake(&self) -> Option<LogicalInstant> {
-        self.state
-            .timer_heap
-            .keys()
-            .map(|identity| identity.deadline)
-            .min()
+    pub(crate) const fn next_central_wake(&self) -> Option<LogicalInstant> {
+        self.state.min_timer_deadline
     }
 
     pub(crate) fn drain_ready(&mut self) -> Result<CommittedDrain> {
@@ -1823,10 +2012,6 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         ))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "finite-snapshot arbitration stays visible as one transactional state machine"
-    )]
     fn drain_ready_inner(&mut self) -> Result<CommittedDrain> {
         let coordinate = self.clock.coordinate();
         let epoch = match self.next_drain_epoch.checked_peek_and_successor() {
@@ -1840,9 +2025,12 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
                 );
             }
         };
-        let frozen_result = {
+        let (is_live, frozen_result) = {
             let mut admission = self.admission.lock();
-            freeze_admission(&mut admission, epoch)
+            (
+                admission.trace.is_live(),
+                freeze_admission(&mut admission, epoch),
+            )
         };
         let frozen = match frozen_result {
             Ok(frozen) => frozen,
@@ -1871,62 +2059,15 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         }
         let mut steps = ready_steps(&mut scratch, frozen.selected, coordinate);
         steps.sort_by_key(ReadyStep::key);
-        let identities = steps.iter().map(ReadyStep::identity).collect::<Vec<_>>();
-        let keys = steps.iter().map(ReadyStep::key).collect::<Vec<_>>();
-        let due_timers = steps
-            .iter()
-            .filter_map(|step| match step {
-                ReadyStep::Timer(timer) => Some(timer.identity),
-                ReadyStep::Raw(_) => None,
-            })
-            .collect::<Vec<_>>();
-        let mut selected_envelopes = Vec::new();
-        let mut emissions = Vec::new();
-        let mut end_ordinals = Vec::new();
-        let mut first_error = None;
-        for step in steps {
-            match step {
-                ReadyStep::Raw(raw) => {
-                    if first_error.is_none() {
-                        match evaluate_raw(
-                            &mut scratch,
-                            raw.key,
-                            &raw.envelope,
-                            &mut emissions,
-                            &mut end_ordinals,
-                        ) {
-                            Ok(()) => {}
-                            Err(error) => first_error = Some(error),
-                        }
-                    }
-                    selected_envelopes.push(raw.envelope);
-                }
-                ReadyStep::Timer(timer) if first_error.is_none() => {
-                    if let Err(error) = evaluate_timer(&mut scratch, timer, &mut emissions) {
-                        first_error = Some(error);
-                    }
-                }
-                ReadyStep::Timer(_) => {}
-            }
-        }
-        let key_range =
-            keys.first()
-                .zip(keys.last())
-                .map_or(ReadyKeyRange::Empty, |(first, last)| {
-                    ReadyKeyRange::Inclusive {
-                        first: *first,
-                        last: *last,
-                    }
-                });
-        if let Some(error) = first_error {
+        let trace_meta = build_drain_trace_meta(&steps, is_live);
+        let eval = evaluate_ready_steps(&mut scratch, steps);
+        if let Some(error) = eval.first_error {
             return self.commit_failed_drain(
                 epoch,
                 coordinate,
                 &frozen.fences,
-                identities,
-                key_range,
-                due_timers,
-                selected_envelopes,
+                trace_meta,
+                eval.selected_envelopes,
                 error,
             );
         }
@@ -1934,13 +2075,11 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
             epoch,
             coordinate,
             &frozen.fences,
-            identities,
-            key_range,
-            due_timers,
-            selected_envelopes,
-            end_ordinals,
+            trace_meta,
+            eval.selected_envelopes,
+            eval.end_ordinals,
             scratch,
-            emissions,
+            eval.emissions,
         )
     }
 
@@ -1969,53 +2108,8 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         };
         let mut admission = self.admission.lock();
         requeue_frozen_selection(&mut admission, selected);
-        let ordinals = admission.bindings.keys().copied().collect::<Vec<_>>();
-        let traced_cleanup = (|| -> Result<_> {
-            let (transitions, _) = plan_terminal_transitions(
-                &admission,
-                &ordinals,
-                AdmissionGateState::ClosedFatal,
-                TerminalTransitionCause::Fatal,
-                coordinate,
-                None,
-            )?;
-            let identities = transitions
-                .iter()
-                .flat_map(|transition| transition.extracted_tail.iter().cloned())
-                .collect::<Vec<_>>();
-            let mut trace = admission.trace.clone();
-            let (ordinal, position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::DriverPhaseFailure {
-                trace_record_ordinal: ordinal,
-                trace_position: position,
-                error: phase_error.clone(),
-            })?;
-            let (ordinal, position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::Terminal(TerminalTransitionRecord {
-                trace_record_ordinal: ordinal,
-                trace_position: position,
-                cause: TerminalTransitionCause::Fatal,
-                driver_clock: coordinate,
-                owning_drain: None,
-                transitions_in_binding_order: transitions.clone(),
-            }))?;
-            for identity in &identities {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: identity.clone(),
-                    owner: SettlementOwner::Terminal {
-                        cause: TerminalTransitionCause::Fatal,
-                        owning_drain: None,
-                    },
-                    disposition: SettlementDisposition::Fatal,
-                }))?;
-            }
-            Ok((trace, transitions))
-        })();
         let mut queued = Vec::new();
-        match traced_cleanup {
+        match stage_fatal_phase_trace(&admission, coordinate, phase_error) {
             Ok((trace, transitions)) => {
                 commit_terminal_transitions(&mut admission, &transitions, &mut queued);
                 admission.trace = trace;
@@ -2033,19 +2127,22 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
             .expect("fatal cleanup extracts every accepted receipt exactly once");
         debug_assert_eq!(admission.unsettled_receipts, 0);
         drop(admission);
-        self.state.timer_heap.clear();
-        for binding in self.state.bindings.values_mut() {
-            binding.watermark_timer = None;
-            binding.idle_timer = None;
-        }
+        self.clear_all_timers();
         self.phase = DriverPhase::Terminal;
         settle_failure(queued, &path, &reason);
         Err(error)
     }
 
+    fn clear_all_timers(&mut self) {
+        self.state.clear_timers();
+        for binding in self.state.bindings.values_mut() {
+            binding.watermark_timer = None;
+            binding.idle_timer = None;
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "the commit boundary consumes the complete validated drain transaction"
     )]
     fn commit_successful_drain(
@@ -2053,9 +2150,7 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         epoch: DrainEpoch,
         coordinate: DriverClockCoordinate,
         fences: &[InboxFenceCoordinate],
-        identities: Vec<ReadyItemIdentity>,
-        key_range: ReadyKeyRange,
-        due_timers: Vec<TimerIdentity>,
+        trace_meta: DrainTraceMeta,
         selected: Vec<RawIngressEnvelope>,
         mut end_ordinals: Vec<BindingOrdinal>,
         scratch: DriverProgressState,
@@ -2064,125 +2159,32 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         end_ordinals.sort();
         end_ordinals.dedup();
         let mut admission = self.admission.lock();
-        let mut trace = admission.trace.clone();
-        let drain_record = (|| -> Result<()> {
-            let (record_ordinal, record_position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::Drain(DrainEpochRecord {
-                trace_record_ordinal: record_ordinal,
-                trace_position: record_position,
-                epoch,
-                driver_clock: coordinate,
-                inbox_fences: fences.to_owned(),
-                selected_items_in_ready_order: identities,
-                selected_key_range: key_range,
-                due_timers_in_ready_order: due_timers,
-                outcome: DrainEpochOutcomeRecord::Committed,
-            }))
-        })();
-        if let Err(error) = drain_record {
-            drop(admission);
-            return self.fatal_phase_cleanup(
-                DriverFailurePhase::ReplayRecordValidation,
-                error,
-                selected,
-                coordinate,
-            );
-        }
-        let (transitions, mut tails) =
-            match plan_end_transitions(&admission, &end_ordinals, coordinate, Some(epoch)) {
-                Ok(planned) => planned,
-                Err(error) => {
-                    drop(admission);
-                    return self.fatal_phase_cleanup(
-                        DriverFailurePhase::GateClosePlanning,
-                        error,
-                        selected,
-                        coordinate,
-                    );
-                }
-            };
-        let tail_identities = transitions
-            .iter()
-            .flat_map(|transition| transition.extracted_tail.iter().cloned())
-            .collect::<Vec<_>>();
-        let settlement_trace = (|| -> Result<()> {
-            if !transitions.is_empty() {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Terminal(TerminalTransitionRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    cause: TerminalTransitionCause::EndCommit,
-                    driver_clock: coordinate,
-                    owning_drain: Some(epoch),
-                    transitions_in_binding_order: transitions.clone(),
-                }))?;
+        let trace_context = DrainTraceContext {
+            epoch,
+            coordinate,
+            fences,
+            selected: &selected,
+        };
+        let (transitions, mut tails) = match stage_successful_drain_trace(
+            &mut admission,
+            trace_context,
+            trace_meta,
+            &end_ordinals,
+        ) {
+            Ok(planned) => planned,
+            Err((phase, error)) => {
+                drop(admission);
+                return self.fatal_phase_cleanup(phase, error, selected, coordinate);
             }
-            for envelope in &selected {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: envelope.identity.clone(),
-                    owner: SettlementOwner::Drain(epoch),
-                    disposition: SettlementDisposition::CommitSuccess,
-                }))?;
-            }
-            for identity in &tail_identities {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: identity.clone(),
-                    owner: SettlementOwner::Terminal {
-                        cause: TerminalTransitionCause::EndCommit,
-                        owning_drain: Some(epoch),
-                    },
-                    disposition: SettlementDisposition::PostEndTailReject,
-                }))?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = settlement_trace {
-            drop(admission);
-            return self.fatal_phase_cleanup(
-                DriverFailurePhase::SettlementPlanning,
-                error,
-                selected,
-                coordinate,
-            );
-        }
-        self.next_drain_epoch
-            .allocate()
-            .expect("drain epoch successor was reserved before freezing admission");
-        for fence in fences {
-            admission
-                .bindings
-                .get_mut(&fence.binding_ordinal)
-                .expect("fence binding exists")
-                .next_fence_sequence
-                .allocate()
-                .expect("fence successor was reserved before freezing admission");
-        }
-        commit_end_transitions(&mut admission, &transitions, &mut tails);
-        for fence in fences {
-            admission
-                .bindings
-                .get_mut(&fence.binding_ordinal)
-                .expect("fence binding exists")
-                .last_completed_fence = Some(*fence);
-        }
-        for envelope in &selected {
-            admission
-                .bindings
-                .get_mut(&envelope.identity.binding_ordinal)
-                .expect("selected binding exists")
-                .last_committed_upstream = Some(envelope.identity.upstream_position.clone());
-        }
-        admission.unsettled_receipts = admission
-            .unsettled_receipts
-            .checked_sub(selected.len() + tails.len())
-            .expect("settlement membership is a subset of accepted receipts");
-        admission.trace = trace;
+        };
+        finalize_successful_drain_admission(
+            &mut self.next_drain_epoch,
+            &mut admission,
+            fences,
+            &transitions,
+            &mut tails,
+            &selected,
+        );
         drop(admission);
         self.state = scratch;
         let committed_inputs = settle_success(selected);
@@ -2198,10 +2200,89 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
             terminal_tail_failures,
         })
     }
+}
 
+#[derive(Clone, Copy)]
+struct DrainTraceContext<'a> {
+    epoch: DrainEpoch,
+    coordinate: DriverClockCoordinate,
+    fences: &'a [InboxFenceCoordinate],
+    selected: &'a [RawIngressEnvelope],
+}
+
+fn stage_successful_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    trace_meta: DrainTraceMeta,
+    end_ordinals: &[BindingOrdinal],
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    match trace_meta {
+        DrainTraceMeta::Live {
+            selected_items,
+            due_timers,
+        } if admission.trace.is_live() => stage_live_successful_drain_trace(
+            admission,
+            context,
+            selected_items,
+            due_timers,
+            end_ordinals,
+        ),
+        DrainTraceMeta::Recorded(recorded) => {
+            stage_recorded_successful_drain_trace(admission, context, recorded, end_ordinals)
+        }
+        DrainTraceMeta::Live { .. } => {
+            unreachable!("live drain trace metadata only pairs with live trace mode")
+        }
+    }
+}
+
+fn finalize_successful_drain_admission(
+    next_drain_epoch: &mut CheckedSemanticAllocator,
+    admission: &mut AdmissionState,
+    fences: &[InboxFenceCoordinate],
+    transitions: &[BindingGateTransitionRecord],
+    tails: &mut Vec<RawIngressEnvelope>,
+    selected: &[RawIngressEnvelope],
+) {
+    next_drain_epoch
+        .allocate()
+        .expect("drain epoch successor was reserved before freezing admission");
+    for fence in fences {
+        admission
+            .bindings
+            .get_mut(&fence.binding_ordinal)
+            .expect("fence binding exists")
+            .next_fence_sequence
+            .allocate()
+            .expect("fence successor was reserved before freezing admission");
+    }
+    commit_end_transitions(admission, transitions, tails);
+    for fence in fences {
+        admission
+            .bindings
+            .get_mut(&fence.binding_ordinal)
+            .expect("fence binding exists")
+            .last_completed_fence = Some(*fence);
+    }
+    for envelope in selected {
+        admission
+            .bindings
+            .get_mut(&envelope.identity.binding_ordinal)
+            .expect("selected binding exists")
+            .last_committed_upstream = Some(envelope.identity.upstream_position.clone());
+    }
+    admission.unsettled_receipts = admission
+        .unsettled_receipts
+        .checked_sub(selected.len() + tails.len())
+        .expect("settlement membership is a subset of accepted receipts");
+}
+
+impl<C: DriverLogicalClock> StreamProgressDriver<C> {
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "the failed commit stages its trace, terminal transition, and settlements together"
     )]
     fn commit_failed_drain(
@@ -2209,113 +2290,25 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         epoch: DrainEpoch,
         coordinate: DriverClockCoordinate,
         fences: &[InboxFenceCoordinate],
-        identities: Vec<ReadyItemIdentity>,
-        key_range: ReadyKeyRange,
-        due_timers: Vec<TimerIdentity>,
+        trace_meta: DrainTraceMeta,
         selected: Vec<RawIngressEnvelope>,
         error: SelectedItemError,
     ) -> Result<CommittedDrain> {
         let mut admission = self.admission.lock();
-        let mut trace = admission.trace.clone();
-        let drain_record = (|| -> Result<()> {
-            let (ordinal, position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::Drain(DrainEpochRecord {
-                trace_record_ordinal: ordinal,
-                trace_position: position,
-                epoch,
-                driver_clock: coordinate,
-                inbox_fences: fences.to_owned(),
-                selected_items_in_ready_order: identities,
-                selected_key_range: key_range,
-                due_timers_in_ready_order: due_timers,
-                outcome: DrainEpochOutcomeRecord::SelectedItemFailed {
-                    first_error_key: error.first_error_key,
-                    path: error.failure.path.to_string(),
-                    reason: error.failure.reason.to_string(),
-                },
-            }))
-        })();
-        if let Err(trace_error) = drain_record {
-            drop(admission);
-            return self.fatal_phase_cleanup(
-                DriverFailurePhase::ReplayRecordValidation,
-                trace_error,
-                selected,
-                coordinate,
-            );
-        }
-        let ordinals = admission.bindings.keys().copied().collect::<Vec<_>>();
-        let transition_result = plan_terminal_transitions(
-            &admission,
-            &ordinals,
-            AdmissionGateState::ClosedFatal,
-            TerminalTransitionCause::Fatal,
+        let trace_context = DrainTraceContext {
+            epoch,
             coordinate,
-            Some(epoch),
-        );
-        let (transitions, mut queued) = match transition_result {
-            Ok(planned) => planned,
-            Err(transition_error) => {
-                drop(admission);
-                return self.fatal_phase_cleanup(
-                    DriverFailurePhase::GateClosePlanning,
-                    transition_error,
-                    selected,
-                    coordinate,
-                );
-            }
+            fences,
+            selected: &selected,
         };
-        let queued_identities = transitions
-            .iter()
-            .flat_map(|transition| transition.extracted_tail.iter().cloned())
-            .collect::<Vec<_>>();
-        let settlement_trace = (|| -> Result<()> {
-            let (ordinal, position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::Terminal(TerminalTransitionRecord {
-                trace_record_ordinal: ordinal,
-                trace_position: position,
-                cause: TerminalTransitionCause::Fatal,
-                driver_clock: coordinate,
-                owning_drain: Some(epoch),
-                transitions_in_binding_order: transitions.clone(),
-            }))?;
-            for envelope in &selected {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: envelope.identity.clone(),
-                    owner: SettlementOwner::Drain(epoch),
-                    disposition: SettlementDisposition::TransactionError {
-                        path: error.failure.path.to_string(),
-                        reason: error.failure.reason.to_string(),
-                    },
-                }))?;
-            }
-            for identity in &queued_identities {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: identity.clone(),
-                    owner: SettlementOwner::Terminal {
-                        cause: TerminalTransitionCause::Fatal,
-                        owning_drain: Some(epoch),
-                    },
-                    disposition: SettlementDisposition::Fatal,
-                }))?;
-            }
-            Ok(())
-        })();
-        if let Err(trace_error) = settlement_trace {
-            drop(admission);
-            return self.fatal_phase_cleanup(
-                DriverFailurePhase::SettlementPlanning,
-                trace_error,
-                selected,
-                coordinate,
-            );
-        }
+        let (transitions, mut queued) =
+            match stage_failed_drain_trace(&mut admission, trace_context, trace_meta, &error) {
+                Ok(planned) => planned,
+                Err((phase, trace_error)) => {
+                    drop(admission);
+                    return self.fatal_phase_cleanup(phase, trace_error, selected, coordinate);
+                }
+            };
         self.next_drain_epoch
             .allocate()
             .expect("drain epoch successor was reserved before freezing admission");
@@ -2333,9 +2326,8 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
             .unsettled_receipts
             .checked_sub(selected.len() + queued.len())
             .expect("fatal settlement membership is exact");
-        admission.trace = trace;
         drop(admission);
-        self.state.timer_heap.clear();
+        self.state.clear_timers();
         self.phase = DriverPhase::Terminal;
         settle_failure(selected, &error.failure.path, &error.failure.reason);
         settle_failure(
@@ -2379,37 +2371,7 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
                     .map(|_| ());
             }
         };
-        let queued_identities = transitions
-            .iter()
-            .flat_map(|transition| transition.extracted_tail.iter().cloned())
-            .collect::<Vec<_>>();
-        let trace_result = (|| -> Result<TraceController> {
-            let mut trace = admission.trace.clone();
-            let (ordinal, position) = trace.next_coordinates()?;
-            trace.append(ProgressTraceRecord::Terminal(TerminalTransitionRecord {
-                trace_record_ordinal: ordinal,
-                trace_position: position,
-                cause: TerminalTransitionCause::Cancellation,
-                driver_clock: coordinate,
-                owning_drain: None,
-                transitions_in_binding_order: transitions.clone(),
-            }))?;
-            for identity in &queued_identities {
-                let (ordinal, position) = trace.next_coordinates()?;
-                trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
-                    trace_record_ordinal: ordinal,
-                    trace_position: position,
-                    accepted: identity.clone(),
-                    owner: SettlementOwner::Terminal {
-                        cause: TerminalTransitionCause::Cancellation,
-                        owning_drain: None,
-                    },
-                    disposition: SettlementDisposition::Cancelled,
-                }))?;
-            }
-            Ok(trace)
-        })();
-        let trace = match trace_result {
+        let trace = match stage_cancel_trace(&admission, coordinate, &transitions) {
             Ok(trace) => trace,
             Err(error) => {
                 drop(admission);
@@ -2430,11 +2392,7 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
             .expect("cancel settlement membership is exact");
         admission.trace = trace;
         drop(admission);
-        self.state.timer_heap.clear();
-        for binding in self.state.bindings.values_mut() {
-            binding.watermark_timer = None;
-            binding.idle_timer = None;
-        }
+        self.clear_all_timers();
         settle_failure(
             queued,
             "runtime.progress.driver.cancelled",
@@ -2629,6 +2587,7 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         };
         let (mut driver, sender) = Self::with_trace(prepared_job, clock, trace)?;
         driver.state = snapshot.payload.state;
+        driver.state.refresh_min_timer_deadline();
         driver.phase = snapshot.phase;
         driver
             .next_drain_epoch
@@ -2722,6 +2681,14 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
 
     pub(crate) fn update_status_in_place(&self, status: &mut StreamProgressStatus) {
         let admission = self.admission.lock();
+        self.update_status_with_admission(&admission, status);
+    }
+
+    fn update_status_with_admission(
+        &self,
+        admission: &AdmissionState,
+        status: &mut StreamProgressStatus,
+    ) {
         let mut counters = admission.trace.counters();
         counters.progress_emissions = self.state.aggregate.next_global_sequence();
         counters.timer_entries = u64::try_from(self.state.timer_heap.len()).unwrap_or(u64::MAX);
@@ -2732,8 +2699,8 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         status.counters = counters;
         status.unsettled_receipts = admission.unsettled_receipts;
         status.next_central_wake = self.next_central_wake();
-        self.update_binding_statuses(&admission, &mut status.bindings);
-        update_terminal_gate_cuts(&admission, &mut status.terminal_gate_cuts);
+        self.update_binding_statuses(admission, &mut status.bindings);
+        update_terminal_gate_cuts(admission, &mut status.terminal_gate_cuts);
     }
 
     fn update_binding_statuses(
@@ -3064,19 +3031,555 @@ fn ready_steps(
     steps
 }
 
+struct RecordedDrainMeta {
+    identities: Vec<ReadyItemIdentity>,
+    key_range: ReadyKeyRange,
+    due_timers: Vec<TimerIdentity>,
+}
+
+enum DrainTraceMeta {
+    Live {
+        selected_items: usize,
+        due_timers: usize,
+    },
+    Recorded(RecordedDrainMeta),
+}
+
+struct EvaluatedSteps {
+    selected_envelopes: Vec<RawIngressEnvelope>,
+    emissions: Vec<DriverEmission>,
+    end_ordinals: Vec<BindingOrdinal>,
+    first_error: Option<SelectedItemError>,
+}
+
+fn build_drain_trace_meta(steps: &[ReadyStep], is_live: bool) -> DrainTraceMeta {
+    if is_live {
+        let due_timers = steps
+            .iter()
+            .filter(|step| matches!(step, ReadyStep::Timer(_)))
+            .count();
+        return DrainTraceMeta::Live {
+            selected_items: steps.len(),
+            due_timers,
+        };
+    }
+    let identities = steps.iter().map(ReadyStep::identity).collect::<Vec<_>>();
+    let key_range =
+        steps
+            .first()
+            .zip(steps.last())
+            .map_or(ReadyKeyRange::Empty, |(first, last)| {
+                ReadyKeyRange::Inclusive {
+                    first: first.key(),
+                    last: last.key(),
+                }
+            });
+    let due_timers = steps
+        .iter()
+        .filter_map(|step| match step {
+            ReadyStep::Timer(timer) => Some(timer.identity),
+            ReadyStep::Raw(_) => None,
+        })
+        .collect::<Vec<_>>();
+    DrainTraceMeta::Recorded(RecordedDrainMeta {
+        identities,
+        key_range,
+        due_timers,
+    })
+}
+
+fn evaluate_ready_steps(
+    scratch: &mut DriverProgressState,
+    steps: Vec<ReadyStep>,
+) -> EvaluatedSteps {
+    let mut selected_envelopes = Vec::new();
+    let mut emissions = Vec::new();
+    let mut end_ordinals = Vec::new();
+    let mut first_error = None;
+    for step in steps {
+        evaluate_one_ready_step(
+            scratch,
+            step,
+            &mut selected_envelopes,
+            &mut emissions,
+            &mut end_ordinals,
+            &mut first_error,
+        );
+    }
+    EvaluatedSteps {
+        selected_envelopes,
+        emissions,
+        end_ordinals,
+        first_error,
+    }
+}
+
+fn evaluate_one_ready_step(
+    scratch: &mut DriverProgressState,
+    step: ReadyStep,
+    selected_envelopes: &mut Vec<RawIngressEnvelope>,
+    emissions: &mut Vec<DriverEmission>,
+    end_ordinals: &mut Vec<BindingOrdinal>,
+    first_error: &mut Option<SelectedItemError>,
+) {
+    match step {
+        ReadyStep::Raw(mut raw) => {
+            if first_error.is_none() {
+                let event = raw
+                    .envelope
+                    .event
+                    .take()
+                    .expect("ready raw envelope owns its event");
+                if let Err(error) = evaluate_raw_owned(
+                    scratch,
+                    raw.key,
+                    raw.envelope.identity.binding_ordinal,
+                    event,
+                    emissions,
+                    end_ordinals,
+                ) {
+                    *first_error = Some(error);
+                }
+            }
+            selected_envelopes.push(raw.envelope);
+        }
+        ReadyStep::Timer(timer) => {
+            if first_error.is_none()
+                && let Err(error) = evaluate_timer(scratch, timer, emissions)
+            {
+                *first_error = Some(error);
+            }
+        }
+    }
+}
+
+fn stage_live_successful_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    selected_items: usize,
+    due_timers: usize,
+    end_ordinals: &[BindingOrdinal],
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    if !admission.trace.has_live_room(1) {
+        return Err((
+            DriverFailurePhase::ReplayRecordValidation,
+            CalcFlowError::InvalidArgument {
+                field: "runtime.progress.counters.trace_record".into(),
+                message: "trace record coordinate exhausted".into(),
+            },
+        ));
+    }
+    let (transitions, tails) = plan_end_transitions(
+        admission,
+        end_ordinals,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
+    let post_end_tail_settlements: u64 = transitions
+        .iter()
+        .map(|transition| u64::try_from(transition.extracted_tail.len()).unwrap_or(u64::MAX))
+        .fold(0_u64, u64::saturating_add);
+    let stats = LiveDrainCommitStats {
+        inbox_fences: u64::try_from(context.fences.len()).unwrap_or(u64::MAX),
+        selected_items: u64::try_from(selected_items).unwrap_or(u64::MAX),
+        due_timers: u64::try_from(due_timers).unwrap_or(u64::MAX),
+        gate_transitions: u64::try_from(transitions.len()).unwrap_or(u64::MAX),
+        commit_settlements: u64::try_from(context.selected.len()).unwrap_or(u64::MAX),
+        post_end_tail_settlements,
+    };
+    admission
+        .trace
+        .record_live_drain_commit(stats)
+        .map_err(|error| (DriverFailurePhase::SettlementPlanning, error))?;
+    Ok((transitions, tails))
+}
+
+fn stage_recorded_successful_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
+    end_ordinals: &[BindingOrdinal],
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    let mut trace = admission.trace.clone();
+    append_drain_record(
+        &mut trace,
+        context,
+        recorded,
+        DrainEpochOutcomeRecord::Committed,
+    )
+    .map_err(|error| (DriverFailurePhase::ReplayRecordValidation, error))?;
+    let (transitions, tails) = plan_end_transitions(
+        admission,
+        end_ordinals,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
+    append_end_commit_settlements(
+        &mut trace,
+        context.epoch,
+        context.coordinate,
+        &transitions,
+        context.selected,
+    )
+    .map_err(|error| (DriverFailurePhase::SettlementPlanning, error))?;
+    admission.trace = trace;
+    Ok((transitions, tails))
+}
+
+fn append_drain_record(
+    trace: &mut TraceController,
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
+    outcome: DrainEpochOutcomeRecord,
+) -> Result<()> {
+    let (record_ordinal, record_position) = trace.next_coordinates()?;
+    trace.append(ProgressTraceRecord::Drain(DrainEpochRecord {
+        trace_record_ordinal: record_ordinal,
+        trace_position: record_position,
+        epoch: context.epoch,
+        driver_clock: context.coordinate,
+        inbox_fences: context.fences.to_owned(),
+        selected_items_in_ready_order: recorded.identities,
+        selected_key_range: recorded.key_range,
+        due_timers_in_ready_order: recorded.due_timers,
+        outcome,
+    }))
+}
+
+fn append_terminal_record(
+    trace: &mut TraceController,
+    cause: TerminalTransitionCause,
+    coordinate: DriverClockCoordinate,
+    owning_drain: Option<DrainEpoch>,
+    transitions: &[BindingGateTransitionRecord],
+) -> Result<()> {
+    let (ordinal, position) = trace.next_coordinates()?;
+    trace.append(ProgressTraceRecord::Terminal(TerminalTransitionRecord {
+        trace_record_ordinal: ordinal,
+        trace_position: position,
+        cause,
+        driver_clock: coordinate,
+        owning_drain,
+        transitions_in_binding_order: transitions.to_vec(),
+    }))
+}
+
+fn append_settlement_record(
+    trace: &mut TraceController,
+    accepted: AcceptedEnvelopeIdentity,
+    owner: SettlementOwner,
+    disposition: SettlementDisposition,
+) -> Result<()> {
+    let (ordinal, position) = trace.next_coordinates()?;
+    trace.append(ProgressTraceRecord::Settlement(SettlementRecord {
+        trace_record_ordinal: ordinal,
+        trace_position: position,
+        accepted,
+        owner,
+        disposition,
+    }))
+}
+
+fn stage_fatal_phase_trace(
+    admission: &AdmissionState,
+    coordinate: DriverClockCoordinate,
+    phase_error: DriverPhaseError,
+) -> Result<(TraceController, Vec<BindingGateTransitionRecord>)> {
+    let ordinals = admission.bindings.keys().copied().collect::<Vec<_>>();
+    let (transitions, _) = plan_terminal_transitions(
+        admission,
+        &ordinals,
+        AdmissionGateState::ClosedFatal,
+        TerminalTransitionCause::Fatal,
+        coordinate,
+        None,
+    )?;
+    let mut trace = admission.trace.clone();
+    let (ordinal, position) = trace.next_coordinates()?;
+    trace.append(ProgressTraceRecord::DriverPhaseFailure {
+        trace_record_ordinal: ordinal,
+        trace_position: position,
+        error: phase_error,
+    })?;
+    append_terminal_record(
+        &mut trace,
+        TerminalTransitionCause::Fatal,
+        coordinate,
+        None,
+        &transitions,
+    )?;
+    for identity in transitions
+        .iter()
+        .flat_map(|transition| transition.extracted_tail.iter())
+    {
+        append_settlement_record(
+            &mut trace,
+            identity.clone(),
+            SettlementOwner::Terminal {
+                cause: TerminalTransitionCause::Fatal,
+                owning_drain: None,
+            },
+            SettlementDisposition::Fatal,
+        )?;
+    }
+    Ok((trace, transitions))
+}
+
+fn stage_cancel_trace(
+    admission: &AdmissionState,
+    coordinate: DriverClockCoordinate,
+    transitions: &[BindingGateTransitionRecord],
+) -> Result<TraceController> {
+    let mut trace = admission.trace.clone();
+    append_terminal_record(
+        &mut trace,
+        TerminalTransitionCause::Cancellation,
+        coordinate,
+        None,
+        transitions,
+    )?;
+    for identity in transitions
+        .iter()
+        .flat_map(|transition| transition.extracted_tail.iter())
+    {
+        append_settlement_record(
+            &mut trace,
+            identity.clone(),
+            SettlementOwner::Terminal {
+                cause: TerminalTransitionCause::Cancellation,
+                owning_drain: None,
+            },
+            SettlementDisposition::Cancelled,
+        )?;
+    }
+    Ok(trace)
+}
+
+fn append_end_commit_settlements(
+    trace: &mut TraceController,
+    epoch: DrainEpoch,
+    coordinate: DriverClockCoordinate,
+    transitions: &[BindingGateTransitionRecord],
+    selected: &[RawIngressEnvelope],
+) -> Result<()> {
+    if !transitions.is_empty() {
+        append_terminal_record(
+            trace,
+            TerminalTransitionCause::EndCommit,
+            coordinate,
+            Some(epoch),
+            transitions,
+        )?;
+    }
+    for envelope in selected {
+        append_settlement_record(
+            trace,
+            envelope.identity.clone(),
+            SettlementOwner::Drain(epoch),
+            SettlementDisposition::CommitSuccess,
+        )?;
+    }
+    for identity in transitions
+        .iter()
+        .flat_map(|transition| transition.extracted_tail.iter())
+    {
+        append_settlement_record(
+            trace,
+            identity.clone(),
+            SettlementOwner::Terminal {
+                cause: TerminalTransitionCause::EndCommit,
+                owning_drain: Some(epoch),
+            },
+            SettlementDisposition::PostEndTailReject,
+        )?;
+    }
+    Ok(())
+}
+
+fn stage_failed_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    trace_meta: DrainTraceMeta,
+    error: &SelectedItemError,
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    match trace_meta {
+        DrainTraceMeta::Live {
+            selected_items,
+            due_timers,
+        } if admission.trace.is_live() => {
+            stage_live_failed_drain_trace(admission, context, selected_items, due_timers)
+        }
+        DrainTraceMeta::Recorded(recorded) => {
+            stage_recorded_failed_drain_trace(admission, context, recorded, error)
+        }
+        DrainTraceMeta::Live { .. } => {
+            unreachable!("live drain trace metadata only pairs with live trace mode")
+        }
+    }
+}
+
+fn stage_live_failed_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    selected_items: usize,
+    due_timers: usize,
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    if !admission.trace.has_live_room(1) {
+        return Err((
+            DriverFailurePhase::ReplayRecordValidation,
+            CalcFlowError::InvalidArgument {
+                field: "runtime.progress.counters.trace_record".into(),
+                message: "trace record coordinate exhausted".into(),
+            },
+        ));
+    }
+    let ordinals = admission.bindings.keys().copied().collect::<Vec<_>>();
+    let (transitions, queued) = plan_terminal_transitions(
+        admission,
+        &ordinals,
+        AdmissionGateState::ClosedFatal,
+        TerminalTransitionCause::Fatal,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|error| (DriverFailurePhase::GateClosePlanning, error))?;
+    let fatal_settlements: u64 = transitions
+        .iter()
+        .map(|transition| u64::try_from(transition.extracted_tail.len()).unwrap_or(u64::MAX))
+        .fold(0_u64, u64::saturating_add);
+    let stats = LiveDrainFailureStats {
+        inbox_fences: u64::try_from(context.fences.len()).unwrap_or(u64::MAX),
+        selected_items: u64::try_from(selected_items).unwrap_or(u64::MAX),
+        due_timers: u64::try_from(due_timers).unwrap_or(u64::MAX),
+        gate_transitions: u64::try_from(transitions.len()).unwrap_or(u64::MAX),
+        transaction_error_settlements: u64::try_from(context.selected.len()).unwrap_or(u64::MAX),
+        fatal_settlements,
+    };
+    admission
+        .trace
+        .record_live_failed_drain(stats)
+        .map_err(|error| (DriverFailurePhase::SettlementPlanning, error))?;
+    Ok((transitions, queued))
+}
+
+fn stage_recorded_failed_drain_trace(
+    admission: &mut AdmissionState,
+    context: DrainTraceContext<'_>,
+    recorded: RecordedDrainMeta,
+    error: &SelectedItemError,
+) -> std::result::Result<
+    (Vec<BindingGateTransitionRecord>, Vec<RawIngressEnvelope>),
+    (DriverFailurePhase, CalcFlowError),
+> {
+    let mut trace = admission.trace.clone();
+    append_drain_record(
+        &mut trace,
+        context,
+        recorded,
+        DrainEpochOutcomeRecord::SelectedItemFailed {
+            first_error_key: error.first_error_key,
+            path: error.failure.path.to_string(),
+            reason: error.failure.reason.to_string(),
+        },
+    )
+    .map_err(|trace_error| (DriverFailurePhase::ReplayRecordValidation, trace_error))?;
+    let ordinals = admission.bindings.keys().copied().collect::<Vec<_>>();
+    let (transitions, queued) = plan_terminal_transitions(
+        admission,
+        &ordinals,
+        AdmissionGateState::ClosedFatal,
+        TerminalTransitionCause::Fatal,
+        context.coordinate,
+        Some(context.epoch),
+    )
+    .map_err(|transition_error| (DriverFailurePhase::GateClosePlanning, transition_error))?;
+    append_failed_drain_settlements(
+        &mut trace,
+        context.epoch,
+        context.coordinate,
+        &transitions,
+        context.selected,
+        error,
+    )
+    .map_err(|trace_error| (DriverFailurePhase::SettlementPlanning, trace_error))?;
+    admission.trace = trace;
+    Ok((transitions, queued))
+}
+
+fn append_failed_drain_settlements(
+    trace: &mut TraceController,
+    epoch: DrainEpoch,
+    coordinate: DriverClockCoordinate,
+    transitions: &[BindingGateTransitionRecord],
+    selected: &[RawIngressEnvelope],
+    error: &SelectedItemError,
+) -> Result<()> {
+    append_terminal_record(
+        trace,
+        TerminalTransitionCause::Fatal,
+        coordinate,
+        Some(epoch),
+        transitions,
+    )?;
+    for envelope in selected {
+        append_settlement_record(
+            trace,
+            envelope.identity.clone(),
+            SettlementOwner::Drain(epoch),
+            SettlementDisposition::TransactionError {
+                path: error.failure.path.to_string(),
+                reason: error.failure.reason.to_string(),
+            },
+        )?;
+    }
+    for identity in transitions
+        .iter()
+        .flat_map(|transition| transition.extracted_tail.iter())
+    {
+        append_settlement_record(
+            trace,
+            identity.clone(),
+            SettlementOwner::Terminal {
+                cause: TerminalTransitionCause::Fatal,
+                owning_drain: Some(epoch),
+            },
+            SettlementDisposition::Fatal,
+        )?;
+    }
+    Ok(())
+}
+
 fn preflight_ready_key_allocations(
     state: &DriverProgressState,
     selected: &[RawIngressEnvelope],
 ) -> Result<()> {
-    let mut counts = BTreeMap::<BindingOrdinal, usize>::new();
+    let mut counts = SmallVec::<[(BindingOrdinal, usize); 8]>::new();
     for envelope in selected {
-        let count = counts.entry(envelope.identity.binding_ordinal).or_default();
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| CalcFlowError::InvalidArgument {
-                field: "runtime.progress.ready_key.selected_count".into(),
-                message: "selected input count exceeds the platform range".into(),
-            })?;
+        let ordinal = envelope.identity.binding_ordinal;
+        if let Some((_, count)) = counts.iter_mut().find(|(ord, _)| *ord == ordinal) {
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| CalcFlowError::InvalidArgument {
+                    field: "runtime.progress.ready_key.selected_count".into(),
+                    message: "selected input count exceeds the platform range".into(),
+                })?;
+        } else {
+            counts.push((ordinal, 1));
+        }
     }
     for (ordinal, count) in counts {
         state.bindings[&ordinal]
@@ -3086,18 +3589,30 @@ fn preflight_ready_key_allocations(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the exhaustive raw-event match defines one scratch-state transition boundary"
-)]
-fn evaluate_raw(
+trait DriverEmissionSink {
+    fn push_emission(&mut self, emission: DriverEmission);
+}
+
+impl DriverEmissionSink for Vec<DriverEmission> {
+    fn push_emission(&mut self, emission: DriverEmission) {
+        self.push(emission);
+    }
+}
+
+impl DriverEmissionSink for SmallVec<[DriverEmission; 3]> {
+    fn push_emission(&mut self, emission: DriverEmission) {
+        self.push(emission);
+    }
+}
+
+fn evaluate_raw_owned<S: DriverEmissionSink>(
     state: &mut DriverProgressState,
     key: ReadyKey,
-    envelope: &RawIngressEnvelope,
-    emissions: &mut Vec<DriverEmission>,
+    ordinal: BindingOrdinal,
+    event: RawIngressEvent,
+    emissions: &mut S,
     end_ordinals: &mut Vec<BindingOrdinal>,
 ) -> std::result::Result<(), SelectedItemError> {
-    let ordinal = envelope.identity.binding_ordinal;
     let binding = state
         .bindings
         .get(&ordinal)
@@ -3112,131 +3627,167 @@ fn evaluate_raw(
             "input/control after EndOfInput is forbidden",
         ));
     }
-    match &envelope.event {
-        RawIngressEvent::Data(batch) => {
-            let binding_state = state.bindings.get_mut(&ordinal).expect("binding exists");
-            if let Some(generated) = binding_state.generated.as_mut() {
-                generated
-                    .observe_batch(batch, binding_state.prepared.identity.as_str())
-                    .map_err(|error| {
-                        selected_error(key, "runtime.progress.generated", &error.to_string())
-                    })?;
-            }
-            rearm_idle(state, ordinal, key.logical_instant).map_err(|error| {
-                selected_error(key, "runtime.progress.timers.idle", &error.to_string())
-            })?;
-            append_progress(
-                emissions,
-                state
-                    .aggregate
-                    .evaluate(ordinal, AggregateInput::Data)
-                    .map_err(|failure| SelectedItemError {
-                        first_error_key: key,
-                        failure,
-                    })?,
-            );
-            emissions.push(DriverEmission::ForwardData {
-                binding: ordinal,
-                batch: batch.clone(),
-            });
-            if state.bindings[&ordinal]
-                .prepared
-                .normalized_watermark
-                .generates_per_batch()
-            {
-                // The watermark follows its batch in FIFO order on the source edge.
-                emit_generated_watermark(state, ordinal, key, emissions)?;
-            }
-        }
+    match event {
+        RawIngressEvent::Data(batch) => evaluate_raw_data(state, key, ordinal, batch, emissions),
         RawIngressEvent::ConnectorWatermark(watermark) => {
-            if !matches!(
-                state.bindings[&ordinal].prepared.normalized_watermark,
-                NormalizedWatermarkMode::SourceProvided { .. }
-            ) {
-                return Err(selected_error(
-                    key,
-                    &format!(
-                        "sources.{}.watermark_policy",
-                        state.bindings[&ordinal].prepared.identity.as_str()
-                    ),
-                    "connector watermark is illegal in generated or disabled mode",
-                ));
-            }
-            let binding = state.bindings.get_mut(&ordinal).expect("binding exists");
-            if binding
-                .last_source_watermark
-                .is_some_and(|previous| *watermark < previous)
-            {
-                return Err(selected_error(
-                    key,
-                    &format!("sources.{}.watermark", binding.prepared.identity.as_str()),
-                    "source-provided watermark regressed",
-                ));
-            }
-            let advances = binding.last_source_watermark != Some(*watermark);
-            binding.last_source_watermark = Some(*watermark);
-            rearm_idle(state, ordinal, key.logical_instant).map_err(|error| {
-                selected_error(key, "runtime.progress.timers.idle", &error.to_string())
-            })?;
-            if advances {
-                emissions.push(DriverEmission::ForwardControl {
-                    binding: ordinal,
-                    kind: super::aggregate::ProgressEmissionKind::Watermark(*watermark),
-                });
-                append_progress(
-                    emissions,
-                    state
-                        .aggregate
-                        .evaluate(ordinal, AggregateInput::Watermark(*watermark))
-                        .map_err(|failure| SelectedItemError {
-                            first_error_key: key,
-                            failure,
-                        })?,
-                );
-            }
+            evaluate_raw_watermark(state, key, ordinal, watermark, emissions)
         }
-        RawIngressEvent::ConnectorIdle => {
-            remove_timer(state, ordinal, TimerKind::Idle);
-            emissions.push(DriverEmission::ForwardControl {
-                binding: ordinal,
-                kind: super::aggregate::ProgressEmissionKind::Idle,
-            });
-            append_progress(
-                emissions,
-                state
-                    .aggregate
-                    .evaluate(ordinal, AggregateInput::Idle)
-                    .map_err(|failure| SelectedItemError {
-                        first_error_key: key,
-                        failure,
-                    })?,
-            );
-        }
+        RawIngressEvent::ConnectorIdle => evaluate_raw_idle(state, key, ordinal, emissions),
         RawIngressEvent::EndOfInput => {
-            remove_timer(state, ordinal, TimerKind::Watermark);
-            remove_timer(state, ordinal, TimerKind::Idle);
-            emissions.push(DriverEmission::ForwardControl {
-                binding: ordinal,
-                kind: super::aggregate::ProgressEmissionKind::EndOfInput,
-            });
-            append_progress(
-                emissions,
-                state
-                    .aggregate
-                    .evaluate(ordinal, AggregateInput::End)
-                    .map_err(|failure| SelectedItemError {
-                        first_error_key: key,
-                        failure,
-                    })?,
-            );
-            state
-                .bindings
-                .get_mut(&ordinal)
-                .expect("binding exists")
-                .ended = true;
-            end_ordinals.push(ordinal);
+            evaluate_raw_end(state, key, ordinal, emissions, end_ordinals)
         }
     }
+}
+
+fn evaluate_raw_data<S: DriverEmissionSink>(
+    state: &mut DriverProgressState,
+    key: ReadyKey,
+    ordinal: BindingOrdinal,
+    batch: Batch,
+    emissions: &mut S,
+) -> std::result::Result<(), SelectedItemError> {
+    let binding_state = state.bindings.get_mut(&ordinal).expect("binding exists");
+    if let Some(generated) = binding_state.generated.as_mut() {
+        generated
+            .observe_batch(&batch, binding_state.prepared.identity.as_str())
+            .map_err(|error| {
+                selected_error(key, "runtime.progress.generated", &error.to_string())
+            })?;
+    }
+    rearm_idle(state, ordinal, key.logical_instant)
+        .map_err(|error| selected_error(key, "runtime.progress.timers.idle", &error.to_string()))?;
+    append_progress(
+        emissions,
+        state
+            .aggregate
+            .evaluate(ordinal, AggregateInput::Data)
+            .map_err(|failure| SelectedItemError {
+                first_error_key: key,
+                failure,
+            })?,
+    );
+    emissions.push_emission(DriverEmission::ForwardData {
+        binding: ordinal,
+        batch,
+    });
+    if state.bindings[&ordinal]
+        .prepared
+        .normalized_watermark
+        .generates_per_batch()
+    {
+        // The watermark follows its batch in FIFO order on the source edge.
+        emit_generated_watermark(state, ordinal, key, emissions)?;
+    }
+    Ok(())
+}
+
+fn evaluate_raw_watermark<S: DriverEmissionSink>(
+    state: &mut DriverProgressState,
+    key: ReadyKey,
+    ordinal: BindingOrdinal,
+    watermark: EventTime,
+    emissions: &mut S,
+) -> std::result::Result<(), SelectedItemError> {
+    if !matches!(
+        state.bindings[&ordinal].prepared.normalized_watermark,
+        NormalizedWatermarkMode::SourceProvided { .. }
+    ) {
+        return Err(selected_error(
+            key,
+            &format!(
+                "sources.{}.watermark_policy",
+                state.bindings[&ordinal].prepared.identity.as_str()
+            ),
+            "connector watermark is illegal in generated or disabled mode",
+        ));
+    }
+    let binding = state.bindings.get_mut(&ordinal).expect("binding exists");
+    if binding
+        .last_source_watermark
+        .is_some_and(|previous| watermark < previous)
+    {
+        return Err(selected_error(
+            key,
+            &format!("sources.{}.watermark", binding.prepared.identity.as_str()),
+            "source-provided watermark regressed",
+        ));
+    }
+    let advances = binding.last_source_watermark != Some(watermark);
+    binding.last_source_watermark = Some(watermark);
+    rearm_idle(state, ordinal, key.logical_instant)
+        .map_err(|error| selected_error(key, "runtime.progress.timers.idle", &error.to_string()))?;
+    if advances {
+        emissions.push_emission(DriverEmission::ForwardControl {
+            binding: ordinal,
+            kind: super::aggregate::ProgressEmissionKind::Watermark(watermark),
+        });
+        append_progress(
+            emissions,
+            state
+                .aggregate
+                .evaluate(ordinal, AggregateInput::Watermark(watermark))
+                .map_err(|failure| SelectedItemError {
+                    first_error_key: key,
+                    failure,
+                })?,
+        );
+    }
+    Ok(())
+}
+
+fn evaluate_raw_idle<S: DriverEmissionSink>(
+    state: &mut DriverProgressState,
+    key: ReadyKey,
+    ordinal: BindingOrdinal,
+    emissions: &mut S,
+) -> std::result::Result<(), SelectedItemError> {
+    remove_timer(state, ordinal, TimerKind::Idle);
+    emissions.push_emission(DriverEmission::ForwardControl {
+        binding: ordinal,
+        kind: super::aggregate::ProgressEmissionKind::Idle,
+    });
+    append_progress(
+        emissions,
+        state
+            .aggregate
+            .evaluate(ordinal, AggregateInput::Idle)
+            .map_err(|failure| SelectedItemError {
+                first_error_key: key,
+                failure,
+            })?,
+    );
+    Ok(())
+}
+
+fn evaluate_raw_end<S: DriverEmissionSink>(
+    state: &mut DriverProgressState,
+    key: ReadyKey,
+    ordinal: BindingOrdinal,
+    emissions: &mut S,
+    end_ordinals: &mut Vec<BindingOrdinal>,
+) -> std::result::Result<(), SelectedItemError> {
+    remove_timer(state, ordinal, TimerKind::Watermark);
+    remove_timer(state, ordinal, TimerKind::Idle);
+    emissions.push_emission(DriverEmission::ForwardControl {
+        binding: ordinal,
+        kind: super::aggregate::ProgressEmissionKind::EndOfInput,
+    });
+    append_progress(
+        emissions,
+        state
+            .aggregate
+            .evaluate(ordinal, AggregateInput::End)
+            .map_err(|failure| SelectedItemError {
+                first_error_key: key,
+                failure,
+            })?,
+    );
+    state
+        .bindings
+        .get_mut(&ordinal)
+        .expect("binding exists")
+        .ended = true;
+    end_ordinals.push(ordinal);
     Ok(())
 }
 
@@ -3252,7 +3803,7 @@ fn evaluate_timer(
     };
     if current.map(|current| current.identity(ordinal, timer.identity.kind)) != Some(timer.identity)
     {
-        state.timer_heap.remove(&timer.identity);
+        state.remove_timer_entry(&timer.identity);
         return Ok(());
     }
     if state.bindings[&ordinal].ended {
@@ -3312,11 +3863,11 @@ fn evaluate_timer(
 }
 
 /// Forwards a generated binding's next watermark candidate when it advances.
-fn emit_generated_watermark(
+fn emit_generated_watermark<S: DriverEmissionSink>(
     state: &mut DriverProgressState,
     ordinal: BindingOrdinal,
     key: ReadyKey,
-    emissions: &mut Vec<DriverEmission>,
+    emissions: &mut S,
 ) -> std::result::Result<(), SelectedItemError> {
     let binding = state.bindings.get_mut(&ordinal).expect("binding exists");
     let watermark = binding
@@ -3326,7 +3877,7 @@ fn emit_generated_watermark(
         .on_timer(binding.prepared.identity.as_str())
         .map_err(|error| selected_error(key, "runtime.progress.generated", &error.to_string()))?;
     if let Some(watermark) = watermark {
-        emissions.push(DriverEmission::ForwardControl {
+        emissions.push_emission(DriverEmission::ForwardControl {
             binding: ordinal,
             kind: super::aggregate::ProgressEmissionKind::Watermark(watermark),
         });
@@ -3351,8 +3902,13 @@ fn selected_error(key: ReadyKey, path: &str, reason: &str) -> SelectedItemError 
     }
 }
 
-fn append_progress(emissions: &mut Vec<DriverEmission>, progress: Vec<ProgressEmission>) {
-    emissions.extend(progress.into_iter().map(DriverEmission::Progress));
+fn append_progress<S: DriverEmissionSink>(
+    emissions: &mut S,
+    progress: SmallVec<[ProgressEmission; 2]>,
+) {
+    for emission in progress {
+        emissions.push_emission(DriverEmission::Progress(emission));
+    }
 }
 
 fn rearm_idle(
@@ -3397,7 +3953,7 @@ fn arm_timer(
         TimerKind::Watermark => binding.watermark_timer = Some(current),
         TimerKind::Idle => binding.idle_timer = Some(current),
     }
-    state.timer_heap.insert(identity, current);
+    state.insert_timer(identity, current);
     Ok(())
 }
 
@@ -3408,7 +3964,7 @@ fn remove_timer(state: &mut DriverProgressState, ordinal: BindingOrdinal, kind: 
         TimerKind::Idle => binding.idle_timer.take(),
     };
     if let Some(current) = current {
-        state.timer_heap.remove(&current.identity(ordinal, kind));
+        state.remove_timer_entry(&current.identity(ordinal, kind));
     }
 }
 
@@ -3721,7 +4277,137 @@ impl LiveProgressCoordinator {
         event: RawIngressEvent,
         upstream_position: RawUpstreamPosition,
     ) -> Result<CommittedRawInput> {
+        self.submit_live_inner(binding, event, None, upstream_position, true)
+            .await
+            .map(|committed| committed.expect("submit requests a committed input receipt"))
+    }
+
+    pub(crate) async fn submit_data_with_cost(
+        &self,
+        binding: BindingIdentity,
+        batch: Batch,
+        cost: EnvelopeCost,
+        upstream_position: RawUpstreamPosition,
+    ) -> Result<()> {
+        self.submit_live_inner(
+            binding,
+            RawIngressEvent::Data(batch),
+            Some(cost),
+            upstream_position,
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn submit_live_inner(
+        &self,
+        binding: BindingIdentity,
+        event: RawIngressEvent,
+        data_cost: Option<EnvelopeCost>,
+        upstream_position: RawUpstreamPosition,
+        build_receipt: bool,
+    ) -> Result<Option<CommittedRawInput>> {
         let settlement_started = std::time::Instant::now();
+        match self
+            .try_submit_live_fast(
+                &binding,
+                event,
+                data_cost,
+                upstream_position,
+                build_receipt,
+                settlement_started,
+            )
+            .await?
+        {
+            FastSubmitResult::Committed(committed) => Ok(committed),
+            FastSubmitResult::Fallback(event, upstream_position) => self
+                .submit_slow_inner(
+                    binding,
+                    event,
+                    data_cost,
+                    upstream_position,
+                    settlement_started,
+                )
+                .await
+                .map(Some),
+        }
+    }
+
+    async fn try_submit_live_fast(
+        &self,
+        binding: &BindingIdentity,
+        event: RawIngressEvent,
+        data_cost: Option<EnvelopeCost>,
+        upstream_position: RawUpstreamPosition,
+        build_receipt: bool,
+        settlement_started: std::time::Instant,
+    ) -> Result<FastSubmitResult> {
+        if matches!(event, RawIngressEvent::EndOfInput) {
+            return Ok(FastSubmitResult::Fallback(event, upstream_position));
+        }
+        let Ok(_drive) = self.0.drive_serial.try_lock() else {
+            return Ok(FastSubmitResult::Fallback(event, upstream_position));
+        };
+        let mut emissions = SmallVec::<[DriverEmission; 3]>::new();
+        let outcome = {
+            let mut driver = self.0.driver.lock().await;
+            self.try_commit_live_single(
+                &mut driver,
+                binding,
+                event,
+                upstream_position,
+                build_receipt,
+                &mut emissions,
+            )
+        };
+        self.finish_live_fast_submit(outcome, emissions, data_cost, settlement_started)
+            .await
+    }
+
+    async fn finish_live_fast_submit(
+        &self,
+        outcome: FastCommitOutcome,
+        emissions: SmallVec<[DriverEmission; 3]>,
+        data_cost: Option<EnvelopeCost>,
+        settlement_started: std::time::Instant,
+    ) -> Result<FastSubmitResult> {
+        match outcome {
+            FastCommitOutcome::Committed {
+                committed,
+                should_wake,
+            } => {
+                if should_wake {
+                    self.notify_wake();
+                }
+                self.dispatch_with_cost(emissions, data_cost, &self.0.cancellation)
+                    .await?;
+                self.0
+                    .status
+                    .observe_settlement_latency(settlement_started.elapsed());
+                Ok(FastSubmitResult::Committed(committed))
+            }
+            FastCommitOutcome::Failed { error, should_wake } => {
+                if should_wake {
+                    self.notify_wake();
+                }
+                Err(error)
+            }
+            FastCommitOutcome::Fallback {
+                event,
+                upstream_position,
+            } => Ok(FastSubmitResult::Fallback(event, upstream_position)),
+        }
+    }
+
+    async fn submit_slow_inner(
+        &self,
+        binding: BindingIdentity,
+        event: RawIngressEvent,
+        data_cost: Option<EnvelopeCost>,
+        upstream_position: RawUpstreamPosition,
+        settlement_started: std::time::Instant,
+    ) -> Result<CommittedRawInput> {
         let receipt = match self
             .0
             .sender
@@ -3729,50 +4415,166 @@ impl LiveProgressCoordinator {
             .await
         {
             Ok(receipt) => receipt,
-            Err(error) => {
-                let (outcome, should_wake) = {
-                    let mut driver = self.0.driver.lock().await;
-                    let outcome = driver.reconcile_pending_admission_fatal();
-                    let should_wake = if outcome.is_some() {
-                        self.update_status_and_check_wake(&driver)
-                    } else {
-                        false
-                    };
-                    (outcome, should_wake)
-                };
-                if should_wake {
-                    self.notify_wake();
-                }
-                if let Some(outcome) = outcome {
-                    return outcome.and(Err(error));
-                }
-                return Err(error);
-            }
+            Err(error) => return self.handle_submit_admission_error(error).await,
         };
         self.0
             .status
             .observe_unsettled(receipt.unsettled_after_accept());
-        let _drive = if let Ok(guard) = self.0.drive_serial.try_lock() {
-            guard
-        } else {
-            // A prior drain may wait on downstream capacity. Report the queued
-            // admission while this caller waits for that drain to finish.
-            {
-                let driver = self.0.driver.lock().await;
-                self.0
-                    .status
-                    .update_in_place(|status| driver.update_status_in_place(status));
-            }
-            self.0.drive_serial.lock().await
-        };
+        let _drive = self.acquire_drive_serial_observing_queue().await;
         // One snapshot includes this receipt unless an earlier turn settled it.
         // Timers that become due during dispatch can run in a later turn.
-        self.drive_once(&self.0.cancellation).await?;
+        self.drive_once_with_cost(data_cost, &self.0.cancellation)
+            .await?;
         let settlement = receipt.wait_settled().await;
         self.0
             .status
             .observe_settlement_latency(settlement_started.elapsed());
         settlement
+    }
+
+    async fn handle_submit_admission_error(
+        &self,
+        error: CalcFlowError,
+    ) -> Result<CommittedRawInput> {
+        let (outcome, should_wake) = {
+            let mut driver = self.0.driver.lock().await;
+            let outcome = driver.reconcile_pending_admission_fatal();
+            let should_wake = if outcome.is_some() {
+                self.update_status_and_check_wake(&driver)
+            } else {
+                false
+            };
+            (outcome, should_wake)
+        };
+        if should_wake {
+            self.notify_wake();
+        }
+        if let Some(outcome) = outcome {
+            return outcome.and(Err(error));
+        }
+        Err(error)
+    }
+
+    async fn acquire_drive_serial_observing_queue(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if let Ok(guard) = self.0.drive_serial.try_lock() {
+            return guard;
+        }
+        // A prior drain may wait on downstream capacity. Report the queued
+        // admission while this caller waits for that drain to finish.
+        {
+            let driver = self.0.driver.lock().await;
+            self.0
+                .status
+                .update_in_place(|status| driver.update_status_in_place(status));
+        }
+        self.0.drive_serial.lock().await
+    }
+
+    fn try_commit_live_single(
+        &self,
+        driver: &mut StreamProgressDriver<RuntimeLogicalClock>,
+        binding: &BindingIdentity,
+        event: RawIngressEvent,
+        upstream_position: RawUpstreamPosition,
+        build_receipt: bool,
+        emissions: &mut SmallVec<[DriverEmission; 3]>,
+    ) -> FastCommitOutcome {
+        let coordinate = driver.clock.coordinate();
+        let mut admission = driver.admission.lock();
+        let Some(ordinal) = can_fast_commit_live(driver, &admission, binding, coordinate) else {
+            return FastCommitOutcome::Fallback {
+                event,
+                upstream_position,
+            };
+        };
+        let undo = capture_single_binding_undo(&driver.state, ordinal);
+        driver.state.clock = coordinate;
+        let local = driver
+            .state
+            .bindings
+            .get_mut(&ordinal)
+            .expect("binding exists")
+            .next_local_sequence
+            .allocate()
+            .expect("local sequence preflighted");
+        let ready_key = ReadyKey {
+            logical_instant: coordinate.instant,
+            class: ReadyClass::InputOrControl,
+            binding_ordinal: ordinal,
+            local_sequence: LocalSequence(local),
+        };
+        let mut end_ordinals = Vec::new();
+        if let Err(selected_error) = evaluate_raw_owned(
+            &mut driver.state,
+            ready_key,
+            ordinal,
+            event,
+            emissions,
+            &mut end_ordinals,
+        ) {
+            restore_single_binding_undo(&mut driver.state, ordinal, &undo);
+            let (epoch, fences, envelope) = stage_single_live_failure_envelope(
+                &mut admission,
+                driver.next_drain_epoch.next(),
+                ordinal,
+                binding,
+                upstream_position,
+            );
+            drop(admission);
+            return self.finish_single_live_failure(
+                driver,
+                epoch,
+                coordinate,
+                &fences,
+                envelope,
+                selected_error,
+            );
+        }
+        let committed = commit_single_live_success_counters(
+            &mut driver.next_drain_epoch,
+            &mut admission,
+            ordinal,
+            binding,
+            upstream_position,
+            build_receipt,
+        );
+        self.0.status.update_live_fast_in_place(1, |status| {
+            driver.update_status_with_admission(&admission, status);
+        });
+        drop(admission);
+        let should_wake = self.check_wake_for_driver(driver);
+        FastCommitOutcome::Committed {
+            committed,
+            should_wake,
+        }
+    }
+
+    fn finish_single_live_failure(
+        &self,
+        driver: &mut StreamProgressDriver<RuntimeLogicalClock>,
+        epoch: DrainEpoch,
+        coordinate: DriverClockCoordinate,
+        fences: &[InboxFenceCoordinate],
+        envelope: RawIngressEnvelope,
+        selected_error: SelectedItemError,
+    ) -> FastCommitOutcome {
+        self.0.status.observe_unsettled(1);
+        driver.phase = DriverPhase::ApplyingDrain;
+        let error = driver
+            .commit_failed_drain(
+                epoch,
+                coordinate,
+                fences,
+                DrainTraceMeta::Live {
+                    selected_items: 1,
+                    due_timers: 0,
+                },
+                vec![envelope],
+                selected_error,
+            )
+            .expect_err("failed drain always returns an error");
+        let should_wake = self.update_status_and_check_wake(driver);
+        FastCommitOutcome::Failed { error, should_wake }
     }
 
     pub(crate) async fn checkpoint_cut(
@@ -3815,11 +4617,12 @@ impl LiveProgressCoordinator {
         };
         let mut outputs = self.0.outputs.lock().await;
         for ordinal in live_ordinals {
-            send_progress_fanout(
+            send_progress_fanout_with_cost(
                 outputs
                     .get_mut(&ordinal)
                     .expect("prepared progress binding has a runtime route"),
                 super::super::StreamMessage::barrier(epoch),
+                EnvelopeCost::new(1, 0, 0),
                 cancellation,
             )
             .await?;
@@ -3876,6 +4679,14 @@ impl LiveProgressCoordinator {
     }
 
     async fn drive_once(&self, cancellation: &crate::CancellationToken) -> Result<()> {
+        self.drive_once_with_cost(None, cancellation).await
+    }
+
+    async fn drive_once_with_cost(
+        &self,
+        data_cost: Option<EnvelopeCost>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<()> {
         let (drain, should_wake) = {
             let mut driver = self.0.driver.lock().await;
             if !driver.has_ready() {
@@ -3889,7 +4700,11 @@ impl LiveProgressCoordinator {
             self.notify_wake();
         }
         let drain = drain?;
-        self.dispatch(drain.emissions, cancellation).await
+        let data_cost = (drain.committed_inputs.len() == 1)
+            .then_some(data_cost)
+            .flatten();
+        self.dispatch_with_cost(drain.emissions, data_cost, cancellation)
+            .await
     }
 
     async fn run(&self, cancellation: crate::CancellationToken) -> Result<()> {
@@ -3951,6 +4766,10 @@ impl LiveProgressCoordinator {
         self.0
             .status
             .update_in_place(|status| driver.update_status_in_place(status));
+        self.check_wake_for_driver(driver)
+    }
+
+    fn check_wake_for_driver(&self, driver: &StreamProgressDriver<RuntimeLogicalClock>) -> bool {
         let next_wake = driver.next_central_wake();
         let terminal = matches!(
             driver.phase(),
@@ -3992,55 +4811,451 @@ impl LiveProgressCoordinator {
         Ok(())
     }
 
-    async fn dispatch(
+    async fn dispatch_with_cost(
         &self,
-        emissions: Vec<DriverEmission>,
+        emissions: impl IntoIterator<Item = DriverEmission>,
+        mut first_data_cost: Option<EnvelopeCost>,
         cancellation: &crate::CancellationToken,
     ) -> Result<()> {
         let mut outputs = self.0.outputs.lock().await;
         for emission in emissions {
-            match emission {
-                DriverEmission::ForwardData { binding, batch } => {
-                    send_progress_fanout(
-                        outputs
-                            .get_mut(&binding)
-                            .expect("driver emission binding has a prepared route"),
-                        super::super::StreamMessage::data(batch),
-                        cancellation,
-                    )
-                    .await?;
-                }
-                DriverEmission::ForwardControl { binding, kind } => {
-                    let message = match kind {
-                        super::aggregate::ProgressEmissionKind::Watermark(watermark) => {
-                            super::super::StreamMessage::watermark(watermark)
-                        }
-                        super::aggregate::ProgressEmissionKind::Idle => {
-                            super::super::StreamMessage::idle()
-                        }
-                        super::aggregate::ProgressEmissionKind::EndOfInput => {
-                            super::super::StreamMessage::end_of_input()
-                        }
-                    };
-                    send_progress_fanout(
-                        outputs
-                            .get_mut(&binding)
-                            .expect("driver control binding has a prepared route"),
-                        message,
-                        cancellation,
-                    )
-                    .await?;
-                }
-                // Aggregate emissions are driver-internal progress
-                // bookkeeping: operators derive their own aggregate from the
-                // per-binding controls above, and fanning the job-level
-                // watermark into every ingress would overwrite one source's
-                // progress with another's (FR23-FR26).
-                DriverEmission::Progress(_) => {}
-            }
+            dispatch_one_emission(&mut outputs, emission, &mut first_data_cost, cancellation)
+                .await?;
         }
         Ok(())
     }
+}
+
+async fn dispatch_one_emission(
+    outputs: &mut BTreeMap<BindingOrdinal, Vec<super::super::EdgeSender>>,
+    emission: DriverEmission,
+    first_data_cost: &mut Option<EnvelopeCost>,
+    cancellation: &crate::CancellationToken,
+) -> Result<()> {
+    match emission {
+        DriverEmission::ForwardData { binding, batch } => {
+            let message = super::super::StreamMessage::data(batch);
+            let cost = match first_data_cost.take() {
+                Some(cost) => cost,
+                None => EnvelopeCost::of_message(&message)?,
+            };
+            let route = outputs
+                .get_mut(&binding)
+                .expect("driver emission binding has a prepared route");
+            send_progress_fanout_with_cost(route, message, cost, cancellation).await
+        }
+        DriverEmission::ForwardControl { binding, kind } => {
+            let route = outputs
+                .get_mut(&binding)
+                .expect("driver control binding has a prepared route");
+            send_progress_fanout_with_cost(
+                route,
+                control_stream_message(kind),
+                EnvelopeCost::new(1, 0, 0),
+                cancellation,
+            )
+            .await
+        }
+        // Aggregate emissions are driver-internal progress bookkeeping:
+        // operators derive their own aggregate from per-binding controls.
+        DriverEmission::Progress(_) => Ok(()),
+    }
+}
+
+fn control_stream_message(
+    kind: super::aggregate::ProgressEmissionKind,
+) -> super::super::StreamMessage {
+    match kind {
+        super::aggregate::ProgressEmissionKind::Watermark(watermark) => {
+            super::super::StreamMessage::watermark(watermark)
+        }
+        super::aggregate::ProgressEmissionKind::Idle => super::super::StreamMessage::idle(),
+        super::aggregate::ProgressEmissionKind::EndOfInput => {
+            super::super::StreamMessage::end_of_input()
+        }
+    }
+}
+
+fn commit_single_live_success_counters(
+    next_drain_epoch: &mut CheckedSemanticAllocator,
+    admission: &mut AdmissionState,
+    ordinal: BindingOrdinal,
+    binding: &BindingIdentity,
+    upstream_position: RawUpstreamPosition,
+    build_receipt: bool,
+) -> Option<CommittedRawInput> {
+    let attempt = AdmissionAttemptOrdinal(
+        admission
+            .next_admission_attempt
+            .allocate()
+            .expect("attempt preflighted"),
+    );
+    let receipt = ReceiptSequence(
+        admission
+            .next_receipt_sequence
+            .allocate()
+            .expect("receipt preflighted"),
+    );
+    let inbox = InboxSequence(
+        admission
+            .bindings
+            .get_mut(&ordinal)
+            .expect("binding exists")
+            .next_inbox_sequence
+            .allocate()
+            .expect("inbox preflighted"),
+    );
+    let epoch = DrainEpoch(
+        next_drain_epoch
+            .allocate()
+            .expect("drain epoch preflighted"),
+    );
+    advance_single_live_fences(admission, epoch, ordinal, inbox);
+    let committed = install_single_live_upstream(
+        admission,
+        SingleLiveAdmissionIds {
+            ordinal,
+            attempt,
+            receipt,
+            inbox,
+        },
+        binding,
+        upstream_position,
+        build_receipt,
+    );
+    admission
+        .trace
+        .record_live_admission(true)
+        .expect("live trace room preflighted");
+    admission
+        .trace
+        .record_live_drain_commit(LiveDrainCommitStats {
+            inbox_fences: u64::try_from(admission.bindings.len()).unwrap_or(u64::MAX),
+            selected_items: 1,
+            due_timers: 0,
+            gate_transitions: 0,
+            commit_settlements: 1,
+            post_end_tail_settlements: 0,
+        })
+        .expect("live trace room preflighted");
+    committed
+}
+
+fn stage_single_live_failure_envelope(
+    admission: &mut AdmissionState,
+    next_drain_epoch: u64,
+    ordinal: BindingOrdinal,
+    binding: &BindingIdentity,
+    upstream_position: RawUpstreamPosition,
+) -> (DrainEpoch, Vec<InboxFenceCoordinate>, RawIngressEnvelope) {
+    let attempt = AdmissionAttemptOrdinal(
+        admission
+            .next_admission_attempt
+            .allocate()
+            .expect("attempt preflighted"),
+    );
+    let receipt = ReceiptSequence(
+        admission
+            .next_receipt_sequence
+            .allocate()
+            .expect("receipt preflighted"),
+    );
+    let inbox = InboxSequence(
+        admission
+            .bindings
+            .get_mut(&ordinal)
+            .expect("binding exists")
+            .next_inbox_sequence
+            .allocate()
+            .expect("inbox preflighted"),
+    );
+    admission
+        .trace
+        .record_live_admission(true)
+        .expect("live trace room preflighted");
+    admission.unsettled_receipts += 1;
+    let epoch = DrainEpoch(next_drain_epoch);
+    let fences = build_single_live_fences(admission, epoch, ordinal, inbox);
+    let (settlement, _settled) = oneshot::channel();
+    let envelope = RawIngressEnvelope {
+        identity: AcceptedEnvelopeIdentity {
+            binding: binding.clone(),
+            binding_ordinal: ordinal,
+            admission_attempt: attempt,
+            receipt_sequence: receipt,
+            inbox_sequence: inbox,
+            upstream_position,
+        },
+        event: None,
+        settlement,
+    };
+    (epoch, fences, envelope)
+}
+
+enum FastSubmitResult {
+    Committed(Option<CommittedRawInput>),
+    Fallback(RawIngressEvent, RawUpstreamPosition),
+}
+
+#[derive(Clone, Copy)]
+struct SingleBindingUndo {
+    clock: DriverClockCoordinate,
+    last_source_watermark: Option<EventTime>,
+    generated_max_nanos: Option<i128>,
+    generated_last_emitted: Option<EventTime>,
+    idle_timer: Option<CurrentTimer>,
+    min_timer_deadline: Option<LogicalInstant>,
+    next_local_sequence: u64,
+    next_timer_generation: u64,
+    next_timer_sequence: u64,
+    aggregate: EvaluationRollback,
+}
+
+enum FastCommitOutcome {
+    Committed {
+        committed: Option<CommittedRawInput>,
+        should_wake: bool,
+    },
+    Failed {
+        error: CalcFlowError,
+        should_wake: bool,
+    },
+    Fallback {
+        event: RawIngressEvent,
+        upstream_position: RawUpstreamPosition,
+    },
+}
+
+fn can_fast_commit_live(
+    driver: &StreamProgressDriver<RuntimeLogicalClock>,
+    admission: &AdmissionState,
+    binding: &BindingIdentity,
+    coordinate: DriverClockCoordinate,
+) -> Option<BindingOrdinal> {
+    if !driver_state_ready_for_live_fast(driver, admission, coordinate) {
+        return None;
+    }
+    let ordinal = *admission.ordinal_by_identity.get(binding)?;
+    counters_ready_for_live_fast(driver, admission, ordinal).then_some(ordinal)
+}
+
+fn driver_state_ready_for_live_fast(
+    driver: &StreamProgressDriver<RuntimeLogicalClock>,
+    admission: &AdmissionState,
+    coordinate: DriverClockCoordinate,
+) -> bool {
+    if driver.phase != DriverPhase::RunningQuiescent
+        || admission.pending_fatal.is_some()
+        || admission.unsettled_receipts != 0
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if driver.after_freeze.is_some() {
+        return false;
+    }
+    admission.trace.has_live_room(3)
+        && !driver.state.has_due_timers(coordinate.instant)
+        && admission
+            .bindings
+            .values()
+            .all(|binding| binding.accepted.is_empty())
+}
+
+fn counters_ready_for_live_fast(
+    driver: &StreamProgressDriver<RuntimeLogicalClock>,
+    admission: &AdmissionState,
+    ordinal: BindingOrdinal,
+) -> bool {
+    let binding_adm = &admission.bindings[&ordinal];
+    if binding_adm.gate.state != AdmissionGateState::Open
+        || binding_adm.accepted.len() >= admission.capacity
+    {
+        return false;
+    }
+    let basic_ok = admission
+        .next_admission_attempt
+        .checked_peek_and_successor()
+        .is_ok()
+        && admission
+            .next_receipt_sequence
+            .checked_peek_and_successor()
+            .is_ok()
+        && binding_adm
+            .next_inbox_sequence
+            .checked_peek_and_successor()
+            .is_ok();
+    basic_ok && drain_counters_ready_for_live_fast(driver, admission, ordinal)
+}
+
+fn drain_counters_ready_for_live_fast(
+    driver: &StreamProgressDriver<RuntimeLogicalClock>,
+    admission: &AdmissionState,
+    ordinal: BindingOrdinal,
+) -> bool {
+    driver.next_drain_epoch.checked_peek_and_successor().is_ok()
+        && driver.state.bindings[&ordinal]
+            .next_local_sequence
+            .checked_peek_and_successor()
+            .is_ok()
+        && admission.bindings.values().all(|binding| {
+            binding
+                .next_fence_sequence
+                .checked_peek_and_successor()
+                .is_ok()
+        })
+}
+
+fn capture_single_binding_undo(
+    state: &DriverProgressState,
+    ordinal: BindingOrdinal,
+) -> SingleBindingUndo {
+    let binding = &state.bindings[&ordinal];
+    let (generated_max_nanos, generated_last_emitted) = binding
+        .generated
+        .as_ref()
+        .map_or((None, None), GeneratedWatermarkState::snapshot_progress);
+    SingleBindingUndo {
+        clock: state.clock,
+        last_source_watermark: binding.last_source_watermark,
+        generated_max_nanos,
+        generated_last_emitted,
+        idle_timer: binding.idle_timer,
+        min_timer_deadline: state.min_timer_deadline,
+        next_local_sequence: binding.next_local_sequence.next(),
+        next_timer_generation: binding.next_timer_generation.next(),
+        next_timer_sequence: binding.next_timer_sequence.next(),
+        aggregate: state
+            .aggregate
+            .evaluation_rollback(ordinal)
+            .expect("registered binding has aggregate state"),
+    }
+}
+
+fn restore_single_binding_undo(
+    state: &mut DriverProgressState,
+    ordinal: BindingOrdinal,
+    undo: &SingleBindingUndo,
+) {
+    state.clock = undo.clock;
+    let new_idle = state.bindings[&ordinal].idle_timer;
+    if new_idle != undo.idle_timer {
+        if let Some(current) = new_idle {
+            state
+                .timer_heap
+                .remove(&current.identity(ordinal, TimerKind::Idle));
+        }
+        if let Some(previous) = undo.idle_timer {
+            state
+                .timer_heap
+                .insert(previous.identity(ordinal, TimerKind::Idle), previous);
+        }
+    }
+    state.min_timer_deadline = undo.min_timer_deadline;
+    let binding = state.bindings.get_mut(&ordinal).expect("binding exists");
+    binding.idle_timer = undo.idle_timer;
+    binding.last_source_watermark = undo.last_source_watermark;
+    if let Some(generated) = binding.generated.as_mut() {
+        generated.restore_progress(undo.generated_max_nanos, undo.generated_last_emitted);
+    }
+    binding
+        .next_local_sequence
+        .set_next_for_restore(undo.next_local_sequence);
+    binding
+        .next_timer_generation
+        .set_next_for_restore(undo.next_timer_generation);
+    binding
+        .next_timer_sequence
+        .set_next_for_restore(undo.next_timer_sequence);
+    state.aggregate.restore_evaluation(ordinal, undo.aggregate);
+}
+
+fn advance_single_live_fences(
+    admission: &mut AdmissionState,
+    epoch: DrainEpoch,
+    selected_ordinal: BindingOrdinal,
+    inbox: InboxSequence,
+) {
+    for (&binding_ordinal, binding_state) in &mut admission.bindings {
+        let fence_sequence = FenceSequence(
+            binding_state
+                .next_fence_sequence
+                .allocate()
+                .expect("fence sequence preflighted"),
+        );
+        let upper = if binding_ordinal == selected_ordinal {
+            InboxUpperFence::Inclusive(inbox)
+        } else {
+            InboxUpperFence::Empty
+        };
+        binding_state.last_completed_fence = Some(InboxFenceCoordinate {
+            drain_epoch: epoch,
+            binding_ordinal,
+            fence_sequence,
+            upper,
+        });
+    }
+}
+
+fn build_single_live_fences(
+    admission: &AdmissionState,
+    epoch: DrainEpoch,
+    selected_ordinal: BindingOrdinal,
+    inbox: InboxSequence,
+) -> Vec<InboxFenceCoordinate> {
+    admission
+        .bindings
+        .iter()
+        .map(|(&binding_ordinal, binding_state)| InboxFenceCoordinate {
+            drain_epoch: epoch,
+            binding_ordinal,
+            fence_sequence: FenceSequence(binding_state.next_fence_sequence.next()),
+            upper: if binding_ordinal == selected_ordinal {
+                InboxUpperFence::Inclusive(inbox)
+            } else {
+                InboxUpperFence::Empty
+            },
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct SingleLiveAdmissionIds {
+    ordinal: BindingOrdinal,
+    attempt: AdmissionAttemptOrdinal,
+    receipt: ReceiptSequence,
+    inbox: InboxSequence,
+}
+
+fn install_single_live_upstream(
+    admission: &mut AdmissionState,
+    ids: SingleLiveAdmissionIds,
+    binding: &BindingIdentity,
+    upstream_position: RawUpstreamPosition,
+    build_receipt: bool,
+) -> Option<CommittedRawInput> {
+    let binding_state = admission
+        .bindings
+        .get_mut(&ids.ordinal)
+        .expect("binding exists");
+    if !build_receipt {
+        binding_state.last_committed_upstream = Some(upstream_position);
+        return None;
+    }
+    binding_state.last_committed_upstream = Some(upstream_position.clone());
+    let accepted_identity = AcceptedEnvelopeIdentity {
+        binding: binding.clone(),
+        binding_ordinal: ids.ordinal,
+        admission_attempt: ids.attempt,
+        receipt_sequence: ids.receipt,
+        inbox_sequence: ids.inbox,
+        upstream_position: upstream_position.clone(),
+    };
+    Some(CommittedRawInput {
+        binding: binding.clone(),
+        accepted_identity,
+        upstream_position,
+    })
 }
 
 fn durable_source_manifest_entries<C: DriverLogicalClock>(
@@ -4116,31 +5331,42 @@ fn event_time_from_nanos(nanos: i128) -> Result<EventTime> {
         })
 }
 
-async fn send_progress_fanout(
+async fn send_progress_fanout_with_cost(
     outputs: &mut [super::super::EdgeSender],
     message: super::super::StreamMessage,
+    cost: EnvelopeCost,
     cancellation: &crate::CancellationToken,
 ) -> Result<()> {
     let Some((last, rest)) = outputs.split_last_mut() else {
         return Ok(());
     };
     for output in rest {
-        send_progress_edge(output, message.clone(), cancellation).await?;
+        send_progress_edge_with_cost(output, message.clone(), cost, cancellation).await?;
     }
-    send_progress_edge(last, message, cancellation).await
+    send_progress_edge_with_cost(last, message, cost, cancellation).await
 }
 
-async fn send_progress_edge(
+async fn send_progress_edge_with_cost(
     output: &mut super::super::EdgeSender,
     message: super::super::StreamMessage,
+    cost: EnvelopeCost,
     cancellation: &crate::CancellationToken,
 ) -> Result<()> {
+    if cancellation.is_cancelled() {
+        return Err(CalcFlowError::Cancelled {
+            run_id: "stream-progress".into(),
+        });
+    }
+    let message = match output.try_send_with_cost(message, cost)? {
+        TrySendOutcome::Sent => return Ok(()),
+        TrySendOutcome::Full(message) => message,
+    };
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(CalcFlowError::Cancelled {
             run_id: "stream-progress".into(),
         }),
-        result = output.send(message) => result,
+        result = output.send_observed_with_cost(message, cost, None) => result,
     }
 }
 

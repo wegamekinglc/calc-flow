@@ -182,10 +182,9 @@ fn scoped_inputs(
     }
 }
 
-#[async_trait]
-impl BatchOperator for NativeOperator {
-    async fn process(
-        &mut self,
+impl NativeOperator {
+    async fn process_shared(
+        &self,
         inputs: &BTreeMap<String, Batch>,
         context: &BatchOperatorContext<'_>,
     ) -> Result<BTreeMap<String, Batch>> {
@@ -203,6 +202,37 @@ impl BatchOperator for NativeOperator {
             .await?;
         context.run.check_cancelled()?;
         Ok(outputs)
+    }
+}
+
+pub(crate) fn is_stateless_native_operator(op: &dyn BatchOperator) -> bool {
+    let any = op as &dyn std::any::Any;
+    any.is::<NativeOperator>() || any.is::<table::TableOperator>()
+}
+
+pub(crate) async fn process_stateless_native_operator(
+    op: &dyn BatchOperator,
+    inputs: &BTreeMap<String, Batch>,
+    context: &BatchOperatorContext<'_>,
+) -> Option<Result<BTreeMap<String, Batch>>> {
+    let any = op as &dyn std::any::Any;
+    if let Some(native) = any.downcast_ref::<NativeOperator>() {
+        return Some(native.process_shared(inputs, context).await);
+    }
+    if let Some(table_op) = any.downcast_ref::<table::TableOperator>() {
+        return Some(table_op.process_shared(inputs, context).await);
+    }
+    None
+}
+
+#[async_trait]
+impl BatchOperator for NativeOperator {
+    async fn process(
+        &mut self,
+        inputs: &BTreeMap<String, Batch>,
+        context: &BatchOperatorContext<'_>,
+    ) -> Result<BTreeMap<String, Batch>> {
+        self.process_shared(inputs, context).await
     }
 }
 
