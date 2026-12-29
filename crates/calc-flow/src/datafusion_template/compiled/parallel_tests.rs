@@ -54,6 +54,60 @@ fn table(batch: &Batch) -> RecordBatch {
     concat_batches(table.schema(), table.batches()).unwrap()
 }
 
+#[tokio::test]
+async fn test_single_worker_masked_filter_bounds_columns_and_keeps_the_tail() {
+    let owner = JobMorselOwner::new(7, 4, Arc::default());
+    let job = managed_job(&owner);
+    let managed =
+        StreamOperatorContext::new(&job, "quotes", None).with_task_id(Some(TaskId::new(1)));
+    let serial = StreamOperatorContext::new(&job, "quotes", None);
+    let batch = input(262_149);
+    let program = compile(&batch, "sequence % 4 = 0").await;
+    let expected = program.evaluate(&batch, "quotes", &serial).await.unwrap();
+    let output = program.evaluate(&batch, "quotes", &managed).await.unwrap();
+    assert_eq!(output.metadata(), batch.metadata());
+    assert_eq!(table(&output), table(&expected));
+    assert_eq!(output.num_rows(), 65_538);
+    for record in output.table_payload().unwrap().batches() {
+        assert!(record.num_rows() <= 8192);
+    }
+    assert_eq!(owner.started_workers(), 0);
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_single_worker_filter_checks_irregular_rows_between_regular_ends() {
+    let owner = JobMorselOwner::new(7, 4, Arc::default());
+    let job = managed_job(&owner);
+    let context =
+        StreamOperatorContext::new(&job, "quotes", None).with_task_id(Some(TaskId::new(1)));
+    let rows = 262_147_u32;
+    let values = UInt64Array::from_iter_values((0..rows).map(|i| match i {
+        32_768..65_536 => 1,
+        65_536..98_304 => 0,
+        _ => u64::from(i),
+    }));
+    let prices = Float64Array::from_iter_values((0..rows).map(f64::from));
+    let record = RecordBatch::try_from_iter([
+        ("sequence", Arc::new(values) as ArrayRef),
+        ("price", Arc::new(prices) as ArrayRef),
+    ])
+    .unwrap();
+    let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+    let program = compile(&batch, "sequence % 4 = 1").await;
+    let expected = program
+        .evaluate(
+            &batch,
+            "quotes",
+            &StreamOperatorContext::new(&job, "quotes", None),
+        )
+        .await
+        .unwrap();
+    let output = program.evaluate(&batch, "quotes", &context).await.unwrap();
+    assert_eq!(table(&output), table(&expected));
+    owner.close_and_drain().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_managed_filter_uses_bounded_workers_and_returns_ordered_rows() {
     let launches = Arc::new(AtomicU64::default());

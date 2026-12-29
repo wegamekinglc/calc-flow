@@ -75,9 +75,19 @@ impl MaterializeView {
     }
 }
 
-pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+fn stream_workers(context: &StreamOperatorContext<'_>) -> usize {
     let job = context.job();
-    job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
+    if job.morsel_owner().is_none() {
+        return 1;
+    }
+    // The shared pool is sized for the host, even on a single-worker runtime.
+    let workers =
+        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
+    workers.min(job.morsel_worker_count()).min(MAX_STREAM_LANES)
+}
+
+pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+    stream_workers(context) >= 2
 }
 
 pub(super) fn stream_lanes(
@@ -85,15 +95,45 @@ pub(super) fn stream_lanes(
     items: usize,
     total_rows: usize,
 ) -> usize {
-    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS || !has_stream_pool(context) {
+    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS {
         return 1;
     }
-    let lanes = context
-        .job()
-        .morsel_worker_count()
-        .min(MAX_STREAM_LANES)
-        .min(items);
-    if lanes >= 2 { lanes } else { 1 }
+    stream_workers(context).min(items)
+}
+
+// Fewer workers can combine several individually admissible pieces into an
+// oversized task. Check the same contiguous groups and charges as submission
+// before moving any input, so the caller can still use its ordered serial path.
+fn admitted_lanes<T>(
+    context: &StreamOperatorContext<'_>,
+    items: &[T],
+    total_rows: usize,
+    rows: impl Fn(&T) -> usize,
+    cost: fn(usize) -> MorselCost,
+) -> usize {
+    let lanes = stream_lanes(context, items.len(), total_rows);
+    if lanes < 2 {
+        return 1;
+    }
+    let Some(owner) = context.job().morsel_owner() else {
+        return 1;
+    };
+    let admits = |rows| {
+        let cost = cost(rows);
+        owner.admits(
+            cost.rows,
+            cost.scratch_bytes.saturating_add(cost.output_bytes),
+        )
+    };
+    if admits(total_rows)
+        || items
+            .chunks(finite_parallel::items_per_lane(items.len(), lanes))
+            .all(|chunk| admits(chunk.iter().map(&rows).sum()))
+    {
+        lanes
+    } else {
+        1
+    }
 }
 
 fn map_morsel_error(error: CalcFlowError) -> CalcFlowError {
@@ -162,6 +202,19 @@ struct ProbeBuildWork {
     items: Vec<(u64, Incoming)>,
 }
 
+pub(super) fn probe_lanes(context: &StreamOperatorContext<'_>, incoming: &[Incoming]) -> usize {
+    let total = incoming.iter().map(Incoming::len).sum();
+    admitted_lanes(context, incoming, total, Incoming::len, probe_cost)
+}
+
+fn probe_cost(rows: usize) -> MorselCost {
+    MorselCost {
+        rows: rows.max(1),
+        scratch_bytes: rows.saturating_mul(size_of::<LocatorEntry>()),
+        output_bytes: 0,
+    }
+}
+
 fn run_probe_build_morsel(
     work: ProbeBuildWork,
     lease: &MorselLease,
@@ -222,12 +275,7 @@ pub(super) async fn prepare_inner_stream_parallel(
             incoming_is_left,
             items,
         };
-        let cost = MorselCost {
-            rows: rows.max(1),
-            scratch_bytes: rows * size_of::<LocatorEntry>(),
-            output_bytes: 0,
-        };
-        let morsel = ManagedMorsel::new(work, cost, run_probe_build_morsel);
+        let morsel = ManagedMorsel::new(work, probe_cost(rows), run_probe_build_morsel);
         futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
     }
     let results = try_join_all(futures).await?;
@@ -237,6 +285,32 @@ pub(super) async fn prepare_inner_stream_parallel(
 struct BucketMergeWork {
     side: Arc<Side>,
     entries: Vec<(GroupId, Vec<LocatorEntry>)>,
+}
+
+pub(super) fn merge_lanes(
+    context: &StreamOperatorContext<'_>,
+    grouped: &[(GroupId, Vec<LocatorEntry>)],
+    added_rows: usize,
+) -> usize {
+    if grouped.len() < 8 {
+        return 1;
+    }
+    admitted_lanes(
+        context,
+        grouped,
+        added_rows,
+        |(_, entries)| entries.len(),
+        merge_cost,
+    )
+}
+
+fn merge_cost(rows: usize) -> MorselCost {
+    let bytes = rows.saturating_mul(size_of::<LocatorEntry>());
+    MorselCost {
+        rows: rows.max(1),
+        scratch_bytes: bytes,
+        output_bytes: bytes,
+    }
 }
 
 fn run_bucket_merge_morsel(
@@ -259,13 +333,7 @@ pub(super) async fn merge_buckets_stream_parallel(
     lanes: usize,
     context: &StreamOperatorContext<'_>,
 ) -> Result<Vec<(GroupId, Bucket)>> {
-    if grouped.len() < 8 {
-        return Ok(grouped
-            .into_iter()
-            .map(|(group, entries)| merge_one_bucket(side, group, entries))
-            .collect());
-    }
-    let chunks = finite_parallel::split_into_lanes(grouped, lanes.min(8));
+    let chunks = finite_parallel::split_into_lanes(grouped, lanes);
     let runner = ManagedMorselRunner::new(context.job(), Some(chunks.len()))?;
     let op_id = context.operator_id();
     let task_id = context.task_id();
@@ -276,12 +344,7 @@ pub(super) async fn merge_buckets_stream_parallel(
             side: Arc::clone(side),
             entries,
         };
-        let cost = MorselCost {
-            rows: rows.max(1),
-            scratch_bytes: rows * size_of::<LocatorEntry>(),
-            output_bytes: rows * size_of::<LocatorEntry>(),
-        };
-        let morsel = ManagedMorsel::new(work, cost, run_bucket_merge_morsel);
+        let morsel = ManagedMorsel::new(work, merge_cost(rows), run_bucket_merge_morsel);
         futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
     }
     let parts = try_join_all(futures).await?;
@@ -295,6 +358,23 @@ pub(super) async fn merge_buckets_stream_parallel(
 struct MaterializeWork {
     view: Arc<MaterializeView>,
     pieces: Vec<Prepared>,
+}
+
+pub(super) fn materialize_lanes(
+    context: &StreamOperatorContext<'_>,
+    prepared: &[Prepared],
+) -> usize {
+    let matches = |p: &Prepared| p.probe.len();
+    let total_matched = prepared.iter().map(matches).sum();
+    admitted_lanes(context, prepared, total_matched, matches, materialize_cost)
+}
+
+fn materialize_cost(rows: usize) -> MorselCost {
+    MorselCost {
+        rows: rows.max(1),
+        scratch_bytes: rows.saturating_mul(size_of::<u32>()),
+        output_bytes: 0,
+    }
 }
 
 fn run_materialize_morsel(work: MaterializeWork, lease: &MorselLease) -> Result<Vec<Vec<Batch>>> {
@@ -332,15 +412,10 @@ pub(super) async fn materialize_outputs_stream_parallel(
     let task_id = context.task_id();
     let mut futures = Vec::with_capacity(chunks.len());
     for pieces in chunks {
-        let rows: usize = pieces.iter().map(|p| p.probe.len()).sum();
+        let cost = materialize_cost(pieces.iter().map(|p| p.probe.len()).sum());
         let work = MaterializeWork {
             view: Arc::clone(&view),
             pieces,
-        };
-        let cost = MorselCost {
-            rows: rows.max(1),
-            scratch_bytes: rows * size_of::<u32>(),
-            output_bytes: 0,
         };
         let morsel = ManagedMorsel::new(work, cost, run_materialize_morsel);
         futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
@@ -454,11 +529,7 @@ async fn emit_planned_wave(
             metadata: target.metadata.clone(),
             sequence,
         };
-        let cost = MorselCost {
-            rows: range.len().max(1),
-            scratch_bytes: range.len() * size_of::<u32>(),
-            output_bytes: 0,
-        };
+        let cost = materialize_cost(range.len());
         let morsel = ManagedMorsel::new(work, cost, run_deferred_gather_morsel);
         futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
     }
@@ -476,7 +547,6 @@ mod tests {
 
     use datafusion::arrow::{
         array::{Float64Array, StringArray, TimestampMicrosecondArray},
-        compute::concat_batches,
         datatypes::{DataType, Field, Schema, TimeUnit},
         record_batch::RecordBatch,
     };
@@ -526,16 +596,114 @@ mod tests {
         )
     }
 
-    fn drain_records(op: &StreamJoinOperator, out: &mut EdgeCollector) -> (Vec<u64>, RecordBatch) {
-        let schema = op.output_ports()[0].schema().unwrap().clone();
-        let mut seqs = Vec::new();
-        let mut recs = Vec::new();
-        for msg in out.drain("output") {
-            let b = msg.as_data().unwrap();
-            seqs.push(b.metadata().sequence());
-            recs.extend(b.table_payload().unwrap().batches().iter().cloned());
+    fn drain_records(out: &mut EdgeCollector) -> (Vec<u64>, Vec<Vec<RecordBatch>>) {
+        out.drain("output")
+            .into_iter()
+            .map(|msg| {
+                let batch = msg.as_data().unwrap();
+                (
+                    batch.metadata().sequence(),
+                    batch.table_payload().unwrap().batches().to_vec(),
+                )
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn test_fanout_stays_within_morsel_limits_across_worker_counts() {
+        use crate::operator::{join::run_tests::fanout_input, keyed::MORSEL_ROWS};
+
+        let owner = JobMorselOwner::new(41, 4, Arc::default());
+        owner.set_worker_limit_for_test(4);
+        let job = StreamJobContext::new(41, "j", JsonMap::new(), None, CancellationToken::new())
+            .with_morsel_owner(owner.clone());
+        let context = StreamOperatorContext::new(&job, "j", None);
+        for (left_rows, expected_lanes) in [(8_192, [1, 2, 3]), (8_193, [1, 1, 3])] {
+            // Model the 8,193 right rows with compact probes, without gathering the output.
+            let pieces = [MORSEL_ROWS, MORSEL_ROWS, 1].map(|rows| {
+                let mut probe = super::Probe::default();
+                for row in 0..rows {
+                    probe.push(row, 0..left_rows).unwrap();
+                }
+                super::Prepared {
+                    incoming_is_left: false,
+                    incoming: fanout_input(rows, 0, false),
+                    probe,
+                }
+            });
+            for (workers, expected) in [1, 2, 4].into_iter().zip(expected_lanes) {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(workers)
+                    .build()
+                    .unwrap();
+                let _guard = runtime.enter();
+                assert_eq!(
+                    super::materialize_lanes(&context, &pieces),
+                    expected,
+                    "{workers} workers, {left_rows} left rows"
+                );
+            }
         }
-        (seqs, concat_batches(&schema, &recs).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_join_byte_limit_fallback_preserves_order_and_sequences() {
+        // The first two right pieces match 32,768 rows. Exercise both sides
+        // of the scratch limit, then constrain probe and bucket merge instead.
+        let gather_bytes = 32_768 * size_of::<u32>();
+        let probe_bytes = 20_480 * size_of::<super::LocatorEntry>();
+        for (left_rows, right_rows, keys, step, bytes, workers) in [
+            (4, 8_193, 1, 0, gather_bytes, 2),
+            (4, 8_193, 1, 0, gather_bytes - 1, 0),
+            (32_769, 32_769, 64, 1, probe_bytes - 1, 2),
+        ] {
+            let (ls, left) = make_batch(left_rows, keys, 0, step, 0.5);
+            let (rs, right) = make_batch(right_rows, keys, 0, step, 1.25);
+            let spec = StreamJoinSpec::inner(
+                ["sym"],
+                ["sym"],
+                "ts",
+                "ts",
+                JoinTimeBounds::from_micros(0, 0).unwrap(),
+                JoinStateLimits::new(40_000, 128 << 20, 40_000).unwrap(),
+            )
+            .unwrap();
+            let mut owner = JobMorselOwner::new(41, 4, Arc::default());
+            owner.set_worker_limit_for_test(4);
+            owner.cap_bytes_before_start(bytes);
+            let serial =
+                StreamJobContext::new(42, "j", JsonMap::new(), None, CancellationToken::new());
+            let managed =
+                StreamJobContext::new(41, "j", JsonMap::new(), None, CancellationToken::new())
+                    .with_morsel_owner(owner.clone());
+            let mut results = Vec::new();
+            for job in [&serial, &managed] {
+                let mut op =
+                    StreamJoinOperator::new("j", ls.clone(), rs.clone(), spec.clone()).unwrap();
+                op.enable_native_checkpoint().unwrap();
+                let ctx = StreamOperatorContext::new(job, "j", None);
+                let mut out = EdgeCollector::new(op.output_ports().to_vec());
+                op.process_data("left", left.clone(), &ctx, &mut out)
+                    .await
+                    .unwrap();
+                op.process_data("right", right.clone(), &ctx, &mut out)
+                    .await
+                    .unwrap();
+                results.push(drain_records(&mut out));
+            }
+            assert_eq!(
+                results[0]
+                    .1
+                    .iter()
+                    .flatten()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+                right_rows * if keys == 1 { left_rows } else { 1 }
+            );
+            assert_eq!(results[0], results[1]);
+            assert_eq!(owner.started_workers(), workers);
+            owner.close_and_drain().await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,8 +755,8 @@ mod tests {
             .unwrap();
 
         assert!(owner.started_workers() >= 2);
-        let (par_seqs, par_rec) = drain_records(&par, &mut par_out);
-        let (ser_seqs, ser_rec) = drain_records(&ser, &mut ser_out);
+        let (par_seqs, par_rec) = drain_records(&mut par_out);
+        let (ser_seqs, ser_rec) = drain_records(&mut ser_out);
         assert_eq!(par_rec, ser_rec);
         assert_eq!(par_seqs, ser_seqs);
         assert!(par_seqs.windows(2).all(|w| w[0] + 1 == w[1]));

@@ -369,6 +369,11 @@ sessions and jobs without enough capacity for one block stay on the serial
 path. The block limit bounds work in progress. The job also retains the
 input and the accumulated output until delivery.
 
+On a single worker, a large managed filter with masked equality can process
+smaller blocks in order on the calling task. It samples the spacing of matches
+to target 64 KiB per output column, then checks every row in each block.
+The resulting Arrow chunks still travel in one message per input batch.
+
 When one group covers the entire record, the workers can reuse output
 allocations across messages in the same job. The configured limits must
 cover a full group plus 4 MiB of idle storage. This check uses the configured

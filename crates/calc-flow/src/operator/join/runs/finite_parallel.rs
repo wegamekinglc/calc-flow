@@ -129,9 +129,12 @@ pub(super) fn assign_run_ids(incoming: Vec<Incoming>, first_run: u64) -> Vec<(u6
         .collect()
 }
 
+pub(super) fn items_per_lane(total: usize, lanes: usize) -> usize {
+    total.div_ceil(lanes)
+}
+
 pub(super) fn split_into_lanes<T>(mut items: Vec<T>, lanes: usize) -> Vec<Vec<T>> {
-    let total = items.len();
-    let per_lane = total.div_ceil(lanes);
+    let per_lane = items_per_lane(items.len(), lanes);
     let mut chunks = Vec::with_capacity(lanes);
     while !items.is_empty() {
         let take = per_lane.min(items.len());
