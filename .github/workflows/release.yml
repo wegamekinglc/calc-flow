@@ -83,6 +83,8 @@ jobs:
             target: aarch64
             python_tag: cp39
             manylinux: "2_28"
+            # Newer cross images omit host Python 3.9 and expose the ARM binary to --find-interpreter.
+            container: ghcr.io/rust-cross/manylinux_2_28-cross@sha256:ca53fa07ecf1c3e6408c51fbca64c036d9d29af832d3f8bb954910e89097f275
           - os: macos-15-intel
             target: x86_64
             python_tag: cp313
@@ -132,6 +134,7 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --locked --out dist --find-interpreter --features legacy-python
           manylinux: ${{ matrix.manylinux }}
+          container: ${{ matrix.container }}
       - name: Upload wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
