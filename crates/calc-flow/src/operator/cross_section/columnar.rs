@@ -1,11 +1,15 @@
-use std::{cmp::Ordering, ops::Range, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, ops::Range, sync::Arc};
 
 #[cfg(test)]
-use datafusion::arrow::array::{ArrayRef, BooleanBuilder, Float64Array, Float64Builder};
+use datafusion::arrow::array::{BooleanBuilder, Float64Builder};
 use datafusion::arrow::{
-    array::{Array, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array},
+    array::{
+        Array, ArrayRef, Float32Array, Float64Array, Int64Array, StringArray,
+        TimestampMicrosecondArray, UInt32Array, UInt64Array,
+    },
+    buffer::ScalarBuffer,
     compute::{concat_batches, take_record_batch},
-    datatypes::{DataType, Schema, SchemaRef},
+    datatypes::{DataType, Field, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 
@@ -23,7 +27,68 @@ mod parallel;
 #[cfg(test)]
 mod tests;
 
-pub(super) use parallel::{build_records_async, build_records_batch};
+pub(super) use parallel::{
+    build_partitioned_records_async, build_records_async, build_records_batch,
+};
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "matches classify_sample Int64-to-Float64 conversion"
+)]
+fn coerce_to_f64(col: &ArrayRef) -> Option<ArrayRef> {
+    if let Some(arr) = col.as_any().downcast_ref::<Float32Array>() {
+        let vals: Vec<f64> = arr.values().iter().map(|&v| f64::from(v)).collect();
+        return Some(Arc::new(Float64Array::new(
+            ScalarBuffer::from(vals),
+            arr.nulls().cloned(),
+        )));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+        let vals: Vec<f64> = arr.values().iter().map(|&v| v as f64).collect();
+        return Some(Arc::new(Float64Array::new(
+            ScalarBuffer::from(vals),
+            arr.nulls().cloned(),
+        )));
+    }
+    None
+}
+
+/// Returns `input` borrowed zero-copy when every cross-section operand column
+/// is already `Float64`; otherwise replaces only `Float32`/`Int64` operands
+/// with `Float64Array` copies so `fast_ops` stays monomorphic on `f64`.
+pub(super) fn prepare_f64_eval_record<'a>(
+    input: &'a RecordBatch,
+    compiled: &CompiledCrossSectionSpec,
+) -> Cow<'a, RecordBatch> {
+    let schema = input.schema_ref();
+    let needs_coercion = compiled.outputs.iter().any(|out| {
+        schema.field(out.input_index).data_type() != &DataType::Float64
+            || out.independent_index.is_some_and(|idx| {
+                matches!(
+                    schema.field(idx).data_type(),
+                    DataType::Float32 | DataType::Int64
+                )
+            })
+    });
+    if !needs_coercion {
+        return Cow::Borrowed(input);
+    }
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    let mut cols: Vec<ArrayRef> = input.columns().to_vec();
+    for out in &compiled.outputs {
+        for idx in std::iter::once(out.input_index).chain(out.independent_index) {
+            if let Some(converted) = coerce_to_f64(&cols[idx]) {
+                let f = fields[idx].as_ref();
+                fields[idx] = Arc::new(Field::new(f.name(), DataType::Float64, f.is_nullable()));
+                cols[idx] = converted;
+            }
+        }
+    }
+    let eval_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    Cow::Owned(
+        RecordBatch::try_new(eval_schema, cols).expect("coerced Float64 eval record is valid"),
+    )
+}
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
     // Only flat scalar columns have a bounded future row representation
@@ -407,8 +472,10 @@ pub(super) fn build_record(
     output_schema: &SchemaRef,
     node_id: &str,
 ) -> Result<RecordBatch> {
+    let eval_input = prepare_f64_eval_record(input, compiled);
     let times = times(input, compiled).values();
-    let derived = fast_ops::eval_slice_columns(input, times, 0..times.len(), compiled, &|| Ok(()))?;
+    let derived =
+        fast_ops::eval_slice_columns(&eval_input, times, 0..times.len(), compiled, &|| Ok(()))?;
     let columns = input.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))
@@ -613,11 +680,12 @@ pub(super) fn eval_partitioned_slice(
     node_id: &str,
 ) -> Result<RecordBatch> {
     let ordered = reorder_for_partition(input, partition, compiled, node_id)?;
+    let eval_input = prepare_f64_eval_record(&ordered, compiled);
     let keys = partition_keys(&ordered, partition);
     let stamps = times(&ordered, compiled).values();
     let group_ids = partition_group_ids(stamps, keys);
     let derived = fast_ops::eval_slice_columns(
-        &ordered,
+        &eval_input,
         &group_ids,
         0..ordered.num_rows(),
         compiled,

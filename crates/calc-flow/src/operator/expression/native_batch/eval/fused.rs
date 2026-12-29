@@ -435,6 +435,7 @@ fn dispatch_i64_bin3_stage2<const OP1: u8>(
         IntArith::Add => i64_bin3_loop::<OP1, OP_ADD>(a, b, c),
         IntArith::Sub => i64_bin3_loop::<OP1, OP_SUB>(a, b, c),
         IntArith::Mul => i64_bin3_loop::<OP1, OP_MUL>(a, b, c),
+        IntArith::Rem => Err(EvalFallback),
     }
 }
 
@@ -449,6 +450,7 @@ fn dispatch_i64_bin3(
         IntArith::Add => dispatch_i64_bin3_stage2::<OP_ADD>(op2, a, b, c),
         IntArith::Sub => dispatch_i64_bin3_stage2::<OP_SUB>(op2, a, b, c),
         IntArith::Mul => dispatch_i64_bin3_stage2::<OP_MUL>(op2, a, b, c),
+        IntArith::Rem => Err(EvalFallback),
     }
 }
 
@@ -461,6 +463,9 @@ pub(super) fn try_fused_int_array(
     let IntExpr::Binary { op, left, right } = expr else {
         return None;
     };
+    if matches!(op, IntArith::Rem) {
+        return None;
+    }
     let out = match (left.as_ref(), right.as_ref()) {
         (IntExpr::Col(a), IntExpr::Col(b)) => {
             let sa = &i64_col(batch, *a).values()[range.clone()];
@@ -469,6 +474,7 @@ pub(super) fn try_fused_int_array(
                 IntArith::Add => i64_bin2_loop::<OP_ADD>(sa, sb),
                 IntArith::Sub => i64_bin2_loop::<OP_SUB>(sa, sb),
                 IntArith::Mul => i64_bin2_loop::<OP_MUL>(sa, sb),
+                IntArith::Rem => return None,
             }
         }
         (
@@ -478,7 +484,7 @@ pub(super) fn try_fused_int_array(
                 right: r1,
             },
             IntExpr::Col(c),
-        ) => {
+        ) if !matches!(op1, IntArith::Rem) => {
             let (IntExpr::Col(a), IntExpr::Col(b)) = (l1.as_ref(), r1.as_ref()) else {
                 return None;
             };

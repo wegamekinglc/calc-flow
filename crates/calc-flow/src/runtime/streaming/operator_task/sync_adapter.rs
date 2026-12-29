@@ -167,20 +167,30 @@ pub(super) async fn data(
 ) -> Result<()> {
     // Only the async driver can await the job pool. Session and direct
     // callbacks keep their caller-thread execution contract.
-    if let CompiledStreamOperator::SyncExpression(node) = &mut inputs.operator
-        && let Some(program) = node.operator().compiled_expression()
-        && let Some(output) = program
-            .try_parallel(
-                &batch,
-                &inputs.node_id,
-                inputs.context.job(),
-                inputs.context.task_id(),
-            )
-            .await?
-    {
-        node.context_mut().set_input_watermark(input_watermark);
-        node.context_mut().check_cancelled()?;
-        node.emitter_mut().emit(0, output)?;
+    if let CompiledStreamOperator::SyncExpression(node) = &mut inputs.operator {
+        let parallel_out = if node.operator().has_native_expression() {
+            node.operator()
+                .try_execute_native_parallel(&batch, inputs.context.job())
+                .await?
+        } else if let Some(program) = node.operator().compiled_expression() {
+            program
+                .try_parallel(
+                    &batch,
+                    &inputs.node_id,
+                    inputs.context.job(),
+                    inputs.context.task_id(),
+                )
+                .await?
+        } else {
+            None
+        };
+        if let Some(output) = parallel_out {
+            node.context_mut().set_input_watermark(input_watermark);
+            node.context_mut().check_cancelled()?;
+            node.emitter_mut().emit(0, output)?;
+        } else {
+            data_callback(inputs, ingress, batch, input_watermark, rolling.clone())?;
+        }
     } else {
         data_callback(inputs, ingress, batch, input_watermark, rolling.clone())?;
     }

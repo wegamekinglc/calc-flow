@@ -5,15 +5,16 @@ use std::{ops::Range, sync::Arc};
 
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Float32Array, Int32Array, StringArray,
-        StringBuilder,
+        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Date32Array, Float32Array, Int32Array,
+        StringArray, StringBuilder, UInt64Array,
     },
     buffer::{NullBuffer, ScalarBuffer},
     record_batch::RecordBatch,
 };
 
 use super::{
-    BinArith, BoolExpr, EvalFallback, Float32Expr, Int32Expr, IntArith, Utf8Expr,
+    BinArith, BoolExpr, EvalFallback, Float32Expr, Int32Expr, IntArith, UIntArith, UIntExpr,
+    Utf8Expr,
     case_coalesce::{
         eval_bool_case_sel, eval_bool_case_slice, eval_bool_coalesce_sel, eval_bool_coalesce_slice,
         eval_f32_case_sel, eval_f32_case_slice, eval_f32_coalesce_sel, eval_f32_coalesce_slice,
@@ -22,7 +23,7 @@ use super::{
     },
     collect_float_nulls, collect_float_nulls_sel, eval_f64_sel_vec, eval_f64_vec,
     filter::{eval_bool_trits, eval_bool_trits_sel},
-    gather_col_nulls, i64_col, slice_col_nulls, union_nulls,
+    gather_col_nulls, i64_col, slice_col_nulls, u64_col, union_nulls,
 };
 
 #[inline]
@@ -348,11 +349,21 @@ fn eval_f32_compound_sel(
 // ---------- Int32 ----------
 
 #[inline]
+pub(super) fn date32_col(batch: &RecordBatch, index: usize) -> &Date32Array {
+    batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .expect("validated Date32 column")
+}
+
+#[inline]
 fn apply_i32_op(op: IntArith, a: i32, b: i32) -> Option<i32> {
     match op {
         IntArith::Add => a.checked_add(b),
         IntArith::Sub => a.checked_sub(b),
         IntArith::Mul => a.checked_mul(b),
+        IntArith::Rem => a.checked_rem(b),
     }
 }
 
@@ -362,6 +373,13 @@ fn apply_i32_overflowing(op: IntArith, a: i32, b: i32) -> (i32, bool) {
         IntArith::Add => a.overflowing_add(b),
         IntArith::Sub => a.overflowing_sub(b),
         IntArith::Mul => a.overflowing_mul(b),
+        IntArith::Rem => {
+            if b == 0 {
+                (0, true)
+            } else {
+                a.overflowing_rem(b)
+            }
+        }
     }
 }
 
@@ -441,6 +459,10 @@ pub(super) fn eval_i32_array_slice(
             i32_col(batch, *idx).values()[range.clone()].to_vec(),
             slice_col_nulls(batch, *idx, range),
         )),
+        Int32Expr::Date32Col(idx) => Ok((
+            date32_col(batch, *idx).values()[range.clone()].to_vec(),
+            slice_col_nulls(batch, *idx, range),
+        )),
         Int32Expr::Lit(v) => Ok((vec![*v; range.len()], None)),
         Int32Expr::Null => Ok((vec![0_i32; range.len()], all_null_buffer(range.len()))),
         Int32Expr::Case {
@@ -491,6 +513,13 @@ pub(super) fn eval_i32_array_sel(
     match expr {
         Int32Expr::Col(idx) => {
             let src = i32_col(batch, *idx).values();
+            Ok((
+                sel.iter().map(|&i| src[i]).collect(),
+                gather_col_nulls(batch, *idx, sel),
+            ))
+        }
+        Int32Expr::Date32Col(idx) => {
+            let src = date32_col(batch, *idx).values();
             Ok((
                 sel.iter().map(|&i| src[i]).collect(),
                 gather_col_nulls(batch, *idx, sel),
@@ -589,22 +618,192 @@ pub(crate) fn eval_bool_expr_selected(
     Ok(trits_to_bool_array(&trits))
 }
 
-// ---------- Utf8 ----------
+// ---------- UInt64 ----------
 
-pub(super) fn eval_utf8_vec_slice(
-    expr: &Utf8Expr,
+#[inline]
+fn apply_u64_op(op: UIntArith, a: u64, b: u64) -> Option<u64> {
+    match op {
+        UIntArith::Rem => a.checked_rem(b),
+        UIntArith::BitAnd => Some(a & b),
+    }
+}
+
+#[inline]
+fn apply_u64_overflowing(op: UIntArith, a: u64, b: u64) -> (u64, bool) {
+    match op {
+        UIntArith::Rem => {
+            if b == 0 {
+                (0, true)
+            } else {
+                (a % b, false)
+            }
+        }
+        UIntArith::BitAnd => (a & b, false),
+    }
+}
+
+fn apply_bin_u64_scalar(
+    op: UIntArith,
+    dst: &mut [u64],
+    lit: u64,
+    nulls: Option<&NullBuffer>,
+) -> Result<(), EvalFallback> {
+    if matches!(op, UIntArith::BitAnd) {
+        for d in dst {
+            *d &= lit;
+        }
+        return Ok(());
+    }
+    if matches!(op, UIntArith::Rem) && lit > 0 {
+        if lit.is_power_of_two() {
+            let mask = lit - 1;
+            for d in dst {
+                *d &= mask;
+            }
+        } else {
+            for d in dst {
+                *d %= lit;
+            }
+        }
+        return Ok(());
+    }
+    if let Some(mask) = nulls {
+        for (i, d) in dst.iter_mut().enumerate() {
+            if mask.is_valid(i) {
+                *d = apply_u64_op(op, *d, lit).ok_or(EvalFallback)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut overflow = false;
+    for d in dst.iter_mut() {
+        let (val, ov) = apply_u64_overflowing(op, *d, lit);
+        *d = val;
+        overflow |= ov;
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
+fn apply_bin_u64_slice(
+    op: UIntArith,
+    dst: &mut [u64],
+    rhs: &[u64],
+    nulls: Option<&NullBuffer>,
+) -> Result<(), EvalFallback> {
+    if matches!(op, UIntArith::BitAnd) {
+        dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d &= r);
+        return Ok(());
+    }
+    if let Some(mask) = nulls {
+        for (i, (d, &r)) in dst.iter_mut().zip(rhs).enumerate() {
+            if mask.is_valid(i) {
+                *d = apply_u64_op(op, *d, r).ok_or(EvalFallback)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut overflow = false;
+    for (d, &r) in dst.iter_mut().zip(rhs) {
+        let (val, ov) = apply_u64_overflowing(op, *d, r);
+        *d = val;
+        overflow |= ov;
+    }
+    if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
+pub(super) fn eval_u64_array_slice(
+    expr: &UIntExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<(Vec<u64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        UIntExpr::Col(idx) => Ok((
+            u64_col(batch, *idx).values()[range.clone()].to_vec(),
+            slice_col_nulls(batch, *idx, range),
+        )),
+        UIntExpr::Lit(v) => Ok((vec![*v; range.len()], None)),
+        UIntExpr::Null => Ok((vec![0_u64; range.len()], all_null_buffer(range.len()))),
+        UIntExpr::Binary { op, left, right } => {
+            let (mut lv, ln) = eval_u64_array_slice(left, batch, range)?;
+            if let UIntExpr::Lit(lit) = right.as_ref() {
+                apply_bin_u64_scalar(*op, &mut lv, *lit, ln.as_ref())?;
+                return Ok((lv, ln));
+            }
+            let (rv, rn) = eval_u64_array_slice(right, batch, range)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            apply_bin_u64_slice(*op, &mut lv, &rv, nulls.as_ref())?;
+            Ok((lv, nulls))
+        }
+    }
+}
+
+pub(super) fn eval_u64_array_sel(
+    expr: &UIntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<u64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        UIntExpr::Col(idx) => {
+            let src = u64_col(batch, *idx).values();
+            Ok((
+                sel.iter().map(|&i| src[i]).collect(),
+                gather_col_nulls(batch, *idx, sel),
+            ))
+        }
+        UIntExpr::Lit(v) => Ok((vec![*v; sel.len()], None)),
+        UIntExpr::Null => Ok((vec![0_u64; sel.len()], all_null_buffer(sel.len()))),
+        UIntExpr::Binary { op, left, right } => {
+            let (mut lv, ln) = eval_u64_array_sel(left, batch, sel)?;
+            if let UIntExpr::Lit(lit) = right.as_ref() {
+                apply_bin_u64_scalar(*op, &mut lv, *lit, ln.as_ref())?;
+                return Ok((lv, ln));
+            }
+            let (rv, rn) = eval_u64_array_sel(right, batch, sel)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            apply_bin_u64_slice(*op, &mut lv, &rv, nulls.as_ref())?;
+            Ok((lv, nulls))
+        }
+    }
+}
+
+pub(crate) fn eval_uint_expr_slice(
+    expr: &UIntExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<ArrayRef, EvalFallback> {
+    let (vals, nulls) = eval_u64_array_slice(expr, batch, range)?;
+    Ok(Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls)))
+}
+
+pub(crate) fn eval_uint_expr_selected(
+    expr: &UIntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<ArrayRef, EvalFallback> {
+    let (vals, nulls) = eval_u64_array_sel(expr, batch, sel)?;
+    Ok(Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls)))
+}
+
+// ---------- Utf8 (zero-alloc borrowed &str) ----------
+
+pub(super) fn eval_utf8_vec_slice<'a>(
+    expr: &'a Utf8Expr,
+    batch: &'a RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     match expr {
         Utf8Expr::Col(idx) => {
             let arr = utf8_col(batch, *idx);
-            Ok(range
-                .clone()
-                .map(|i| arr.is_valid(i).then(|| arr.value(i).to_owned()))
-                .collect())
+            if arr.null_count() == 0 {
+                Ok(range.clone().map(|i| Some(arr.value(i))).collect())
+            } else {
+                Ok(range
+                    .clone()
+                    .map(|i| arr.is_valid(i).then(|| arr.value(i)))
+                    .collect())
+            }
         }
-        Utf8Expr::Lit(s) => Ok(vec![Some(s.clone()); range.len()]),
+        Utf8Expr::Lit(s) => Ok(vec![Some(s.as_str()); range.len()]),
         Utf8Expr::Null => Ok(vec![None; range.len()]),
         Utf8Expr::Case {
             branches,
@@ -614,20 +813,24 @@ pub(super) fn eval_utf8_vec_slice(
     }
 }
 
-pub(super) fn eval_utf8_vec_sel(
-    expr: &Utf8Expr,
-    batch: &RecordBatch,
+pub(super) fn eval_utf8_vec_sel<'a>(
+    expr: &'a Utf8Expr,
+    batch: &'a RecordBatch,
     sel: &[usize],
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     match expr {
         Utf8Expr::Col(idx) => {
             let arr = utf8_col(batch, *idx);
-            Ok(sel
-                .iter()
-                .map(|&i| arr.is_valid(i).then(|| arr.value(i).to_owned()))
-                .collect())
+            if arr.null_count() == 0 {
+                Ok(sel.iter().map(|&i| Some(arr.value(i))).collect())
+            } else {
+                Ok(sel
+                    .iter()
+                    .map(|&i| arr.is_valid(i).then(|| arr.value(i)))
+                    .collect())
+            }
         }
-        Utf8Expr::Lit(s) => Ok(vec![Some(s.clone()); sel.len()]),
+        Utf8Expr::Lit(s) => Ok(vec![Some(s.as_str()); sel.len()]),
         Utf8Expr::Null => Ok(vec![None; sel.len()]),
         Utf8Expr::Case {
             branches,
@@ -637,13 +840,10 @@ pub(super) fn eval_utf8_vec_sel(
     }
 }
 
-fn build_utf8_array(values: &[Option<String>]) -> ArrayRef {
-    let bytes: usize = values
-        .iter()
-        .filter_map(|v| v.as_ref().map(String::len))
-        .sum();
+fn build_utf8_array(values: &[Option<&str>]) -> ArrayRef {
+    let bytes: usize = values.iter().filter_map(|v| v.map(str::len)).sum();
     let mut builder = StringBuilder::with_capacity(values.len(), bytes);
-    for v in values {
+    for &v in values {
         match v {
             Some(s) => builder.append_value(s),
             None => builder.append_null(),

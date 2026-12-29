@@ -16,7 +16,7 @@ from calc_flow.capabilities import _STREAM_ASOF_STATE_LAYOUT
 from calc_flow.symbolic._generated_rolling_kernels import (
     ROLLING_KERNEL_CAPABILITIES,
 )
-from calc_flow.symbolic.nodes import CStr, Node, build
+from calc_flow.symbolic.nodes import CDType, CFloat, CNull, CStr, Node, build
 
 _TRIVIAL = frozenset({"column_ref", "literal"})
 _PREDICATE_KEY = ("predicate",)
@@ -82,6 +82,61 @@ def expression_refs(tree: Node, /) -> frozenset[str]:
     return frozenset(names)
 
 
+def _is_float_lit(node: Node, expected: float) -> bool:
+    if node.op.name != "literal":
+        return False
+    val = node.attr("value")
+    return isinstance(val, CFloat) and val.value == expected
+
+
+def _is_acklam_norminv(node: Node) -> bool:
+    """True for the closed Acklam rational quantile tree emitted by ``row.norminv``.
+
+    Keeping this conditional tree intact avoids hoisting tail-only ``ln``/``sqrt``
+    computations out of ``CASE`` branches across multiple pipeline tiers and lets
+    the native expression engine evaluate it in one fused Horner pass.
+    """
+
+    if node.op.name != "where" or len(node.args) != 3:
+        return False
+    cond, body, fallback = node.args
+    if (
+        cond.op.name != "and"
+        or len(cond.args) != 2
+        or cond.args[0].op.name != "gt"
+        or cond.args[1].op.name != "lt"
+        or not _is_float_lit(cond.args[0].args[1], 0.0)
+        or not _is_float_lit(cond.args[1].args[1], 1.0)
+        or cond.args[0].args[0].digest != cond.args[1].args[0].digest
+    ):
+        return False
+    if (
+        fallback.op.name != "cast"
+        or fallback.attr("data_type") != CDType("float64")
+        or len(fallback.args) != 1
+        or fallback.args[0].op.name != "literal"
+        or not isinstance(fallback.args[0].attr("value"), CNull)
+    ):
+        return False
+    prob_digest = cond.args[0].args[0].digest
+    if (
+        body.op.name != "where"
+        or len(body.args) != 3
+        or body.args[0].op.name != "lt"
+        or body.args[0].args[0].digest != prob_digest
+        or not _is_float_lit(body.args[0].args[1], 0.02425)
+    ):
+        return False
+    upper_body = body.args[2]
+    return (
+        upper_body.op.name == "where"
+        and len(upper_body.args) == 3
+        and upper_body.args[0].op.name == "gt"
+        and upper_body.args[0].args[0].digest == prob_digest
+        and _is_float_lit(upper_body.args[0].args[1], 0.97575)
+    )
+
+
 def _subtree_counts(forest: list[tuple[tuple[str, ...], Node]], /) -> dict[str, int]:
     """Count expanded-forest occurrences per digest, saturating at two.
 
@@ -91,13 +146,17 @@ def _subtree_counts(forest: list[tuple[tuple[str, ...], Node]], /) -> dict[str, 
 
     postorder: list[Node] = []
     visited: set[str] = set()
+    atomic: set[str] = set()
 
     def visit(node: Node) -> None:
         if node.digest in visited:
             return
         visited.add(node.digest)
-        for argument in node.args:
-            visit(argument)
+        if _is_acklam_norminv(node):
+            atomic.add(node.digest)
+        else:
+            for argument in node.args:
+                visit(argument)
         postorder.append(node)
 
     counts: dict[str, int] = {}
@@ -105,6 +164,8 @@ def _subtree_counts(forest: list[tuple[tuple[str, ...], Node]], /) -> dict[str, 
         visit(tree)
         counts[tree.digest] = min(counts.get(tree.digest, 0) + 1, 2)
     for node in reversed(postorder):
+        if node.digest in atomic:
+            continue
         count = counts[node.digest]
         for argument in node.args:
             counts[argument.digest] = min(counts.get(argument.digest, 0) + count, 2)
@@ -145,6 +206,8 @@ def _maximal_candidates(
                 seen.add(node.digest)
                 chosen.append((node.digest, node))
                 mark_descendants(node)
+            return
+        if _is_acklam_norminv(node):
             return
         for argument in node.args:
             walk(argument)

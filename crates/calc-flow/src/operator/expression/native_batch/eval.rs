@@ -5,25 +5,33 @@ use std::{ops::Range, sync::Arc};
 
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, UInt32Array, UInt64Array,
+        Array, ArrayRef, BooleanBufferBuilder, Date64Array, Float64Array, Int64Array,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt32Array, UInt64Array,
     },
     buffer::{NullBuffer, ScalarBuffer},
+    datatypes::TimeUnit,
     record_batch::RecordBatch,
 };
 
 mod case_coalesce;
 pub(super) mod filter;
 mod fused;
+pub(super) mod norminv;
 mod typed;
 
 pub(crate) use super::ir::{
     BinArith, BoolExpr, CmpOp, Float32Expr, FloatExpr, FloatMathUnary, InListKind, Int32Expr,
-    IntArith, IntExpr, NullCheckTarget, Utf8Expr,
+    IntArith, IntExpr, NullCheckTarget, UIntArith, UIntExpr, Utf8Expr,
 };
-pub(crate) use filter::{FilterSelection, eval_filter_selection, filter_pass_through};
+pub(crate) use filter::{
+    FastMaskedFilter, FilterSelection, eval_filter_selection, filter_pass_through,
+    try_eval_fast_masked_filter, try_eval_fast_masked_filter_group,
+};
 pub(crate) use typed::{
     eval_bool_expr_selected, eval_bool_expr_slice, eval_f32_expr_selected, eval_f32_expr_slice,
-    eval_i32_expr_selected, eval_i32_expr_slice, eval_utf8_expr_selected, eval_utf8_expr_slice,
+    eval_i32_expr_selected, eval_i32_expr_slice, eval_uint_expr_selected, eval_uint_expr_slice,
+    eval_utf8_expr_selected, eval_utf8_expr_slice,
 };
 
 use case_coalesce::{
@@ -59,12 +67,45 @@ pub(super) fn i64_col(batch: &RecordBatch, index: usize) -> &Int64Array {
 }
 
 #[inline]
-fn u64_col(batch: &RecordBatch, index: usize) -> &UInt64Array {
+pub(super) fn u64_col(batch: &RecordBatch, index: usize) -> &UInt64Array {
     batch
         .column(index)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .expect("validated UInt64 column")
+}
+
+#[inline]
+pub(super) fn timestamp_values(batch: &RecordBatch, index: usize, unit: TimeUnit) -> &[i64] {
+    let col = batch.column(index).as_any();
+    match unit {
+        TimeUnit::Second => col
+            .downcast_ref::<TimestampSecondArray>()
+            .expect("validated TimestampSecond column")
+            .values(),
+        TimeUnit::Millisecond => col
+            .downcast_ref::<TimestampMillisecondArray>()
+            .expect("validated TimestampMillisecond column")
+            .values(),
+        TimeUnit::Microsecond => col
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("validated TimestampMicrosecond column")
+            .values(),
+        TimeUnit::Nanosecond => col
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("validated TimestampNanosecond column")
+            .values(),
+    }
+}
+
+#[inline]
+pub(super) fn date64_values(batch: &RecordBatch, index: usize) -> &[i64] {
+    batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<Date64Array>()
+        .expect("validated Date64 column")
+        .values()
 }
 
 #[inline]
@@ -178,6 +219,7 @@ fn float_needs_dynamic_nulls(expr: &FloatExpr) -> bool {
     match expr {
         FloatExpr::Case { .. }
         | FloatExpr::Coalesce(_)
+        | FloatExpr::NormInv(_)
         | FloatExpr::CastIntExpr(_)
         | FloatExpr::CastInt32Expr(_)
         | FloatExpr::CastF32Expr(_) => true,
@@ -214,9 +256,11 @@ pub(super) fn collect_int_nulls(
     range: &Range<usize>,
 ) -> Option<NullBuffer> {
     match expr {
-        IntExpr::Col(idx) | IntExpr::CastInt32(idx) | IntExpr::CastUInt32(idx) => {
-            slice_col_nulls(batch, *idx, range)
-        }
+        IntExpr::Col(idx)
+        | IntExpr::TimestampCol(idx, _)
+        | IntExpr::Date64Col(idx)
+        | IntExpr::CastInt32(idx)
+        | IntExpr::CastUInt32(idx) => slice_col_nulls(batch, *idx, range),
         IntExpr::Null => all_null_buffer(range.len()),
         IntExpr::Neg(inner) | IntExpr::Abs(inner) => collect_int_nulls(inner, batch, range),
         IntExpr::Binary { left, right, .. } => union_nulls(
@@ -671,6 +715,7 @@ fn eval_f64_dynamic_slice(
     range: &Range<usize>,
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
+        FloatExpr::NormInv(arg) => norminv::eval_norminv_slice(arg, batch, range),
         FloatExpr::Case {
             branches,
             else_expr,
@@ -735,6 +780,7 @@ fn apply_int_op(op: IntArith, a: i64, b: i64) -> Option<i64> {
         IntArith::Add => a.checked_add(b),
         IntArith::Sub => a.checked_sub(b),
         IntArith::Mul => a.checked_mul(b),
+        IntArith::Rem => a.checked_rem(b),
     }
 }
 
@@ -744,7 +790,21 @@ fn apply_int_overflowing(op: IntArith, a: i64, b: i64) -> (i64, bool) {
         IntArith::Add => a.overflowing_add(b),
         IntArith::Sub => a.overflowing_sub(b),
         IntArith::Mul => a.overflowing_mul(b),
+        IntArith::Rem => {
+            if b == 0 {
+                (0, true)
+            } else {
+                a.overflowing_rem(b)
+            }
+        }
     }
+}
+
+#[inline]
+fn signed_rem_pow2(x: i64, d: i64) -> i64 {
+    let m = d - 1;
+    let r = x & m;
+    if x < 0 && r != 0 { r - d } else { r }
 }
 
 fn apply_bin_i64_nonnull(op: IntArith, dst: &mut [i64], rhs: &[i64]) -> Result<(), EvalFallback> {
@@ -780,6 +840,18 @@ fn apply_bin_i64_scalar(
     lit: i64,
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
+    if matches!(op, IntArith::Rem) && lit > 0 && lit.unsigned_abs().is_power_of_two() {
+        for d in dst.iter_mut() {
+            *d = signed_rem_pow2(*d, lit);
+        }
+        return Ok(());
+    }
+    if matches!(op, IntArith::Rem) && lit != 0 && lit != -1 {
+        for d in dst.iter_mut() {
+            *d %= lit;
+        }
+        return Ok(());
+    }
     if let Some(mask) = nulls {
         for (i, d) in dst.iter_mut().enumerate() {
             if mask.is_valid(i) {
@@ -867,6 +939,10 @@ pub(super) fn eval_i64_vec(
 ) -> Result<Vec<i64>, EvalFallback> {
     match expr {
         IntExpr::Col(idx) => Ok(i64_col(batch, *idx).values()[range.clone()].to_vec()),
+        IntExpr::TimestampCol(idx, unit) => {
+            Ok(timestamp_values(batch, *idx, *unit)[range.clone()].to_vec())
+        }
+        IntExpr::Date64Col(idx) => Ok(date64_values(batch, *idx)[range.clone()].to_vec()),
         IntExpr::CastInt32(idx) => Ok(i32_col(batch, *idx).values()[range.clone()]
             .iter()
             .map(|&v| i64::from(v))
@@ -1190,6 +1266,7 @@ fn eval_f64_dynamic_sel(
     sel: &[usize],
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
+        FloatExpr::NormInv(arg) => norminv::eval_norminv_sel(arg, batch, sel),
         FloatExpr::Case {
             branches,
             else_expr,
@@ -1257,9 +1334,11 @@ pub(crate) fn eval_float_expr_selected(
 
 fn collect_int_nulls_sel(expr: &IntExpr, batch: &RecordBatch, sel: &[usize]) -> Option<NullBuffer> {
     match expr {
-        IntExpr::Col(idx) | IntExpr::CastInt32(idx) | IntExpr::CastUInt32(idx) => {
-            gather_col_nulls(batch, *idx, sel)
-        }
+        IntExpr::Col(idx)
+        | IntExpr::TimestampCol(idx, _)
+        | IntExpr::Date64Col(idx)
+        | IntExpr::CastInt32(idx)
+        | IntExpr::CastUInt32(idx) => gather_col_nulls(batch, *idx, sel),
         IntExpr::Null => all_null_buffer(sel.len()),
         IntExpr::Neg(inner) | IntExpr::Abs(inner) => collect_int_nulls_sel(inner, batch, sel),
         IntExpr::Binary { left, right, .. } => union_nulls(
@@ -1279,6 +1358,14 @@ fn eval_i64_sel_vec(
     match expr {
         IntExpr::Col(idx) => {
             let src = i64_col(batch, *idx).values();
+            Ok(sel.iter().map(|&i| src[i]).collect())
+        }
+        IntExpr::TimestampCol(idx, unit) => {
+            let src = timestamp_values(batch, *idx, *unit);
+            Ok(sel.iter().map(|&i| src[i]).collect())
+        }
+        IntExpr::Date64Col(idx) => {
+            let src = date64_values(batch, *idx);
             Ok(sel.iter().map(|&i| src[i]).collect())
         }
         IntExpr::CastInt32(idx) => {

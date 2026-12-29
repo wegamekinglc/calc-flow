@@ -447,7 +447,6 @@ async fn test_ordered_last_unsupported_shapes_keep_retained_execution() {
     let ctx_job = job();
     let ctx = StreamOperatorContext::new(&ctx_job, "ordered_last", None);
     for query in [
-        "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp), COUNT(*) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) FROM input WHERE latest_price > 0 GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) FILTER (WHERE latest_price > 0) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) FROM input GROUP BY stock LIMIT 1",
@@ -476,5 +475,44 @@ async fn test_ordered_last_unsupported_shapes_keep_retained_execution() {
                 json!(4)
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn p9_s32_ordered_last_combo_with_sum_and_count_uses_compact_state() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let ctx_job = job();
+    let ctx = StreamOperatorContext::new(&ctx_job, "ordered_last", None);
+    let query = "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) AS last_p, \
+        SUM(seq) AS total_seq, COUNT(*) AS cnt FROM input GROUP BY stock";
+    let mut op = operator(query);
+    let chunks = [
+        vec![
+            (Some("A"), Some(10.0), Some(1), Some(2)),
+            (Some("B"), Some(5.0), Some(2), Some(3)),
+        ],
+        vec![
+            (Some("A"), Some(25.0), Some(1), Some(4)),
+            (Some("A"), Some(30.0), Some(3), Some(5)),
+        ],
+    ];
+    let mut prefix = Vec::new();
+    for chunk in &chunks {
+        prefix.extend_from_slice(chunk);
+        let actual = process(&mut op, input(chunk), &ctx).await;
+        let expected = runtime
+            .sql(
+                query,
+                &BTreeMap::from([("input".into(), input(&prefix))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(values(&actual), values(&expected));
+        assert!(
+            op.compact.is_some(),
+            "combo LAST_VALUE + SUM + COUNT must use compact state"
+        );
+        assert!(op.retained.is_none());
     }
 }

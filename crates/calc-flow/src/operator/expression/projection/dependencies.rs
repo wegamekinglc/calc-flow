@@ -49,6 +49,13 @@ pub(in super::super) fn required_columns(
 }
 
 pub(in super::super) fn row_local_select(statement: &Statement) -> Option<&Select> {
+    row_local_select_for_alias(statement, "input")
+}
+
+pub(in super::super) fn row_local_select_for_alias<'a>(
+    statement: &'a Statement,
+    alias: &str,
+) -> Option<&'a Select> {
     let Statement::Query(query) = statement else {
         return None;
     };
@@ -67,7 +74,7 @@ pub(in super::super) fn row_local_select(statement: &Statement) -> Option<&Selec
         .map_or_else(String::new, |expression| format!(" WHERE {expression}"));
     // Every other clause or table scope keeps the full input. This comparison
     // uses the stored AST's canonical formatter, rather than reparsing SQL.
-    (query.to_string() == format!("SELECT {projection} FROM input{predicate}")).then_some(select)
+    (query.to_string() == format!("SELECT {projection} FROM {alias}{predicate}")).then_some(select)
 }
 
 struct Dependencies<'a> {

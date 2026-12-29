@@ -141,7 +141,13 @@ async fn closing_one_group_checks_only_the_prefix_and_tail() {
     let job = mean_job();
     let context = StreamOperatorContext::new(&job, "features", None);
     let mut output = EdgeCollector::new(operator.output_ports().to_vec());
-    feed_frontier_record(&mut operator, (100..356).collect(), &context, &mut output).await;
+    feed_frontier_record(
+        &mut operator,
+        (100..356).rev().collect(),
+        &context,
+        &mut output,
+    )
+    .await;
     GROUP_FINALITY_PROBES.set(0);
     let closed = operator.take_closing_groups(100, "features").unwrap();
     let probes = GROUP_FINALITY_PROBES.replace(0);

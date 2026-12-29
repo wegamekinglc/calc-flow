@@ -134,9 +134,32 @@ fn single_aggregate(agg: &AggregateExec) -> bool {
 }
 
 fn ordered_expression(agg: &AggregateExec) -> bool {
-    matches!(agg.aggr_expr(), [expr]
-        if *expr.fun() == *datafusion::functions_aggregate::first_last::last_value_udaf()
-            && !expr.order_bys().is_empty() && expr.groups_accumulator_supported()
-            && expr.expressions().iter().all(|arg| arg.is::<Column>())
-            && expr.order_bys().iter().all(|sort| sort.expr.is::<Column>()))
+    use datafusion::physical_expr::expressions::Literal;
+    if agg.aggr_expr().is_empty() {
+        return false;
+    }
+    let last_udaf = datafusion::functions_aggregate::first_last::last_value_udaf();
+    let mut saw_ordered_last = false;
+    for expr in agg.aggr_expr() {
+        if !expr.groups_accumulator_supported() {
+            return false;
+        }
+        if *expr.fun() == *last_udaf {
+            if expr.order_bys().is_empty()
+                || !expr.expressions().iter().all(|arg| arg.is::<Column>())
+                || !expr.order_bys().iter().all(|sort| sort.expr.is::<Column>())
+            {
+                return false;
+            }
+            saw_ordered_last = true;
+        } else if !expr.order_bys().is_empty()
+            || !expr
+                .expressions()
+                .iter()
+                .all(|arg| arg.is::<Column>() || arg.is::<Literal>())
+        {
+            return false;
+        }
+    }
+    saw_ordered_last
 }

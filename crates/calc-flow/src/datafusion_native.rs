@@ -1066,4 +1066,175 @@ mod projection_tests {
             assert_eq!(cat(&actual), cat(&expected), "mismatch on `{sql}`");
         }
     }
+
+    #[tokio::test]
+    async fn p9_s32_window_sum_multi_key_group_by_uses_native_exec() {
+        use datafusion::arrow::array::{
+            ArrayRef, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        };
+
+        let rows: usize = 20_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                ),
+                false,
+            ),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("group_hi", DataType::Int64, true),
+        ]));
+        let base_us: i64 = 1_704_067_200_000_000;
+        let make_batch = |shuffle: bool| {
+            let mut times = Vec::with_capacity(rows);
+            let mut syms = Vec::with_capacity(rows);
+            let mut prices = Vec::with_capacity(rows);
+            let mut hi = Vec::with_capacity(rows);
+            for i in 0..rows {
+                let idx = if shuffle { (i * 7919) % rows } else { i };
+                let tick = i64::try_from(idx / 64).unwrap();
+                times.push(base_us + tick * 1_000_000);
+                syms.push(format!("S{:03}", idx % 64));
+                prices.push(100.0 + f64::from(u32::try_from(idx % 257).unwrap()) / 8.0);
+                hi.push((!idx.is_multiple_of(1009)).then(|| i64::try_from(idx % 5_000).unwrap()));
+            }
+            let rec = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC"))
+                        as ArrayRef,
+                    Arc::new(StringArray::from(syms)),
+                    Arc::new(Float64Array::from(prices)),
+                    Arc::new(Int64Array::from(hi)),
+                ],
+            )
+            .unwrap();
+            BTreeMap::from([(
+                "input".to_string(),
+                Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+            )])
+        };
+
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        let ref_rt = DataFusionRuntime::new(DataFusionConfig {
+            enable_rolling_rewrite: false,
+            ..DataFusionConfig::default()
+        })
+        .unwrap();
+
+        let queries = [
+            "SELECT symbol, arrow_cast(date_bin(INTERVAL '10 seconds', event_time, \
+             TIMESTAMP '1970-01-01 00:00:00'), 'Timestamp(Microsecond, Some(\"UTC\"))') \
+             AS window_start, SUM(price) AS value FROM input GROUP BY symbol, window_start",
+            "SELECT group_hi, SUM(price) AS value, COUNT(*) AS cnt FROM input GROUP BY group_hi",
+            "SELECT symbol, SUM(price) AS value FROM input WHERE price > 110.0 GROUP BY symbol",
+        ];
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        for shuffle in [false, true] {
+            let tables = make_batch(shuffle);
+            for sql in queries {
+                let query = parse_select_query(sql).unwrap();
+                let rt =
+                    DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true)
+                        .unwrap();
+                let actual = rt.sql_validated(&query, &tables, None).await.unwrap();
+                let plan = rt
+                    .metrics()
+                    .last()
+                    .map_or("", |m| m.physical_plan.as_str())
+                    .to_owned();
+                let lplan = rt
+                    .metrics()
+                    .last()
+                    .map_or("", |m| m.logical_plan.as_str())
+                    .to_owned();
+                assert!(
+                    plan.contains("CalcFlowNativeGroupByExec"),
+                    "expected CalcFlowNativeGroupByExec (shuffle={shuffle}) for `{sql}`, got:\nPHYSICAL:\n{plan}\nLOGICAL:\n{lplan}"
+                );
+                let expected = ref_rt.sql_validated(&query, &tables, None).await.unwrap();
+                let mut act_rows = batch_rows_sorted(&actual);
+                let mut exp_rows = batch_rows_sorted(&expected);
+                act_rows.sort();
+                exp_rows.sort();
+                assert_eq!(
+                    act_rows, exp_rows,
+                    "mismatch (shuffle={shuffle}) on `{sql}`"
+                );
+            }
+        }
+    }
+
+    fn batch_rows_sorted(batch: &Batch) -> Vec<String> {
+        let mut out = Vec::new();
+        for rec in batch.table_payload().unwrap().batches() {
+            for r in 0..rec.num_rows() {
+                let mut parts = Vec::with_capacity(rec.num_columns());
+                for c in 0..rec.num_columns() {
+                    let s =
+                        datafusion::common::ScalarValue::try_from_array(rec.column(c), r).unwrap();
+                    parts.push(match s {
+                        datafusion::common::ScalarValue::Float64(Some(v)) => format!("{v:.6}"),
+                        other => format!("{other:?}"),
+                    });
+                }
+                out.push(parts.join("|"));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn p9_s32_filter_modulo_and_typed_projections_use_native_projection() {
+        let tables = make_parallel_projection_tables(4096);
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        let ref_rt = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        for sql in [
+            "SELECT sequence, close AS value FROM input WHERE sequence % 4 = 0",
+            "SELECT sequence, close AS value FROM input WHERE sequence % 3 = 1",
+            "SELECT sequence, qty % 5 AS q2 FROM input WHERE qty % 4 = 1",
+        ] {
+            let query = parse_select_query(sql).unwrap();
+            let rt = DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true)
+                .unwrap();
+            let actual = rt.sql_validated(&query, &tables, None).await.unwrap();
+            let plan = rt
+                .metrics()
+                .last()
+                .map_or("", |m| m.physical_plan.as_str())
+                .to_owned();
+            let lplan = rt
+                .metrics()
+                .last()
+                .map_or("", |m| m.logical_plan.as_str())
+                .to_owned();
+            assert!(
+                plan.contains("CalcFlowNativeProjectionExec"),
+                "expected CalcFlowNativeProjectionExec for `{sql}`, got:\nPHYSICAL:\n{plan}\nLOGICAL:\n{lplan}"
+            );
+            let expected = ref_rt.sql_ordered(&query, &tables, None).await.unwrap();
+            let cat = |b: &Batch| {
+                datafusion::arrow::compute::concat_batches(
+                    b.table_payload().unwrap().schema(),
+                    b.table_payload().unwrap().batches(),
+                )
+                .unwrap()
+            };
+            assert_eq!(cat(&actual), cat(&expected), "mismatch on `{sql}`");
+        }
+    }
 }

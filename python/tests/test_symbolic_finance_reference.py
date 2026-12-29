@@ -1124,6 +1124,10 @@ def test_inverse_normal_cdf_matches_reference_probabilities() -> None:
     assert result[1] == pytest.approx(0.0, abs=1e-12)
     assert result[2] == pytest.approx(1.959963984540054, abs=1e-8)
     assert result[3] is None
+    doc = program.to_project().model_dump(mode="json")
+    assert len(doc["graph"]["nodes"]) == 1, (
+        "norminv must stay fused in one expression node"
+    )
     _compile_stream_copy(program)
 
 

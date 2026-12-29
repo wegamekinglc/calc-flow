@@ -1160,19 +1160,27 @@ fn bind_projection(sql: &str, schema: &Arc<Schema>, lanes: usize) -> super::Boun
 
 #[test]
 fn serial_projection_skips_independent_arithmetic_but_keeps_reuse() {
-    let independent = "SELECT ((high-low)-(close-high))/(close-low)*vol AS flow,
-        (close+low+high)/3.0*vol AS typical, (high*2.0+close+low)/4.0 AS weighted FROM input";
+    let independent = "SELECT (close + high) * vol / 100.0 AS a,
+        (high - low) * price / 50.0 AS b, (close + low) * price / 25.0 AS c FROM input";
     let schema = sample_schema();
     assert!(
         bind_projection(independent, &schema, 1)
             .multi_output
             .is_none(),
-        "independent formulas should stay on the single-column loops in one lane"
+        "independent non-template formulas should stay on the single-column loops in one lane"
     );
     assert!(
         bind_projection(independent, &schema, 4)
             .multi_output
             .is_some()
+    );
+    let static_ohlc = "SELECT ((high-low)-(close-high))/(close-low)*vol AS flow,
+        (close+low+high)/3.0*vol AS typical, (high*2.0+close+low)/4.0 AS weighted FROM input";
+    assert!(
+        bind_projection(static_ohlc, &schema, 1)
+            .multi_output
+            .is_some(),
+        "matched static vectorized OHLC kernel runs on one lane"
     );
     let shared = "SELECT (high-low)/(close-low)*vol AS a, (high-low)*vol+price AS b FROM input";
     assert!(bind_projection(shared, &schema, 1).multi_output.is_some());
@@ -1508,4 +1516,170 @@ async fn branchless_int64_and_int32_overflow_falls_back_to_datafusion() {
             assert_records_bit_equal(&actual["output"], &expected);
         }
     }
+}
+
+fn make_p9_s32_test_batch(rows: usize) -> (RecordBatch, Batch) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::UInt64, false),
+        Field::new("i64_v", DataType::Int64, true),
+        Field::new("unit", DataType::Float64, true),
+        Field::new("x", DataType::Float64, false),
+        Field::new("y", DataType::Float64, false),
+        Field::new("low", DataType::Float64, false),
+        Field::new("vol", DataType::Float64, false),
+        Field::new("sym", DataType::Utf8, true),
+    ]));
+    let probs: Vec<Option<f64>> = (0..rows)
+        .map(|i| match i {
+            0 => None,
+            1 => Some(0.0),
+            2 => Some(1.0),
+            3 => Some(-0.1),
+            4 => Some(1.2),
+            5 => Some(f64::NAN),
+            6 => Some(0.0001),
+            7 => Some(0.02424),
+            8 => Some(0.02425),
+            9 => Some(0.5),
+            10 => Some(0.97575),
+            11 => Some(0.97576),
+            12 => Some(0.9999),
+            _ => Some(0.001 + (f64::from(u32::try_from(i % 997).unwrap()) / 998.0) * 0.998),
+        })
+        .collect();
+    let rec = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(UInt64Array::from_iter_values(
+                (0..rows).map(|i| u64::try_from(i).unwrap()),
+            )) as ArrayRef,
+            Arc::new(
+                (0..rows)
+                    .map(|i| (!i.is_multiple_of(19)).then(|| i64::try_from(i).unwrap() - 250))
+                    .collect::<Int64Array>(),
+            ),
+            Arc::new(Float64Array::from(probs)),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                105.0 + f64::from(u32::try_from(i % 17).unwrap()) * 0.5
+            }))),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                100.0 + f64::from(u32::try_from(i % 13).unwrap()) * 0.25
+            }))),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                95.0 + f64::from(u32::try_from(i % 11).unwrap()) * 0.25
+            }))),
+            Arc::new(Float64Array::from_iter_values(
+                (0..rows).map(|i| 10.0 + f64::from(u32::try_from(i % 23).unwrap())),
+            )),
+            Arc::new(
+                (0..rows)
+                    .map(|i| (!i.is_multiple_of(7)).then(|| format!("S{}", i % 5)))
+                    .collect::<StringArray>(),
+            ),
+        ],
+    )
+    .unwrap();
+    let batch = Batch::table(vec![rec.clone()], BatchMetadata::default()).unwrap();
+    (rec, batch)
+}
+
+#[tokio::test]
+async fn p9_s32_modulo_norminv_utf8_and_single_lane_multi_output_simd() {
+    let (rec, batch) = make_p9_s32_test_batch(512);
+
+    // 1. Modulo filter & expression on UInt64 and Int64 (including negative values)
+    for (select, filter) in [
+        (
+            vec!["seq".into(), "x AS value".into()],
+            Some("seq % 4 = 0".to_owned()),
+        ),
+        (
+            vec!["seq".into(), "i64_v % 5 AS rem".into()],
+            Some("i64_v % 4 = -1".to_owned()),
+        ),
+    ] {
+        let sql = format!(
+            "SELECT {} FROM input WHERE {}",
+            select.join(", "),
+            filter.as_deref().unwrap()
+        );
+        let tpl =
+            super::NativeExprTemplate::from_query(&parse_select_query(&sql).unwrap()).unwrap();
+        assert!(
+            super::bind_template(&tpl, &rec.schema(), None).is_some(),
+            "native_batch must bind `{sql}`"
+        );
+        let actual = run_expression(select, filter, batch.clone(), 1).await;
+        let expected = run_datafusion_reference(&sql, batch.clone()).await;
+        assert_records_bit_equal(&actual, &expected);
+    }
+
+    // 2. Single-lane MultiOutput admission for P1 3-output formula (no shared computed subexpr)
+    let p1_select = vec![
+        "((y - low) - (x - y)) / (x - low) * vol AS flow".to_owned(),
+        "(x + low + y) / 3.0 * vol AS typical".to_owned(),
+        "(y * 2.0 + x + low) / 4.0 AS weighted".to_owned(),
+    ];
+    let p1_sql = format!("SELECT {} FROM input", p1_select.join(", "));
+    let p1_tpl =
+        super::NativeExprTemplate::from_query(&parse_select_query(&p1_sql).unwrap()).unwrap();
+    let p1_bound = super::bind_template(&p1_tpl, &rec.schema(), None)
+        .unwrap()
+        .for_lanes(1);
+    assert!(
+        p1_bound.multi_output.is_some(),
+        "1-lane multi-output must admit P1 3-output shared-input formula"
+    );
+    let actual_p1 = run_expression(p1_select, None, batch.clone(), 1).await;
+    let expected_p1 = run_datafusion_reference(&p1_sql, batch.clone()).await;
+    assert_records_bit_equal(&actual_p1, &expected_p1);
+
+    // 3. Zero-alloc Utf8 CASE/COALESCE parity
+    let utf8_select = vec![
+        "CASE WHEN sym = 'S0' THEN 'ZERO' WHEN sym IS NULL THEN 'MISS' ELSE sym END AS tag"
+            .to_owned(),
+        "COALESCE(sym, 'FALLBACK') AS c_sym".to_owned(),
+    ];
+    let utf8_sql = format!("SELECT {} FROM input", utf8_select.join(", "));
+    let actual_u = run_expression(utf8_select, None, batch.clone(), 1).await;
+    let expected_u = run_datafusion_reference(&utf8_sql, batch.clone()).await;
+    assert_records_bit_equal(&actual_u, &expected_u);
+
+    // 4. Native Acklam norminv recognition & exact bit parity
+    let norminv_sql = "SELECT CASE WHEN ((CAST(unit AS DOUBLE) > 0.0) AND (CAST(unit AS DOUBLE) < 1.0)) \
+        THEN CASE WHEN (CAST(unit AS DOUBLE) < 0.02425) THEN \
+            ((((((-0.007784894002430293 * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + -0.3223964580411365) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + -2.400758277161838) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + -2.549732539343734) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + 4.374664141464968) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + 2.938163982698783) / (((((0.007784695709041462 * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + 0.3224671290700398) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + 2.445134137142996) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE))) + 3.754408661907416) * SQRT(-2.0 * LN(CAST(unit AS DOUBLE)))) + 1.0)) \
+        ELSE CASE WHEN (CAST(unit AS DOUBLE) > 0.97575) THEN \
+            (-((((((-0.007784894002430293 * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + -0.3223964580411365) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + -2.400758277161838) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + -2.549732539343734) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + 4.374664141464968) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + 2.938163982698783) / (((((0.007784695709041462 * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + 0.3224671290700398) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + 2.445134137142996) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE))) + 3.754408661907416) * SQRT(-2.0 * LN(1.0 - CAST(unit AS DOUBLE)))) + 1.0))) \
+        ELSE (((((((-39.69683028665376 * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + 220.9460984245205) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + -275.9285104469687) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + 138.357751867269) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + -30.66479806614716) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + 2.506628277459239) * (CAST(unit AS DOUBLE) - 0.5)) / (((((((-54.47609879822406 * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + 161.5858368580409) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + -155.6989798598866) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + 66.80131188771972) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)) + -13.28068155288572) * ((CAST(unit AS DOUBLE) - 0.5) * (CAST(unit AS DOUBLE) - 0.5)))) + 1.0)) END END \
+        ELSE CAST(NULL AS DOUBLE) END AS z FROM input";
+    let ni_tpl =
+        super::NativeExprTemplate::from_query(&parse_select_query(norminv_sql).unwrap()).unwrap();
+    let ni_bound = super::bind_template(&ni_tpl, &rec.schema(), None).unwrap();
+    assert!(
+        matches!(
+            ni_bound.cols.first(),
+            Some(super::ir::OutputCol::Float(super::ir::FloatExpr::NormInv(
+                _
+            )))
+        ),
+        "norminv Acklam CASE AST must bind to FloatExpr::NormInv, got {:?}",
+        ni_bound.cols.first()
+    );
+    let actual_ni = run_expression(
+        vec![
+            norminv_sql
+                .strip_prefix("SELECT ")
+                .unwrap()
+                .strip_suffix(" FROM input")
+                .unwrap()
+                .to_owned(),
+        ],
+        None,
+        batch.clone(),
+        1,
+    )
+    .await;
+    let expected_ni = run_datafusion_reference(norminv_sql, batch).await;
+    assert_records_bit_equal(&actual_ni, &expected_ni);
 }

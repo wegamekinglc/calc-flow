@@ -11,8 +11,8 @@ use datafusion::{
 };
 
 use crate::operator::expression::native_batch::ir::{
-    BinArith, BoolExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr, IntExpr,
-    NullCheckTarget, Utf8Expr,
+    BinArith, BoolExpr, CmpOp, Float32Expr, FloatExpr, InListKind, Int32Expr, IntArith, IntExpr,
+    NullCheckTarget, UIntArith, UIntExpr, Utf8Expr,
 };
 
 use super::{AffineOp, ProjColumn};
@@ -55,6 +55,15 @@ fn resolve_typed_column(
         }
         DataType::Float32 => {
             parse_f32_expr(inner, scan_projection, input_schema).map(ProjColumn::Float32)
+        }
+        DataType::Int64 => {
+            parse_i64_expr(inner, scan_projection, input_schema).map(ProjColumn::Int64)
+        }
+        DataType::Int32 => {
+            parse_i32_expr(inner, scan_projection, input_schema).map(ProjColumn::Int32)
+        }
+        DataType::UInt64 => {
+            parse_u64_expr(inner, scan_projection, input_schema).map(ProjColumn::UInt64)
         }
         DataType::Boolean => {
             parse_bool_expr(inner, scan_projection, input_schema).map(ProjColumn::Bool)
@@ -142,6 +151,19 @@ fn extract_i64_literal(expr: &Expr) -> Option<i64> {
         }
         Expr::Literal(ScalarValue::Int64(Some(v)), _) => Some(*v),
         Expr::Literal(ScalarValue::Int32(Some(v)), _) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+fn extract_u64_literal(expr: &Expr) -> Option<u64> {
+    match unwrap_alias(expr) {
+        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::UInt64 => {
+            extract_u64_literal(expr)
+        }
+        Expr::Literal(ScalarValue::UInt64(Some(v)), _) => Some(*v),
+        Expr::Literal(ScalarValue::UInt32(Some(v)), _) => Some(u64::from(*v)),
+        Expr::Literal(ScalarValue::Int64(Some(v)), _) => u64::try_from(*v).ok(),
+        Expr::Literal(ScalarValue::Int32(Some(v)), _) => u64::try_from(*v).ok(),
         _ => None,
     }
 }
@@ -449,7 +471,7 @@ fn parse_f32_cast(
     extract_f32_literal(expr).map(Float32Expr::Lit)
 }
 
-// ---------- Infallible Int leaves (NO int arithmetic) & Utf8 ----------
+// ---------- Infallible Int leaves, modulo, bitwise & Utf8 ----------
 
 fn parse_infallible_i64_col(
     name: &str,
@@ -499,6 +521,148 @@ fn parse_infallible_i32(
     }
 }
 
+fn parse_i64_expr(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<IntExpr> {
+    if let Some(leaf) = parse_infallible_i64(expr, scan_projection, input_schema) {
+        return Some(leaf);
+    }
+    match unwrap_alias(expr) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Modulo,
+            right,
+        }) => {
+            let lhs = parse_i64_expr(left, scan_projection, input_schema)?;
+            let d = extract_i64_literal(right)?;
+            if matches!(d, 0 | -1) {
+                return None;
+            }
+            Some(IntExpr::Binary {
+                op: IntArith::Rem,
+                left: Box::new(lhs),
+                right: Box::new(IntExpr::Lit(d)),
+            })
+        }
+        Expr::Case(case) => parse_i64_case(case, scan_projection, input_schema),
+        Expr::ScalarFunction(func)
+            if func.name().eq_ignore_ascii_case("coalesce") && !func.args.is_empty() =>
+        {
+            let args = func
+                .args
+                .iter()
+                .map(|a| parse_i64_expr(a, scan_projection, input_schema))
+                .collect::<Option<Vec<_>>>()?;
+            Some(IntExpr::Coalesce(args))
+        }
+        _ => None,
+    }
+}
+
+fn parse_i64_case(
+    case: &Case,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<IntExpr> {
+    if case.when_then_expr.is_empty() {
+        return None;
+    }
+    let mut branches = Vec::with_capacity(case.when_then_expr.len());
+    for (w, t) in &case.when_then_expr {
+        let cond = parse_case_cond(case.expr.as_deref(), w, scan_projection, input_schema)?;
+        let val = parse_i64_expr(t, scan_projection, input_schema)?;
+        branches.push((cond, val));
+    }
+    let else_expr = match case.else_expr.as_deref() {
+        None => None,
+        Some(e) => Some(Box::new(parse_i64_expr(e, scan_projection, input_schema)?)),
+    };
+    Some(IntExpr::Case {
+        branches,
+        else_expr,
+    })
+}
+
+fn parse_i32_expr(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<Int32Expr> {
+    if let Some(leaf) = parse_infallible_i32(expr, scan_projection, input_schema) {
+        return Some(leaf);
+    }
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Modulo,
+        right,
+    }) = unwrap_alias(expr)
+    else {
+        return None;
+    };
+    let lhs = parse_i32_expr(left, scan_projection, input_schema)?;
+    let d = extract_i32_literal(right)?;
+    if matches!(d, 0 | -1) {
+        return None;
+    }
+    Some(Int32Expr::Binary {
+        op: IntArith::Rem,
+        left: Box::new(lhs),
+        right: Box::new(Int32Expr::Lit(d)),
+    })
+}
+
+fn parse_u64_col(
+    name: &str,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<UIntExpr> {
+    let idx = column_index(name, scan_projection, input_schema)?;
+    (input_schema.field(idx).data_type() == &DataType::UInt64).then_some(UIntExpr::Col(idx))
+}
+
+fn parse_u64_expr(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<UIntExpr> {
+    if is_null_scalar(expr) {
+        return Some(UIntExpr::Null);
+    }
+    match unwrap_alias(expr) {
+        Expr::Column(col) => parse_u64_col(col.name(), scan_projection, input_schema),
+        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::UInt64 => {
+            parse_u64_expr(expr, scan_projection, input_schema)
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::BitwiseAnd => {
+                let lhs = parse_u64_expr(left, scan_projection, input_schema)?;
+                let rhs = parse_u64_expr(right, scan_projection, input_schema)?;
+                Some(UIntExpr::Binary {
+                    op: UIntArith::BitAnd,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                })
+            }
+            Operator::Modulo => {
+                let lhs = parse_u64_expr(left, scan_projection, input_schema)?;
+                let d = extract_u64_literal(right)?;
+                if d == 0 {
+                    return None;
+                }
+                Some(UIntExpr::Binary {
+                    op: UIntArith::Rem,
+                    left: Box::new(lhs),
+                    right: Box::new(UIntExpr::Lit(d)),
+                })
+            }
+            _ => None,
+        },
+        other => extract_u64_literal(other).map(UIntExpr::Lit),
+    }
+}
+
 fn parse_utf8_expr(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
@@ -512,13 +676,160 @@ fn parse_utf8_expr(
             let idx = column_index(col.name(), scan_projection, input_schema)?;
             (input_schema.field(idx).data_type() == &DataType::Utf8).then_some(Utf8Expr::Col(idx))
         }
+        Expr::Case(case) => parse_utf8_case(case, scan_projection, input_schema),
+        Expr::ScalarFunction(func)
+            if func.name().eq_ignore_ascii_case("coalesce") && !func.args.is_empty() =>
+        {
+            let args = func
+                .args
+                .iter()
+                .map(|a| parse_utf8_expr(a, scan_projection, input_schema))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Utf8Expr::Coalesce(args))
+        }
         other => extract_utf8_literal(other).map(Utf8Expr::Lit),
+    }
+}
+
+fn parse_utf8_case(
+    case: &Case,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<Utf8Expr> {
+    if case.when_then_expr.is_empty() {
+        return None;
+    }
+    let mut branches = Vec::with_capacity(case.when_then_expr.len());
+    for (w, t) in &case.when_then_expr {
+        let cond = parse_case_cond(case.expr.as_deref(), w, scan_projection, input_schema)?;
+        let val = parse_utf8_expr(t, scan_projection, input_schema)?;
+        branches.push((cond, val));
+    }
+    let else_expr = match case.else_expr.as_deref() {
+        None => None,
+        Some(e) => Some(Box::new(parse_utf8_expr(e, scan_projection, input_schema)?)),
+    };
+    Some(Utf8Expr::Case {
+        branches,
+        else_expr,
+    })
+}
+
+fn parse_temporal_cmp(
+    cmp: CmpOp,
+    left: &Expr,
+    right: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<BoolExpr> {
+    let schema = ProjectionSchema(input_schema);
+    let lt = left.get_type(&schema).ok()?;
+    let rt = right.get_type(&schema).ok()?;
+    if lt != rt {
+        return None;
+    }
+    match lt {
+        DataType::Timestamp(unit, _) => {
+            let l = parse_ts_leaf(left, unit, scan_projection, input_schema)?;
+            let r = parse_ts_leaf(right, unit, scan_projection, input_schema)?;
+            Some(BoolExpr::CmpInt {
+                op: cmp,
+                left: Box::new(l),
+                right: Box::new(r),
+            })
+        }
+        DataType::Date64 => {
+            let l = parse_date64_leaf(left, scan_projection, input_schema)?;
+            let r = parse_date64_leaf(right, scan_projection, input_schema)?;
+            Some(BoolExpr::CmpInt {
+                op: cmp,
+                left: Box::new(l),
+                right: Box::new(r),
+            })
+        }
+        DataType::Date32 => {
+            let l = parse_date32_leaf(left, scan_projection, input_schema)?;
+            let r = parse_date32_leaf(right, scan_projection, input_schema)?;
+            Some(BoolExpr::CmpI32 {
+                op: cmp,
+                left: Box::new(l),
+                right: Box::new(r),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_ts_leaf(
+    expr: &Expr,
+    unit: datafusion::arrow::datatypes::TimeUnit,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<IntExpr> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    match unwrap_alias(expr) {
+        Expr::Column(c) => {
+            let idx = column_index(c.name(), scan_projection, input_schema)?;
+            matches!(input_schema.field(idx).data_type(), DataType::Timestamp(u, _) if *u == unit)
+                .then_some(IntExpr::TimestampCol(idx, unit))
+        }
+        Expr::Literal(ScalarValue::TimestampSecond(v, _), _) if unit == TimeUnit::Second => {
+            Some(v.map_or(IntExpr::Null, IntExpr::Lit))
+        }
+        Expr::Literal(ScalarValue::TimestampMillisecond(v, _), _)
+            if unit == TimeUnit::Millisecond =>
+        {
+            Some(v.map_or(IntExpr::Null, IntExpr::Lit))
+        }
+        Expr::Literal(ScalarValue::TimestampMicrosecond(v, _), _)
+            if unit == TimeUnit::Microsecond =>
+        {
+            Some(v.map_or(IntExpr::Null, IntExpr::Lit))
+        }
+        Expr::Literal(ScalarValue::TimestampNanosecond(v, _), _)
+            if unit == TimeUnit::Nanosecond =>
+        {
+            Some(v.map_or(IntExpr::Null, IntExpr::Lit))
+        }
+        _ => None,
+    }
+}
+
+fn parse_date64_leaf(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<IntExpr> {
+    match unwrap_alias(expr) {
+        Expr::Column(c) => {
+            let idx = column_index(c.name(), scan_projection, input_schema)?;
+            (input_schema.field(idx).data_type() == &DataType::Date64)
+                .then_some(IntExpr::Date64Col(idx))
+        }
+        Expr::Literal(ScalarValue::Date64(v), _) => Some(v.map_or(IntExpr::Null, IntExpr::Lit)),
+        _ => None,
+    }
+}
+
+fn parse_date32_leaf(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<Int32Expr> {
+    match unwrap_alias(expr) {
+        Expr::Column(c) => {
+            let idx = column_index(c.name(), scan_projection, input_schema)?;
+            (input_schema.field(idx).data_type() == &DataType::Date32)
+                .then_some(Int32Expr::Date32Col(idx))
+        }
+        Expr::Literal(ScalarValue::Date32(v), _) => Some(v.map_or(Int32Expr::Null, Int32Expr::Lit)),
+        _ => None,
     }
 }
 
 // ---------- Infallible Bool (WHERE filters & Bool projections) ----------
 
-pub(super) fn parse_filters(
+pub(crate) fn parse_filters(
     predicates: &[&Expr],
     scan_projection: Option<&[usize]>,
     input_schema: &Schema,
@@ -621,6 +932,9 @@ fn parse_cmp_expr(
     input_schema: &Schema,
 ) -> Option<BoolExpr> {
     let cmp = map_cmp_op(op)?;
+    if let Some(temporal) = parse_temporal_cmp(cmp, left, right, scan_projection, input_schema) {
+        return Some(temporal);
+    }
     if let (Some(l), Some(r)) = (
         parse_utf8_expr(left, scan_projection, input_schema),
         parse_utf8_expr(right, scan_projection, input_schema),
@@ -631,9 +945,12 @@ fn parse_cmp_expr(
             right: Box::new(r),
         });
     }
+    if let Some(u64_cmp) = parse_u64_cmp_expr(cmp, left, right, scan_projection, input_schema) {
+        return Some(u64_cmp);
+    }
     if let (Some(l), Some(r)) = (
-        parse_infallible_i32(left, scan_projection, input_schema),
-        parse_infallible_i32(right, scan_projection, input_schema),
+        parse_i32_expr(left, scan_projection, input_schema),
+        parse_i32_expr(right, scan_projection, input_schema),
     ) {
         return Some(BoolExpr::CmpI32 {
             op: cmp,
@@ -642,8 +959,8 @@ fn parse_cmp_expr(
         });
     }
     if let (Some(l), Some(r)) = (
-        parse_infallible_i64(left, scan_projection, input_schema),
-        parse_infallible_i64(right, scan_projection, input_schema),
+        parse_i64_expr(left, scan_projection, input_schema),
+        parse_i64_expr(right, scan_projection, input_schema),
     ) {
         return Some(BoolExpr::CmpInt {
             op: cmp,
@@ -652,6 +969,103 @@ fn parse_cmp_expr(
         });
     }
     parse_float_cmp_expr(cmp, left, right, scan_projection, input_schema)
+}
+
+fn extract_decimal20_u64(expr: &Expr) -> Option<u64> {
+    match unwrap_alias(expr) {
+        Expr::Literal(ScalarValue::Decimal128(Some(value), 20, 0), _) => u64::try_from(*value).ok(),
+        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Decimal128(20, 0) => {
+            extract_u64_literal(expr)
+        }
+        _ => None,
+    }
+}
+
+fn parse_decimal20_u64_modulo(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<UIntExpr> {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Modulo,
+        right,
+    }) = unwrap_alias(expr)
+    else {
+        return None;
+    };
+    let divisor = extract_decimal20_u64(right)?;
+    if divisor == 0 {
+        return None;
+    }
+    let Expr::Cast(Cast { expr: inner, field }) = unwrap_alias(left) else {
+        return None;
+    };
+    if field.data_type() != &DataType::Decimal128(20, 0) {
+        return None;
+    }
+    let Expr::Column(col) = unwrap_alias(inner) else {
+        return None;
+    };
+    let idx = column_index(col.name(), scan_projection, input_schema)?;
+    if input_schema.field(idx).data_type() != &DataType::UInt64 {
+        return None;
+    }
+    let (op, operand) = if divisor.is_power_of_two() {
+        (UIntArith::BitAnd, divisor - 1)
+    } else {
+        (UIntArith::Rem, divisor)
+    };
+    Some(UIntExpr::Binary {
+        op,
+        left: Box::new(UIntExpr::Col(idx)),
+        right: Box::new(UIntExpr::Lit(operand)),
+    })
+}
+
+fn parse_u64_cmp_expr(
+    cmp: CmpOp,
+    left: &Expr,
+    right: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<BoolExpr> {
+    // Handle pre-optimizer DataFusion Decimal128(20, 0) coercion of UInt64 % int_lit = int_lit.
+    if let (Some(l), Some(r)) = (
+        parse_decimal20_u64_modulo(left, scan_projection, input_schema),
+        extract_decimal20_u64(right),
+    ) {
+        return Some(BoolExpr::CmpU64 {
+            op: cmp,
+            left: Box::new(l),
+            right: Box::new(UIntExpr::Lit(r)),
+        });
+    }
+    if let (Some(l), Some(r)) = (
+        extract_decimal20_u64(left),
+        parse_decimal20_u64_modulo(right, scan_projection, input_schema),
+    ) {
+        return Some(BoolExpr::CmpU64 {
+            op: cmp,
+            left: Box::new(UIntExpr::Lit(l)),
+            right: Box::new(r),
+        });
+    }
+    // In pre-coercion LogicalPlans, `sequence % 4 = 0` appears as
+    // `UInt64 % Int64(4) = Int64(0)`. Parse both sides as unsigned when at
+    // least one side references a UInt64 column and literals are non-negative.
+    let l = parse_u64_expr(left, scan_projection, input_schema)?;
+    let r = parse_u64_expr(right, scan_projection, input_schema)?;
+    if matches!(l, UIntExpr::Lit(_) | UIntExpr::Null)
+        && matches!(r, UIntExpr::Lit(_) | UIntExpr::Null)
+    {
+        return None;
+    }
+    Some(BoolExpr::CmpU64 {
+        op: cmp,
+        left: Box::new(l),
+        right: Box::new(r),
+    })
 }
 
 fn parse_float_cmp_expr(

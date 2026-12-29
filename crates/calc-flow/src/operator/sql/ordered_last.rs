@@ -62,18 +62,66 @@ pub(super) fn shape(plan: &LogicalPlan) -> bool {
     aggregate_shape(aggregate)
 }
 
+fn companion_aggregate_supported(
+    func: &datafusion::logical_expr::expr::AggregateFunction,
+    schema: &datafusion::common::DFSchema,
+) -> bool {
+    let params = &func.params;
+    if params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
+        return false;
+    }
+    let [arg] = params.args.as_slice() else {
+        return false;
+    };
+    let name = func.func.name();
+    if name == "count" {
+        return matches!(
+            unalias(arg),
+            Expr::Literal(ScalarValue::Int64(Some(1)), _) | Expr::Column(_)
+        );
+    }
+    matches!(
+        name,
+        "sum" | "min" | "max" | "avg" | "bit_and" | "bit_or" | "bit_xor"
+    ) && matches!(unalias(arg), Expr::Column(_))
+        && arg.get_type(schema).is_ok()
+}
+
 fn aggregate_shape(aggregate: &datafusion::logical_expr::Aggregate) -> bool {
     let LogicalPlan::TableScan(scan) = aggregate.input.as_ref() else {
         return false;
     };
-    !aggregate.group_expr.is_empty()
-        && aggregate
+    if aggregate.group_expr.is_empty()
+        || !aggregate
             .group_expr
             .iter()
             .all(|expr| matches!(unalias(expr), Expr::Column(_)))
-        && scan.filters.is_empty()
-        && scan.fetch.is_none()
-        && matches!(aggregate.aggr_expr.as_slice(), [expr] if matches!(unalias(expr), Expr::AggregateFunction(f) if f.func == datafusion::functions_aggregate::first_last::last_value_udaf() && parameters(&f.params, aggregate.input.schema())))
+        || !scan.filters.is_empty()
+        || scan.fetch.is_some()
+        || aggregate.aggr_expr.is_empty()
+    {
+        return false;
+    }
+    let schema = aggregate.input.schema();
+    let mut saw_ordered_last = false;
+    for expr in &aggregate.aggr_expr {
+        let Expr::AggregateFunction(f) = unalias(expr) else {
+            return false;
+        };
+        if f.func == datafusion::functions_aggregate::first_last::last_value_udaf() {
+            if !parameters(&f.params, schema) {
+                return false;
+            }
+            saw_ordered_last = true;
+        } else if !companion_aggregate_supported(f, schema) {
+            return false;
+        }
+    }
+    saw_ordered_last
 }
 
 pub(super) fn result(state: &[ScalarValue], ignore_nulls: bool, name: &str) -> Result<ScalarValue> {

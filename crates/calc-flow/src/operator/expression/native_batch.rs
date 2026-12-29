@@ -8,7 +8,7 @@ use datafusion::{
     sql::sqlparser::ast::Expr,
 };
 
-use super::projection::row_local_select;
+use super::projection::{row_local_select, row_local_select_for_alias};
 use crate::{
     Batch, Result,
     datafusion::{MAX_SQL_RESULT_BYTES, MAX_SQL_RESULT_ROWS, bounded_sql_batch_size},
@@ -19,17 +19,18 @@ mod bind;
 pub(crate) mod chain;
 pub(crate) mod eval;
 pub(crate) mod ir;
-mod multi_output;
+pub(crate) mod multi_output;
 
 #[cfg(test)]
 mod tests;
 
 use bind::{bind_template, parse_select_item};
 use eval::{
-    EvalFallback, FilterSelection, eval_bool_expr_selected, eval_bool_expr_slice,
+    EvalFallback, FastMaskedFilter, FilterSelection, eval_bool_expr_selected, eval_bool_expr_slice,
     eval_f32_expr_selected, eval_f32_expr_slice, eval_filter_selection, eval_float_expr_selected,
     eval_float_expr_slice, eval_i32_expr_selected, eval_i32_expr_slice, eval_int_expr_selected,
     eval_int_expr_slice, eval_utf8_expr_selected, eval_utf8_expr_slice, filter_pass_through,
+    try_eval_fast_masked_filter,
 };
 use ir::{BoolExpr, BoundNativeExpr, OutputCol, float_has_heavy_op};
 
@@ -56,12 +57,21 @@ pub(crate) struct NativeExprTemplate {
 }
 
 impl NativeExprTemplate {
-    pub(super) fn from_query(query: &ValidatedQuery) -> Option<Self> {
+    pub(crate) fn from_query(query: &ValidatedQuery) -> Option<Self> {
         let select = row_local_select(query.sql_statement()?)?;
+        Self::from_select(select, "input")
+    }
+
+    pub(crate) fn from_query_for_alias(query: &ValidatedQuery, alias: &str) -> Option<Self> {
+        let select = row_local_select_for_alias(query.sql_statement()?, alias)?;
+        Self::from_select(select, alias)
+    }
+
+    fn from_select(select: &datafusion::sql::sqlparser::ast::Select, alias: &str) -> Option<Self> {
         let items: Vec<AstSelectItem> = select
             .projection
             .iter()
-            .map(parse_select_item)
+            .map(|item| parse_select_item(item, alias))
             .collect::<Option<Vec<_>>>()?;
         if items.is_empty() {
             return None;
@@ -70,6 +80,15 @@ impl NativeExprTemplate {
             items,
             filter: select.selection.clone(),
         })
+    }
+
+    /// Pre-binds this template once for synchronous 1-lane streaming execution.
+    pub(crate) fn try_bind_sync(
+        &self,
+        input: &SchemaRef,
+        expected_output: Option<&SchemaRef>,
+    ) -> Option<BoundNativeExpr> {
+        bind_template(self, input, expected_output).map(|b| b.for_lanes(1))
     }
 
     /// Executes `batch` directly if every expression binds to the native IR and
@@ -104,6 +123,52 @@ impl NativeExprTemplate {
         }
         let output = Batch::table(out_records, batch.metadata().clone())?;
         Ok(Some((output.with_source_cursor(None), lanes)))
+    }
+}
+
+impl BoundNativeExpr {
+    /// Synchronously executes a pre-bound native expression on one streaming
+    /// batch, returning `Ok(None)` on domain fallback or SQL size limit overflow.
+    pub(crate) fn try_execute_sync(&self, batch: &Batch) -> Result<Option<Batch>> {
+        let table = batch.table_payload()?;
+        let Ok((mut out_records, schema)) = execute_serial(self, table.batches()) else {
+            return Ok(None);
+        };
+        if out_records.is_empty() {
+            out_records.push(RecordBatch::new_empty(schema));
+        }
+        if !within_sql_limits(&out_records) {
+            return Ok(None);
+        }
+        let output = Batch::table(out_records, batch.metadata().clone())?;
+        Ok(Some(output))
+    }
+
+    /// Executes a pre-bound native expression across parallel lanes when the
+    /// batch and worker count justify it; returns `Ok(None)` to stay serial.
+    pub(crate) async fn try_execute_parallel_async(
+        self: &Arc<Self>,
+        batch: &Batch,
+        workers: usize,
+    ) -> Result<Option<Batch>> {
+        let lanes = choose_lanes(self, batch.num_rows(), workers);
+        if lanes < 2 {
+            return Ok(None);
+        }
+        let table = batch.table_payload()?;
+        let Ok((mut out_records, schema)) =
+            execute_parallel_async(Arc::clone(self), Arc::from(table.batches()), lanes).await
+        else {
+            return Ok(None);
+        };
+        if out_records.is_empty() {
+            out_records.push(RecordBatch::new_empty(schema));
+        }
+        if !within_sql_limits(&out_records) {
+            return Ok(None);
+        }
+        let output = Batch::table(out_records, batch.metadata().clone())?;
+        Ok(Some(output))
     }
 }
 
@@ -233,6 +298,30 @@ fn eval_filtered_chunk(
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> std::result::Result<Option<RecordBatch>, EvalFallback> {
+    if bound.cols.len() <= 4
+        && bound
+            .cols
+            .iter()
+            .all(|c| matches!(c, OutputCol::PassThrough(_)))
+    {
+        let pass_cols: Vec<usize> = bound
+            .cols
+            .iter()
+            .map(|c| match c {
+                OutputCol::PassThrough(idx) => *idx,
+                _ => unreachable!(),
+            })
+            .collect();
+        match try_eval_fast_masked_filter(pred, &pass_cols, batch, range) {
+            FastMaskedFilter::Empty => return Ok(None),
+            FastMaskedFilter::Matched(arrays) => {
+                return RecordBatch::try_new(Arc::clone(&bound.schema), arrays)
+                    .map(Some)
+                    .map_err(|_| EvalFallback);
+            }
+            FastMaskedFilter::Unsupported => {}
+        }
+    }
     let mut selection = eval_filter_selection(pred, batch, range)?;
     if selection.is_empty() {
         return Ok(None);

@@ -953,13 +953,13 @@ pub(super) fn eval_bool_case_slice(
     eval_bool_case_sel(branches, else_expr, batch, &sel)
 }
 
-fn eval_vec_case_sel<V: Clone, E>(
-    branches: &[(BoolExpr, E)],
-    else_expr: Option<&E>,
-    batch: &RecordBatch,
+fn eval_vec_case_sel<'a, V: Clone, E>(
+    branches: &'a [(BoolExpr, E)],
+    else_expr: Option<&'a E>,
+    batch: &'a RecordBatch,
     sel: &[usize],
     default_val: V,
-    eval_val: impl Fn(&E, &RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
+    eval_val: impl Fn(&'a E, &'a RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
 ) -> Result<Vec<V>, EvalFallback> {
     let mut out = vec![default_val; sel.len()];
     let mut rem_pos: Vec<usize> = (0..sel.len()).collect();
@@ -982,13 +982,13 @@ fn eval_vec_case_sel<V: Clone, E>(
     Ok(out)
 }
 
-fn run_vec_branch<V, E>(
+fn run_vec_branch<'a, V, E>(
     cond: &BoolExpr,
-    val_expr: &E,
-    batch: &RecordBatch,
+    val_expr: &'a E,
+    batch: &'a RecordBatch,
     rem_pos: &[usize],
     rem_rows: &[usize],
-    eval_val: &impl Fn(&E, &RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
+    eval_val: &impl Fn(&'a E, &'a RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
     out: &mut [V],
 ) -> Result<(Vec<usize>, Vec<usize>), EvalFallback> {
     let trits = eval_bool_trits_sel(cond, batch, rem_rows)?;
@@ -1074,32 +1074,32 @@ fn finish_bool_coalesce(
     Ok(())
 }
 
-// ---------- Utf8 ----------
+// ---------- Utf8 (zero-alloc borrowed &str) ----------
 
-pub(super) fn eval_utf8_case_slice(
-    branches: &[(BoolExpr, Utf8Expr)],
-    else_expr: Option<&Utf8Expr>,
-    batch: &RecordBatch,
+pub(super) fn eval_utf8_case_slice<'a>(
+    branches: &'a [(BoolExpr, Utf8Expr)],
+    else_expr: Option<&'a Utf8Expr>,
+    batch: &'a RecordBatch,
     range: &Range<usize>,
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     let sel: Vec<usize> = range.clone().collect();
     eval_utf8_case_sel(branches, else_expr, batch, &sel)
 }
 
-pub(super) fn eval_utf8_case_sel(
-    branches: &[(BoolExpr, Utf8Expr)],
-    else_expr: Option<&Utf8Expr>,
-    batch: &RecordBatch,
+pub(super) fn eval_utf8_case_sel<'a>(
+    branches: &'a [(BoolExpr, Utf8Expr)],
+    else_expr: Option<&'a Utf8Expr>,
+    batch: &'a RecordBatch,
     sel: &[usize],
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     eval_vec_case_sel(branches, else_expr, batch, sel, None, eval_utf8_vec_sel)
 }
 
-pub(super) fn eval_utf8_coalesce_slice(
-    args: &[Utf8Expr],
-    batch: &RecordBatch,
+pub(super) fn eval_utf8_coalesce_slice<'a>(
+    args: &'a [Utf8Expr],
+    batch: &'a RecordBatch,
     range: &Range<usize>,
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     let mut out = eval_utf8_vec_slice(&args[0], batch, range)?;
     let mut rem_pos = Vec::new();
     let mut rem_rows = Vec::new();
@@ -1113,11 +1113,11 @@ pub(super) fn eval_utf8_coalesce_slice(
     Ok(out)
 }
 
-pub(super) fn eval_utf8_coalesce_sel(
-    args: &[Utf8Expr],
-    batch: &RecordBatch,
+pub(super) fn eval_utf8_coalesce_sel<'a>(
+    args: &'a [Utf8Expr],
+    batch: &'a RecordBatch,
     sel: &[usize],
-) -> Result<Vec<Option<String>>, EvalFallback> {
+) -> Result<Vec<Option<&'a str>>, EvalFallback> {
     let mut out = eval_utf8_vec_sel(&args[0], batch, sel)?;
     let mut rem_pos = Vec::new();
     let mut rem_rows = Vec::new();
@@ -1131,10 +1131,10 @@ pub(super) fn eval_utf8_coalesce_sel(
     Ok(out)
 }
 
-fn finish_utf8_coalesce(
-    rest: &[Utf8Expr],
-    batch: &RecordBatch,
-    out: &mut [Option<String>],
+fn finish_utf8_coalesce<'a>(
+    rest: &'a [Utf8Expr],
+    batch: &'a RecordBatch,
+    out: &mut [Option<&'a str>],
     mut rem_pos: Vec<usize>,
     mut rem_rows: Vec<usize>,
 ) -> Result<(), EvalFallback> {

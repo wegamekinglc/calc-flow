@@ -67,9 +67,14 @@ impl Relation {
     }
 }
 
+struct CompiledSnapshotProgram {
+    compiled: Arc<CompiledExpression>,
+    native: Option<Arc<super::expression::native_batch::ir::BoundNativeExpr>>,
+}
+
 enum CompiledSnapshot {
     Unchecked,
-    Compiled(Arc<CompiledExpression>),
+    Compiled(CompiledSnapshotProgram),
     Unsupported,
 }
 
@@ -408,15 +413,32 @@ impl SnapshotSqlOperator {
         Ok(reservation)
     }
 
-    async fn resolve_compiled(&mut self) -> Result<Option<Arc<CompiledExpression>>> {
+    async fn resolve_compiled(
+        &mut self,
+    ) -> Result<
+        Option<(
+            Arc<CompiledExpression>,
+            Option<Arc<super::expression::native_batch::ir::BoundNativeExpr>>,
+        )>,
+    > {
         match &self.compiled {
-            CompiledSnapshot::Compiled(compiled) => Ok(Some(Arc::clone(compiled))),
+            CompiledSnapshot::Compiled(program) => Ok(Some((
+                Arc::clone(&program.compiled),
+                program.native.clone(),
+            ))),
             CompiledSnapshot::Unsupported => Ok(None),
             CompiledSnapshot::Unchecked => self.compile_single_alias().await,
         }
     }
 
-    async fn compile_single_alias(&mut self) -> Result<Option<Arc<CompiledExpression>>> {
+    async fn compile_single_alias(
+        &mut self,
+    ) -> Result<
+        Option<(
+            Arc<CompiledExpression>,
+            Option<Arc<super::expression::native_batch::ir::BoundNativeExpr>>,
+        )>,
+    > {
         if self.input_ports().len() != 1 || !self.declaration.udf_references().is_empty() {
             self.compiled = CompiledSnapshot::Unsupported;
             return Ok(None);
@@ -430,24 +452,52 @@ impl SnapshotSqlOperator {
         let compiled = self
             .runtime
             .runtime()?
-            .compile_stream_expression_for_alias(&self.validated, &alias, schema, &name)
+            .compile_stream_expression_for_alias(
+                &self.validated,
+                &alias,
+                Arc::clone(&schema),
+                &name,
+            )
             .await?;
+        let native = compiled.as_ref().and_then(|expr| {
+            super::expression::native_batch::NativeExprTemplate::from_query_for_alias(
+                &self.validated,
+                &alias,
+            )
+            .and_then(|tpl| {
+                let expected = self.output_ports()[0]
+                    .schema()
+                    .or_else(|| Some(expr.schema()));
+                tpl.try_bind_sync(&schema, expected)
+            })
+            .map(Arc::new)
+        });
         self.compiled = match &compiled {
-            Some(expr) => CompiledSnapshot::Compiled(Arc::clone(expr)),
+            Some(expr) => CompiledSnapshot::Compiled(CompiledSnapshotProgram {
+                compiled: Arc::clone(expr),
+                native: native.clone(),
+            }),
             None => CompiledSnapshot::Unsupported,
         };
-        Ok(compiled)
+        Ok(compiled.map(|expr| (expr, native)))
     }
 
     async fn query_compiled_relation(
         &self,
         compiled: &CompiledExpression,
+        native: Option<&super::expression::native_batch::ir::BoundNativeExpr>,
         relation: &Relation,
         context: &StreamOperatorContext<'_>,
     ) -> Result<Batch> {
-        let produced = compiled
-            .evaluate(&relation.batch, self.name(), context)
-            .await?;
+        let produced = if let Some(bound) = native
+            && let Some(out) = bound.try_execute_sync(&relation.batch)?
+        {
+            out
+        } else {
+            compiled
+                .evaluate(&relation.batch, self.name(), context)
+                .await?
+        };
         check_snapshot_output_budget(&produced, context.output_budget())?;
         context.check_cancelled()?;
         self.output_ports()[0].validate(&produced, "snapshot_sql.output")?;
@@ -486,10 +536,10 @@ impl SnapshotSqlOperator {
         relations: &[Option<Arc<Relation>>],
         context: &StreamOperatorContext<'_>,
     ) -> Result<Batch> {
-        if let Some(compiled) = self.resolve_compiled().await? {
+        if let Some((compiled, native)) = self.resolve_compiled().await? {
             let relation = relations[0].as_ref().expect("initialized");
             return self
-                .query_compiled_relation(&compiled, relation, context)
+                .query_compiled_relation(&compiled, native.as_deref(), relation, context)
                 .await;
         }
         self.query_datafusion_relations(relations, context).await
