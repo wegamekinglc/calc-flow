@@ -613,7 +613,7 @@ impl RunCore {
             ..
         } = bundle;
         let cut = self.keys.cut();
-        let prepared = if super::runs::has_stream_pool(context) {
+        let prepared = if super::runs::can_prepare_async(context, operator.hot_projection) {
             Box::pin(self.prepare_async(
                 operator,
                 &plan,

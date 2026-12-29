@@ -214,6 +214,106 @@ async fn test_band_gathers_ordered_fanout_from_multiple_runs_into_owned_columns(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_band_gather_uses_job_workers_only_within_output_byte_budget() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
+    let quotes = |rows: usize| {
+        input(
+            RecordBatch::try_new(
+                quote_schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![0; rows]).with_timezone("UTC")),
+                    Arc::new(UInt64Array::from_iter_values(0..rows as u64)),
+                    Arc::new(StringArray::from(vec!["S000"; rows])),
+                    Arc::new(Float64Array::from(vec![2.0; rows])),
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    let rows = 4 * 8_193;
+    let bytes = rows * 24;
+    for (workers, budget, parallel) in [(1, bytes, false), (4, bytes - 1, false), (4, bytes, true)]
+    {
+        let owner = JobMorselOwner::new(1, 4, Arc::default());
+        owner.set_worker_limit_for_test(workers);
+        let job = job().with_morsel_owner(owner.clone());
+        let context = hot_progress_context(&job, -1, EdgeBudget::new(rows, budget).unwrap());
+        let mut spec = band_spec();
+        spec.limits = JoinStateLimits::new(10_000, 64 << 20, rows as u64).unwrap();
+        let mut operator = band_operator_with_spec(true, spec);
+        let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+        for (side, count) in [("left", 4), ("right", 8_193)] {
+            operator
+                .process_data(side, quotes(count), &context, &mut collector)
+                .await
+                .unwrap();
+        }
+        let mut row = 0;
+        for (sequence, message) in collector.drain("output").iter().enumerate() {
+            let batch = message.as_data().unwrap();
+            assert_eq!(batch.metadata().sequence(), sequence as u64);
+            assert!(batch.estimated_bytes().unwrap() <= budget);
+            for record in batch.table_payload().unwrap().batches() {
+                let left = record.column(0).as_primitive::<UInt64Type>();
+                let right = record.column(1).as_primitive::<UInt64Type>();
+                let product = record.column(2).as_primitive::<Float64Type>();
+                for i in 0..record.num_rows() {
+                    assert_eq!(
+                        (left.value(i), right.value(i), product.value(i)),
+                        (row % 4, row / 4, 4.0)
+                    );
+                    row += 1;
+                }
+            }
+        }
+        assert_eq!(row, rows as u64);
+        assert_eq!(
+            owner.started_workers() > 0,
+            parallel,
+            "{workers} workers, {budget} bytes"
+        );
+        owner.close_and_drain().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_band_double_nan_late_in_a_window_replays_the_whole_gather() {
+    let left_nan = f64::from_bits(std::hint::black_box(0x7ff8_0000_0000_0042));
+    let right_nan = f64::from_bits(std::hint::black_box(0x7ff8_0000_0000_0a11));
+    let left = [2.0, left_nan];
+    let right = [3.0, right_nan];
+    let expected = HotProjection::products(
+        &Float64Array::from(vec![left[0], left[1], left[0], left[1]]),
+        &Float64Array::from(vec![right[0], right[0], right[1], right[1]]),
+    );
+    let mut operator = band_operator(true);
+    let job = job();
+    let context = hot_progress_context(&job, -1, EdgeBudget::new(4, 96).unwrap());
+    let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+    for (port, prices) in [("left", left), ("right", right)] {
+        let mut columns = band_history(prices).columns().to_vec();
+        columns[0] = Arc::new(TimestampMicrosecondArray::from(vec![0, 0]).with_timezone("UTC"));
+        let record = RecordBatch::try_new(quote_schema(), columns).unwrap();
+        operator
+            .process_data(port, input(record), &context, &mut collector)
+            .await
+            .unwrap();
+    }
+    let messages = collector.drain("output");
+    assert_eq!(messages.len(), 1);
+    let batch = messages[0].as_data().unwrap();
+    let record = &batch.table_payload().unwrap().batches()[0];
+    let actual = record.column(2).as_primitive::<Float64Type>();
+    assert!(
+        actual
+            .iter()
+            .map(|v| v.map(f64::to_bits))
+            .eq(expected.iter().map(|v| v.map(f64::to_bits)))
+    );
+}
+
 #[tokio::test]
 async fn test_queue_admission_reuses_measured_join_envelopes() {
     let job = job();
