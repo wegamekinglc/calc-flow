@@ -34,7 +34,7 @@ mod finite_parallel;
 mod projected;
 mod stream_parallel;
 use delivery::{ChunkRanges, PlannedOutput};
-pub(super) use stream_parallel::has_stream_pool;
+pub(super) use stream_parallel::can_prepare_async;
 
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
@@ -1881,7 +1881,7 @@ impl RunState {
         output: RunOutputContext<'_>,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<PreparedRuns> {
-        if !has_stream_pool(context) {
+        if !can_prepare_async(context, output.product) {
             return self.prepare_batch_sync(incoming_side, incoming, output, &mut || {
                 context.check_cancelled()
             });
@@ -2246,7 +2246,7 @@ impl RunState {
         pack: bool,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<(Vec<Vec<Batch>>, u64)> {
-        let stream_lanes = stream_parallel::materialize_lanes(context, &prepared);
+        let stream_lanes = stream_parallel::materialize_lanes(context, &prepared, output);
         if stream_lanes >= 2 {
             return stream_parallel::materialize_outputs_stream_parallel(
                 self,

@@ -75,19 +75,33 @@ impl MaterializeView {
     }
 }
 
-fn stream_workers(context: &StreamOperatorContext<'_>) -> usize {
+fn job_workers(context: &StreamOperatorContext<'_>) -> usize {
     let job = context.job();
     if job.morsel_owner().is_none() {
         return 1;
     }
-    // The shared pool is sized for the host, even on a single-worker runtime.
-    let workers =
-        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
-    workers.min(job.morsel_worker_count()).min(MAX_STREAM_LANES)
+    job.morsel_worker_count().min(MAX_STREAM_LANES)
 }
 
-pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+fn stream_workers(context: &StreamOperatorContext<'_>) -> usize {
+    let workers =
+        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
+    workers.min(job_workers(context))
+}
+
+pub(super) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
     stream_workers(context) >= 2
+}
+
+fn is_band_product(product: Option<HotProjection>) -> bool {
+    product.is_some_and(|p| p.right_sequence.is_some())
+}
+
+pub(in crate::operator::join) fn can_prepare_async(
+    context: &StreamOperatorContext<'_>,
+    product: Option<HotProjection>,
+) -> bool {
+    has_stream_pool(context) || (is_band_product(product) && job_workers(context) >= 2)
 }
 
 pub(super) fn stream_lanes(
@@ -95,10 +109,14 @@ pub(super) fn stream_lanes(
     items: usize,
     total_rows: usize,
 ) -> usize {
+    lanes(stream_workers(context), items, total_rows)
+}
+
+fn lanes(workers: usize, items: usize, total_rows: usize) -> usize {
     if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS {
         return 1;
     }
-    stream_workers(context).min(items)
+    workers.min(items)
 }
 
 // Fewer workers can combine several individually admissible pieces into an
@@ -106,12 +124,13 @@ pub(super) fn stream_lanes(
 // before moving any input, so the caller can still use its ordered serial path.
 fn admitted_lanes<T>(
     context: &StreamOperatorContext<'_>,
+    workers: usize,
     items: &[T],
     total_rows: usize,
     rows: impl Fn(&T) -> usize,
     cost: fn(usize) -> MorselCost,
 ) -> usize {
-    let lanes = stream_lanes(context, items.len(), total_rows);
+    let lanes = lanes(workers, items.len(), total_rows);
     if lanes < 2 {
         return 1;
     }
@@ -204,7 +223,14 @@ struct ProbeBuildWork {
 
 pub(super) fn probe_lanes(context: &StreamOperatorContext<'_>, incoming: &[Incoming]) -> usize {
     let total = incoming.iter().map(Incoming::len).sum();
-    admitted_lanes(context, incoming, total, Incoming::len, probe_cost)
+    admitted_lanes(
+        context,
+        stream_workers(context),
+        incoming,
+        total,
+        Incoming::len,
+        probe_cost,
+    )
 }
 
 fn probe_cost(rows: usize) -> MorselCost {
@@ -297,6 +323,7 @@ pub(super) fn merge_lanes(
     }
     admitted_lanes(
         context,
+        stream_workers(context),
         grouped,
         added_rows,
         |(_, entries)| entries.len(),
@@ -363,10 +390,30 @@ struct MaterializeWork {
 pub(super) fn materialize_lanes(
     context: &StreamOperatorContext<'_>,
     prepared: &[Prepared],
+    output: &RunOutputContext<'_>,
 ) -> usize {
     let matches = |p: &Prepared| p.probe.len();
-    let total_matched = prepared.iter().map(matches).sum();
-    admitted_lanes(context, prepared, total_matched, matches, materialize_cost)
+    let total_matched: usize = prepared.iter().map(matches).sum();
+    // Band products eagerly write both sequences and their product. Share
+    // those writes across the job pool only for a bounded working set. Larger
+    // fanouts keep the runtime width to avoid competing for memory bandwidth.
+    let workers = if is_band_product(output.product)
+        && super::fixed_output_row_bytes(output.schema, false)
+            .and_then(|width| total_matched.checked_mul(width))
+            .is_some_and(|bytes| bytes <= output.budget.max_bytes)
+    {
+        job_workers(context)
+    } else {
+        stream_workers(context)
+    };
+    admitted_lanes(
+        context,
+        workers,
+        prepared,
+        total_matched,
+        matches,
+        materialize_cost,
+    )
 }
 
 fn materialize_cost(rows: usize) -> MorselCost {
@@ -618,6 +665,8 @@ mod tests {
         let job = StreamJobContext::new(41, "j", JsonMap::new(), None, CancellationToken::new())
             .with_morsel_owner(owner.clone());
         let context = StreamOperatorContext::new(&job, "j", None);
+        let schema = Arc::new(Schema::empty());
+        let output = super::RunOutputContext::new(&schema, None, 0, context.output_budget());
         for (left_rows, expected_lanes) in [(8_192, [1, 2, 3]), (8_193, [1, 1, 3])] {
             // Model the 8,193 right rows with compact probes, without gathering the output.
             let pieces = [MORSEL_ROWS, MORSEL_ROWS, 1].map(|rows| {
@@ -638,7 +687,7 @@ mod tests {
                     .unwrap();
                 let _guard = runtime.enter();
                 assert_eq!(
-                    super::materialize_lanes(&context, &pieces),
+                    super::materialize_lanes(&context, &pieces, &output),
                     expected,
                     "{workers} workers, {left_rows} left rows"
                 );

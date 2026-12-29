@@ -1239,9 +1239,12 @@ mod tests {
     }
 
     fn band_operator(fused: bool) -> StreamJoinOperator {
+        band_operator_with_spec(fused, band_spec())
+    }
+
+    fn band_operator_with_spec(fused: bool, spec: StreamJoinSpec) -> StreamJoinOperator {
         let mut operator =
-            StreamJoinOperator::new("hot-band", quote_schema(), quote_schema(), band_spec())
-                .unwrap();
+            StreamJoinOperator::new("hot-band", quote_schema(), quote_schema(), spec).unwrap();
         if fused {
             operator
                 .set_hot_projection(
