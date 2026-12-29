@@ -60,7 +60,12 @@ impl Summary {
         );
         self.sum -= value;
         self.sum_error = upper_add(self.sum_error, rounding_radius(self.sum));
-        self.absolute_sum = (self.absolute_sum - value.abs()).next_up().max(0.0);
+        let diff = self.absolute_sum - value.abs();
+        self.absolute_sum = if diff > 0.0 {
+            fast_next_up_nonneg(diff)
+        } else {
+            diff.next_up().max(0.0)
+        };
     }
 
     #[allow(
@@ -166,13 +171,30 @@ impl Summary {
 }
 
 #[inline]
+fn fast_next_down_nonneg(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if bits > 0 && bits < 0x7ff0_0000_0000_0000 {
+        f64::from_bits(bits - 1)
+    } else {
+        value.next_down()
+    }
+}
+
+#[inline]
 fn certify_bound(value: f64, error: f64, denominator: f64, reference: f64) -> Option<f64> {
     let candidate = upper_add(upper_div(error, denominator), rounding_radius(value));
     let bound = upper_add(candidate, reference);
     let abs_val = value.abs();
-    let scale = (abs_val - bound).next_down().max(0.0);
-    let tolerance = (INTERNAL_TOLERANCE + (INTERNAL_TOLERANCE * scale).next_down()).next_down();
-    (bound < abs_val && bound <= (tolerance / 4.0).next_down()).then_some(value)
+    let diff = abs_val - bound;
+    let scale = if diff > 0.0 {
+        fast_next_down_nonneg(diff)
+    } else {
+        0.0
+    };
+    let tolerance = fast_next_down_nonneg(
+        INTERNAL_TOLERANCE + fast_next_down_nonneg(INTERNAL_TOLERANCE * scale),
+    );
+    (bound < abs_val && bound <= fast_next_down_nonneg(tolerance * 0.25)).then_some(value)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,6 +228,7 @@ impl Counts {
 #[derive(Debug)]
 pub(super) struct OwnedDecay {
     window: usize,
+    full_consts: Option<DecayFullConsts>,
     rows: VecDeque<Option<f64>>,
     counts: Counts,
     summary: Summary,
@@ -232,6 +255,7 @@ impl OwnedDecay {
         credit.shrink(peak - actual);
         Some(Self {
             window,
+            full_consts: DecayFullConsts::new(window),
             rows,
             counts: Counts::default(),
             summary: Summary::default(),
@@ -248,6 +272,7 @@ impl OwnedDecay {
     pub(super) fn try_clone_for_batch(&self, additional: usize) -> Option<Self> {
         let needed = self.rows.len().saturating_add(additional).min(self.window);
         let mut cloned = Self::try_new(self.window, needed, Arc::clone(&self.pool))?;
+        cloned.full_consts = self.full_consts;
         cloned.rows.extend(self.rows.iter().copied());
         cloned
             .work
@@ -289,6 +314,7 @@ impl OwnedDecay {
         self.reseed(RollingWork::DecayInitialSeedSamples);
     }
 
+    #[inline]
     pub(super) fn advance(&mut self, value: Option<f64>) {
         self.work.add(RollingWork::DecayTransitions, 1);
         if self.rows.len() == self.window
@@ -307,6 +333,7 @@ impl OwnedDecay {
         self.refresh_latest();
     }
 
+    #[inline]
     fn refresh_latest(&mut self) {
         if self.counts.valid == 0 {
             self.work.add(RollingWork::DecayShortcutRows, 1);
@@ -339,12 +366,16 @@ impl OwnedDecay {
         let mut ordinal = 0;
         let mut numerator = 0.0;
         let mut denominator = 0.0;
-        for value in self.rows.iter().flatten() {
-            ordinal += 1;
-            summary.add(*value, ordinal);
-            let weight = weight(self.window - self.counts.valid + ordinal);
-            numerator += weight * *value;
-            denominator += weight;
+        let base_weight = self.window - self.counts.valid;
+        let (front, back) = self.rows.as_slices();
+        for slice in [front, back] {
+            for value in slice.iter().flatten() {
+                ordinal += 1;
+                summary.add(*value, ordinal);
+                let w = weight(base_weight + ordinal);
+                numerator += w * *value;
+                denominator += w;
+            }
         }
         self.summary = summary;
         self.latest = (self.counts.valid > 0).then_some(numerator / denominator);
@@ -355,7 +386,13 @@ impl OwnedDecay {
         }
     }
 
+    #[inline]
     fn certified(&self) -> Option<f64> {
+        if self.counts.valid == self.window
+            && let Some(consts) = &self.full_consts
+        {
+            return self.summary.certified_full(consts, self.counts.one_sign());
+        }
         self.summary
             .certified(self.window, self.counts.valid, self.counts.one_sign())
     }
@@ -593,13 +630,37 @@ struct DecayInputPreparation<'a> {
     work: DecayWork,
 }
 
+fn resolve_entity_rows<'a>(
+    entity_ids: &[usize],
+    entity_rows: &'a super::EntityRows,
+    entity_count: usize,
+) -> std::borrow::Cow<'a, [super::EntityRow]> {
+    if entity_rows.len() == entity_count {
+        return std::borrow::Cow::Borrowed(entity_rows.as_slice());
+    }
+    let mut rows = vec![super::EntityRow { count: 0, first: 0 }; entity_count];
+    for (row, &eid) in entity_ids.iter().enumerate() {
+        let info = &mut rows[eid];
+        if info.count == 0 {
+            info.first = row;
+        }
+        info.count += 1;
+    }
+    std::borrow::Cow::Owned(rows)
+}
+
 impl DecayInputPreparation<'_> {
     fn prepare(&mut self, fill: &mut PreparedTypedFill) -> Result<()> {
-        let mut entity_rows = BTreeMap::<usize, Vec<usize>>::new();
-        for (row, entity) in fill.stream.entity_ids.iter().enumerate() {
-            entity_rows.entry(*entity).or_default().push(row);
-        }
-        for (entity_id, indices) in entity_rows {
+        let entity_rows = resolve_entity_rows(
+            &fill.stream.entity_ids,
+            &fill.stream.entity_rows,
+            fill.stream.state.states.len(),
+        );
+        let mut lazy_indices: Option<Vec<Vec<usize>>> = None;
+        for (entity_id, row_info) in entity_rows.iter().enumerate() {
+            if row_info.count == 0 {
+                continue;
+            }
             let entity = Arc::make_mut(&mut fill.stream.state.states[entity_id]);
             for (ordinal, group) in entity.groups.iter_mut().enumerate() {
                 if let TypedWindowState::Decay(cache) = group {
@@ -607,7 +668,11 @@ impl DecayInputPreparation<'_> {
                         cache,
                         ordinal,
                         entity.transition_count,
-                        &indices,
+                        entity_id,
+                        *row_info,
+                        &fill.stream.entity_ids,
+                        entity_rows.as_ref(),
+                        &mut lazy_indices,
                         &fill.columns,
                     )?;
                 }
@@ -619,12 +684,20 @@ impl DecayInputPreparation<'_> {
         finish_references(fill, std::mem::take(&mut self.references))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lazy entity-row index construction avoids per-batch BTreeMap allocation on the fast cache path"
+    )]
     fn prepare_cache(
         &mut self,
         cache: &mut Option<Arc<OwnedDecay>>,
         ordinal: usize,
         transitions: u64,
-        indices: &[usize],
+        entity_id: usize,
+        row_info: super::EntityRow,
+        entity_ids: &[usize],
+        entity_rows: &[super::EntityRow],
+        lazy_indices: &mut Option<Vec<Vec<usize>>>,
         columns: &[TypedGroupInput],
     ) -> Result<()> {
         let TypedGroupPlan::Scan {
@@ -641,7 +714,7 @@ impl DecayInputPreparation<'_> {
             .observer
             .map(|recorder| recorder.stage(RollingStage::StatePreparation));
         let history = if previous.is_none() {
-            Some(self.history_values(indices[0], input_index, window, transitions)?)
+            Some(self.history_values(row_info.first, input_index, window, transitions)?)
         } else {
             None
         };
@@ -649,7 +722,7 @@ impl DecayInputPreparation<'_> {
             previous.as_deref(),
             history.as_ref(),
             window,
-            indices.len(),
+            row_info.count,
             self.pool,
         );
         *cache = owned.map(|mut owned| {
@@ -661,12 +734,22 @@ impl DecayInputPreparation<'_> {
             output.group == ordinal && output.kind == TypedOutputKind::Scan(ScanKind::Decay)
         });
         if cache.is_none() && needs_output {
+            let all_indices = lazy_indices.get_or_insert_with(|| {
+                let mut grouped: Vec<Vec<usize>> = entity_rows
+                    .iter()
+                    .map(|info| Vec::with_capacity(info.count))
+                    .collect();
+                for (row, &eid) in entity_ids.iter().enumerate() {
+                    grouped[eid].push(row);
+                }
+                grouped
+            });
             self.prepare_reference(
                 columns,
                 ordinal,
                 previous.as_deref(),
                 history,
-                indices,
+                &all_indices[entity_id],
                 window,
             )?;
         }

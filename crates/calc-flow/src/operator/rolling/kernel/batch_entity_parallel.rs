@@ -55,8 +55,8 @@ struct LanePartition {
     lane_rows: Vec<Vec<u32>>,
 }
 
-struct LaneWork {
-    rows: Vec<u32>,
+struct LaneWork<'a> {
+    rows: &'a [u32],
     states: Vec<Arc<TypedEntityState>>,
 }
 
@@ -131,7 +131,7 @@ pub(super) fn fill_parallel(
         collect_lane_results(outcomes, &partition.lane_entities, num_entities, states)?;
     let columns = reassemble_columns(
         plan,
-        &lane_columns,
+        lane_columns,
         &partition,
         inputs.entity_ids,
         options.workers,
@@ -182,10 +182,10 @@ fn partition_entities(entity_ids: &[usize], num_entities: usize, workers: usize)
     }
 }
 
-fn take_lane_work(
-    partition: &LanePartition,
+fn take_lane_work<'a>(
+    partition: &'a LanePartition,
     states: &mut Vec<Arc<TypedEntityState>>,
-) -> Vec<LaneWork> {
+) -> Vec<LaneWork<'a>> {
     let mut slots: Vec<Option<Arc<TypedEntityState>>> =
         std::mem::take(states).into_iter().map(Some).collect();
     partition
@@ -198,7 +198,7 @@ fn take_lane_work(
                 .map(|&eid| slots[eid].take().expect("entity assigned to one lane"))
                 .collect();
             LaneWork {
-                rows: rows.clone(),
+                rows: rows.as_slice(),
                 states: lane_states,
             }
         })
@@ -209,7 +209,7 @@ fn run_lanes(
     plan: &RollingKernelPlan,
     inputs: TypedRowInputs<'_>,
     partition: &LanePartition,
-    work_items: Vec<LaneWork>,
+    work_items: Vec<LaneWork<'_>>,
     node_id: &str,
     options: &ParallelFillOptions<'_>,
 ) -> Vec<LaneOutcome> {
@@ -255,7 +255,7 @@ fn execute_one_lane(
     plan: &RollingKernelPlan,
     inputs: TypedRowInputs<'_>,
     entity_local: &[usize],
-    mut work: LaneWork,
+    mut work: LaneWork<'_>,
     node_id: &str,
     indicator_ordered_errors: bool,
     stop: &SharedStop<'_>,
@@ -454,9 +454,25 @@ fn collect_lane_results(
     Ok(lane_columns)
 }
 
+fn transpose_lane_columns(
+    mut lane_columns: Vec<Vec<ArrayRef>>,
+    num_outputs: usize,
+) -> Vec<Vec<ArrayRef>> {
+    let lanes = lane_columns.len();
+    let mut by_column: Vec<Vec<ArrayRef>> = (0..num_outputs)
+        .map(|_| Vec::with_capacity(lanes))
+        .collect();
+    for cols in &mut lane_columns {
+        for (col_idx, array) in cols.drain(..).enumerate() {
+            by_column[col_idx].push(array);
+        }
+    }
+    by_column
+}
+
 fn reassemble_columns(
     plan: &RollingKernelPlan,
-    lane_columns: &[Vec<ArrayRef>],
+    lane_columns: Vec<Vec<ArrayRef>>,
     partition: &LanePartition,
     entity_ids: &[usize],
     workers: usize,
@@ -466,34 +482,34 @@ fn reassemble_columns(
         return Ok(Vec::new());
     }
     let row_count = entity_ids.len();
+    let by_column = transpose_lane_columns(lane_columns, num_outputs);
     if num_outputs >= 2 && workers >= 2 {
-        return reassemble_columns_scoped(
-            num_outputs,
-            lane_columns,
-            partition,
-            entity_ids,
-            row_count,
-        );
+        return reassemble_columns_scoped(by_column, partition, entity_ids, row_count);
     }
-    (0..num_outputs)
-        .map(|col_idx| {
-            reassemble_one_column(col_idx, lane_columns, partition, entity_ids, row_count)
+    by_column
+        .into_iter()
+        .map(|per_lane| {
+            let array = reassemble_one_column(&per_lane, partition, entity_ids, row_count);
+            drop(per_lane);
+            array
         })
         .collect()
 }
 
 fn reassemble_columns_scoped(
-    num_outputs: usize,
-    lane_columns: &[Vec<ArrayRef>],
+    by_column: Vec<Vec<ArrayRef>>,
     partition: &LanePartition,
     entity_ids: &[usize],
     row_count: usize,
 ) -> Result<Vec<ArrayRef>> {
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..num_outputs)
-            .map(|col_idx| {
+        let handles: Vec<_> = by_column
+            .into_iter()
+            .map(|per_lane| {
                 scope.spawn(move || {
-                    reassemble_one_column(col_idx, lane_columns, partition, entity_ids, row_count)
+                    let array = reassemble_one_column(&per_lane, partition, entity_ids, row_count);
+                    drop(per_lane);
+                    array
                 })
             })
             .collect();
@@ -511,13 +527,12 @@ fn reassemble_columns_scoped(
 }
 
 fn reassemble_one_column(
-    col_idx: usize,
-    lane_columns: &[Vec<ArrayRef>],
+    per_lane_owned: &[ArrayRef],
     partition: &LanePartition,
     entity_ids: &[usize],
     row_count: usize,
 ) -> Result<ArrayRef> {
-    let per_lane: Vec<&ArrayRef> = lane_columns.iter().map(|cols| &cols[col_idx]).collect();
+    let per_lane: Vec<&ArrayRef> = per_lane_owned.iter().collect();
     let dtype = per_lane[0].data_type();
     if let Some(arr) = try_scatter_signed(&per_lane, &partition.lane_rows, row_count, dtype) {
         return Ok(arr);

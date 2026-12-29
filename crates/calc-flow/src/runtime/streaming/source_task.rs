@@ -2089,8 +2089,8 @@ pub(super) fn sequenced_source_message(
 }
 
 async fn drain_inline(inputs: &mut SourceTaskInputs) -> Result<()> {
-    if let Some(pipeline) = &inputs.inline {
-        Box::pin(pipeline.lock().await.drain()).await?;
+    if let Some(pipeline) = inputs.inline.as_deref_mut() {
+        pipeline.drain().await?;
     }
     Ok(())
 }

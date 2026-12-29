@@ -56,10 +56,8 @@ impl PendingSlab<'_> {
         if ids.len() != width || window > self.rows / width / 64 {
             return None;
         }
-        let capacity = workers.min(self.rows / 125_000);
-        [16, 8, 4, 2]
-            .into_iter()
-            .find(|&n| n <= capacity && width.is_multiple_of(n))
+        let capacity = workers.min(self.rows / 125_000).min(width).min(16);
+        (capacity >= 2).then_some(capacity)
     }
 
     fn schedule<'a>(
@@ -188,18 +186,8 @@ impl Schedule<'_> {
         let mut results =
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
-        let stride = resolved.len() / self.lanes;
         let outputs = (0..plan.outputs.len())
-            .map(|index| {
-                interleave(
-                    &first[index],
-                    results,
-                    index,
-                    stride,
-                    total_rows,
-                    self.owner,
-                )
-            })
+            .map(|index| interleave(&mut first[index], results, index, total_rows, self.owner))
             .collect();
         for lane in results {
             lane.work.install(table);
@@ -485,8 +473,19 @@ fn mask_bytes(rows: usize) -> Option<usize> {
 }
 
 fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
-    let per_lane = rows.checked_sub(first)?.checked_div(lanes)?;
-    lanes.checked_mul(mask_bytes(per_lane)?)
+    if lanes == 0 || first == 0 || rows < first {
+        return None;
+    }
+    if first.is_multiple_of(lanes) {
+        let per_lane = (rows - first).checked_div(lanes)?;
+        return lanes.checked_mul(mask_bytes(per_lane)?);
+    }
+    let ticks = (rows - first).checked_div(first)?;
+    let base = first / lanes;
+    let rem = first % lanes;
+    let wide = rem.checked_mul(mask_bytes(ticks.checked_mul(base + 1)?)?)?;
+    let narrow = (lanes - rem).checked_mul(mask_bytes(ticks.checked_mul(base)?)?)?;
+    wide.checked_add(narrow)
 }
 
 fn interleave_small_2(
@@ -613,43 +612,96 @@ fn interleave_nullable_prefix(
     }
 }
 
+fn interleave_variable_dense_suffix(
+    values: &mut Vec<f64>,
+    results: &[Lane],
+    index: usize,
+    start_tick: usize,
+    total_ticks: usize,
+) {
+    for tick in start_tick..total_ticks {
+        for lane in results {
+            let stride = lane.work.entity_count();
+            let s = tick * stride;
+            values.extend_from_slice(&lane.columns[index].values[s..s + stride]);
+        }
+    }
+}
+
+fn interleave_variable_nullable_prefix(
+    values: &mut Vec<f64>,
+    validity: &mut Option<BooleanBufferBuilder>,
+    results: &[Lane],
+    index: usize,
+    null_ticks: usize,
+) {
+    for tick in 0..null_ticks {
+        for lane in results {
+            let stride = lane.work.entity_count();
+            let start = tick * stride;
+            let column = &lane.columns[index];
+            values.extend_from_slice(&column.values[start..start + stride]);
+            if let Some(mask) = validity {
+                mask.append_packed_range(start..start + stride, column.valid.as_slice());
+            }
+        }
+    }
+}
+
 fn interleave(
-    first: &Column,
+    first: &mut Column,
     results: &mut [Lane],
     index: usize,
-    stride: usize,
     total_rows: usize,
     owner: &JobMorselOwner,
 ) -> ArrayRef {
     let width = first.values.len();
-    let lane_len = results[0].columns[index].values.len();
-    let end = results
+    let total_ticks = total_rows / width - 1;
+    let first_stride = results[0].work.entity_count();
+    let uniform = results
         .iter()
-        .map(|lane| lane.columns[index].last_null_end)
+        .all(|lane| lane.work.entity_count() == first_stride);
+    let null_ticks = results
+        .iter()
+        .map(|lane| {
+            lane.columns[index]
+                .last_null_end
+                .div_ceil(lane.work.entity_count())
+        })
         .max()
         .unwrap_or(0);
     let mut values = Vec::with_capacity(total_rows);
     let mut validity =
-        (end > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));
+        (null_ticks > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));
     values.extend_from_slice(&first.values);
     if let Some(mask) = &mut validity {
         mask.append_packed_range(0..width, first.valid.as_slice());
     }
-    let null_prefix = end.div_ceil(stride) * stride;
-    interleave_nullable_prefix(
-        &mut values,
-        &mut validity,
-        results,
-        index,
-        stride,
-        null_prefix,
-    );
-    if null_prefix < lane_len {
-        let slices = results
-            .iter()
-            .map(|lane| &lane.columns[index].values[null_prefix..])
-            .collect::<Vec<_>>();
-        interleave_dense_suffix(&mut values, &slices, stride, width);
+    first.values = Vec::new();
+    if uniform {
+        let stride = first_stride;
+        let lane_len = results[0].columns[index].values.len();
+        let null_prefix = null_ticks * stride;
+        interleave_nullable_prefix(
+            &mut values,
+            &mut validity,
+            results,
+            index,
+            stride,
+            null_prefix,
+        );
+        if null_prefix < lane_len {
+            let slices = results
+                .iter()
+                .map(|lane| &lane.columns[index].values[null_prefix..])
+                .collect::<Vec<_>>();
+            interleave_dense_suffix(&mut values, &slices, stride, width);
+        }
+    } else {
+        interleave_variable_nullable_prefix(&mut values, &mut validity, results, index, null_ticks);
+        if null_ticks < total_ticks {
+            interleave_variable_dense_suffix(&mut values, results, index, null_ticks, total_ticks);
+        }
     }
     for lane in results.iter_mut() {
         owner.return_numeric_scratch(std::mem::take(&mut lane.columns[index].values));

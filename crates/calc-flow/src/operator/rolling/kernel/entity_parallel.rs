@@ -432,14 +432,10 @@ impl RollingKernelPlan {
         self.entity_parallel_fallback(input).is_none()
     }
 
-    pub(in crate::operator::rolling) fn entity_parallel_fallback(
-        &self,
-        input: &RecordBatch,
-    ) -> Option<RollingWork> {
-        if input.num_rows() < ENTITY_PARALLEL_MIN_ROWS {
-            return Some(RollingWork::ParallelFallbackSmallBatch);
-        }
-        let supported = self.parallel_dimensions(input)
+    pub(in crate::operator::rolling) fn supports_entity_parallel_plan(&self) -> bool {
+        self.selection == KernelSelection::OrderedPrimitive
+            && !self.groups.is_empty()
+            && !self.outputs.is_empty()
             && self
                 .groups
                 .iter()
@@ -447,15 +443,50 @@ impl RollingKernelPlan {
             && self
                 .outputs
                 .iter()
-                .all(|output| self.parallel_output(output));
-        (!supported).then_some(RollingWork::ParallelFallbackUnsupportedPlan)
+                .all(|output| self.parallel_output(output))
     }
 
-    fn parallel_dimensions(&self, input: &RecordBatch) -> bool {
-        u32::try_from(input.num_rows()).is_ok()
-            && self.selection == KernelSelection::OrderedPrimitive
-            && !self.groups.is_empty()
-            && !self.outputs.is_empty()
+    /// Selects non-slab plans whose per-row compute outweighs `entity_parallel`
+    /// routing and output-scatter costs on multi-worker runtimes.
+    pub(in crate::operator::rolling) fn prefers_entity_parallel_over_sync(&self) -> bool {
+        if !self.supports_entity_parallel_plan() {
+            return false;
+        }
+        self.shared_rows.is_some()
+            || self.groups.len() >= 2
+            || self.groups.iter().any(|group| {
+                matches!(
+                    group,
+                    TypedGroupPlan::Numeric {
+                        frame: TypedFrame::Duration(_),
+                        ..
+                    } | TypedGroupPlan::Signed {
+                        frame: TypedFrame::Duration(_),
+                        ..
+                    } | TypedGroupPlan::Unsigned {
+                        frame: TypedFrame::Duration(_),
+                        ..
+                    } | TypedGroupPlan::Extrema {
+                        frame: TypedFrame::Duration(_),
+                        ..
+                    } | TypedGroupPlan::Pair {
+                        frame: TypedFrame::Duration(_),
+                        ..
+                    }
+                )
+            })
+    }
+
+    pub(in crate::operator::rolling) fn entity_parallel_fallback(
+        &self,
+        input: &RecordBatch,
+    ) -> Option<RollingWork> {
+        if input.num_rows() < ENTITY_PARALLEL_MIN_ROWS {
+            return Some(RollingWork::ParallelFallbackSmallBatch);
+        }
+        let supported =
+            u32::try_from(input.num_rows()).is_ok() && self.supports_entity_parallel_plan();
+        (!supported).then_some(RollingWork::ParallelFallbackUnsupportedPlan)
     }
 
     fn parallel_output(&self, output: &TypedOutputPlan) -> bool {
@@ -1474,6 +1505,10 @@ impl<'a, const GROUPS: usize, C: NumericLaneCancellation + ?Sized>
         Ok(())
     }
 
+    #[allow(
+        clippy::unused_self,
+        reason = "test builds observe per-group cancellation and hooks via self"
+    )]
     fn visit_group_updates(
         &self,
         row: LaneRow,
@@ -1482,6 +1517,7 @@ impl<'a, const GROUPS: usize, C: NumericLaneCancellation + ?Sized>
         mut update: impl FnMut(NumericSite) -> Result<()>,
     ) -> std::result::Result<(), NumericLaneStop> {
         for ordinal in 0..group_count {
+            #[cfg(test)]
             check_cancelled(self.cancellation, progress)?;
             let site = NumericSite {
                 row: row.original_row,
@@ -1495,6 +1531,7 @@ impl<'a, const GROUPS: usize, C: NumericLaneCancellation + ?Sized>
                 .map_err(|error| NumericLaneStop::Ordinary(TaggedNumericError { site, error }))?;
             #[cfg(test)]
             self.observe(NumericTestPoint::AfterGroup(site));
+            #[cfg(test)]
             check_cancelled(self.cancellation, progress)?;
         }
         Ok(())
@@ -1661,6 +1698,7 @@ enum NumericOutputBuffers {
     One([Vec<f64>; 1]),
     Two([Vec<f64>; 2]),
     Many(Vec<Vec<f64>>),
+    Ready(Vec<ArrayRef>),
     Nullable(Vec<Float64Builder>),
 }
 
@@ -1694,12 +1732,17 @@ impl NumericOutputBuffers {
             && results
                 .iter()
                 .all(|result| result.columns.iter().all(|column| column.null_count() == 0));
-        if null_free && let Some(proof) = trusted_numeric_routes(input, shape) {
-            return Ok(match count {
-                1 => Self::One(gather_trusted_numeric_columns(&proof)),
-                2 => Self::Two(gather_trusted_numeric_columns(&proof)),
-                _ => Self::Many(gather_trusted_numeric_columns_many(&proof)),
-            });
+        if count > 0
+            && let Some(proof) = trusted_numeric_routes(input, shape)
+        {
+            if null_free {
+                return Ok(match count {
+                    1 => Self::One(gather_trusted_numeric_columns(&proof)),
+                    2 => Self::Two(gather_trusted_numeric_columns(&proof)),
+                    _ => Self::Many(gather_trusted_numeric_columns_many(&proof)),
+                });
+            }
+            return Ok(Self::Ready(gather_trusted_nullable_columns(&proof)));
         }
         Self::gather_validated(input, results, count, null_free)
     }
@@ -1765,6 +1808,7 @@ impl NumericOutputBuffers {
                 .into_iter()
                 .map(|values| Arc::new(Float64Array::from(values)) as ArrayRef)
                 .collect(),
+            Self::Ready(arrays) => arrays,
             Self::Nullable(builders) => builders
                 .into_iter()
                 .map(|mut builder| Arc::new(builder.finish()) as ArrayRef)
@@ -1843,6 +1887,56 @@ fn gather_trusted_numeric_columns<const COLUMNS: usize>(
         }
     }
     values
+}
+
+fn gather_trusted_nullable_columns(proof: &TrustedNumericRoutes<'_>) -> Vec<ArrayRef> {
+    let total_rows = proof.input.entity_ids.len();
+    let NumericOutputShape { results, count } = proof.shape;
+    let mut values: Vec<Vec<f64>> = (0..count).map(|_| vec![0.0; total_rows]).collect();
+    let mut valid: Vec<Option<datafusion::arrow::array::BooleanBufferBuilder>> = (0..count)
+        .map(|col| {
+            results
+                .iter()
+                .any(|r| r.columns[col].null_count() > 0)
+                .then(|| {
+                    let mut mask = datafusion::arrow::array::BooleanBufferBuilder::new(total_rows);
+                    mask.append_n(total_rows, true);
+                    mask
+                })
+        })
+        .collect();
+    for (lane, result) in results.iter().enumerate() {
+        for col in 0..count {
+            let src = &result.columns[col];
+            let src_vals = src.values().as_ref();
+            let dst_vals = &mut values[col];
+            let mut cursor = GlobalRowCursor::new(proof, lane);
+            let mut offset = 0;
+            if let (Some(nulls), Some(mask)) = (src.nulls(), valid[col].as_mut()) {
+                while let Some(row) = cursor.next_row() {
+                    if nulls.is_null(offset) {
+                        mask.set_bit(row, false);
+                    } else {
+                        dst_vals[row] = src_vals[offset];
+                    }
+                    offset += 1;
+                }
+            } else {
+                while let Some(row) = cursor.next_row() {
+                    dst_vals[row] = src_vals[offset];
+                    offset += 1;
+                }
+            }
+        }
+    }
+    values
+        .into_iter()
+        .zip(valid)
+        .map(|(vals, mask)| {
+            let nulls = mask.map(|mut m| datafusion::arrow::buffer::NullBuffer::new(m.finish()));
+            Arc::new(Float64Array::new(vals.into(), nulls)) as ArrayRef
+        })
+        .collect()
 }
 
 fn gather_trusted_numeric_columns_many(proof: &TrustedNumericRoutes<'_>) -> Vec<Vec<f64>> {

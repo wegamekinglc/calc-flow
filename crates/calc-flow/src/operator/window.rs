@@ -348,6 +348,7 @@ type WindowMap = BTreeMap<WindowKey, AccumulatorRow>;
 struct WindowState {
     accumulators: WindowMap,
     periodic_slab: Option<periodic_slab::PeriodicSlab>,
+    slab_dirty_since_checkpoint: bool,
     accumulator_bytes: u64,
     last_input_watermark: Option<EventTime>,
     next_output_sequence: u64,
@@ -1331,11 +1332,22 @@ impl WindowAggregateOperator {
         let Some(slab) = self.state.periodic_slab.take() else {
             return;
         };
+        let slab_dirty = std::mem::take(&mut self.state.slab_dirty_since_checkpoint);
         let entries = slab.into_materialized();
+        if checkpointing
+            && (!self.state.retained_inventory.segments().is_empty()
+                || !self.state.prepared_segments.is_empty())
+        {
+            // A previous checkpoint captured slab state directly; supersede it
+            // with a clean base snapshot once fallback materializes to BTreeMap.
+            if slab_dirty {
+                self.state.replace_retained_on_checkpoint = true;
+            }
+        }
         if entries.is_empty() {
             return;
         }
-        if checkpointing {
+        if checkpointing && !self.state.replace_retained_on_checkpoint {
             self.state.checkpoint_marks.reserve(entries.len());
             for (key, _) in &entries {
                 if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
@@ -2212,10 +2224,41 @@ impl WindowAggregateOperator {
             > self.max_delta_segments)
     }
 
+    fn plan_slab_encoding(
+        &self,
+        slab: &periodic_slab::PeriodicSlab,
+    ) -> Result<Option<PendingEncoding>> {
+        if !self.state.slab_dirty_since_checkpoint {
+            return Ok(None);
+        }
+        let operations = slab
+            .snapshot_materialized()
+            .into_iter()
+            .map(|(key, entry)| StateOperationRow {
+                key,
+                entry,
+                tombstone: false,
+            })
+            .collect::<Vec<_>>();
+        let has_prior = !self.state.retained_inventory.segments().is_empty()
+            || !self.state.prepared_segments.is_empty();
+        if operations.is_empty() {
+            return Ok(has_prior.then_some(PendingEncoding::EmptyBase));
+        }
+        if !has_prior && !self.compaction_due(true)? {
+            return Ok(Some(PendingEncoding::Delta(operations)));
+        }
+        Ok(Some(PendingEncoding::Base(operations)))
+    }
+
     /// Plans the next checkpoint encoding: one net delta, or one compaction
     /// base covering all live accumulators once the retained delta chain
     /// grows past its threshold.
     fn plan_pending_encoding(&self) -> Result<Option<PendingEncoding>> {
+        if let Some(slab) = self.state.periodic_slab.as_ref() {
+            debug_assert!(self.state.accumulators.is_empty());
+            return self.plan_slab_encoding(slab);
+        }
         let operations = self.pending_operations();
         if operations.is_empty() && self.state.replace_retained_on_checkpoint {
             // A prepared replacement base already supersedes the inventory;
@@ -2283,6 +2326,7 @@ impl WindowAggregateOperator {
             }
         }
         self.state.checkpoint_marks.clear();
+        self.state.slab_dirty_since_checkpoint = false;
     }
 
     /// Splits the closed prefix off the ordered state in one operation: every
@@ -2630,7 +2674,6 @@ impl StreamOperator for WindowAggregateOperator {
         if !context.job().checkpointing() {
             return Ok(());
         }
-        self.materialize_periodic_slab(true);
         self.install_context_identity(context);
         let Some(encoding) = self.plan_pending_encoding()? else {
             return Ok(());
@@ -2656,7 +2699,6 @@ impl StreamOperator for WindowAggregateOperator {
                 "window checkpoint epoch did not advance strictly",
             ));
         }
-        self.materialize_periodic_slab(true);
         self.prepare_pending_encoding_sync()?;
         let prepared = self.prepare_snapshot_segments(epoch)?;
         let retained_inventory = self.next_snapshot_inventory(prepared.descriptors)?;
@@ -2974,6 +3016,7 @@ impl WindowAggregateOperator {
         self.state = WindowState {
             accumulators: decoded,
             periodic_slab: None,
+            slab_dirty_since_checkpoint: false,
             accumulator_bytes: usage.bytes,
             last_input_watermark: metadata.last_input_watermark,
             next_output_sequence: metadata.next_output_sequence,
@@ -6736,5 +6779,86 @@ mod tests {
         let mut restored = WindowAggregateOperator::new("window", schema, spec).unwrap();
         restored.restore(&snapshot).unwrap();
         assert_eq!(restored.state.accumulators.len(), HIGH_CARDINALITY_ROWS);
+    }
+
+    #[tokio::test]
+    async fn p9_s31_checkpoint_preserves_active_periodic_slab() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(10))
+            .unwrap()
+            .group_by(["symbol"])
+            .unwrap()
+            .aggregate(AggregateFunction::Sum, "price", "total")
+            .unwrap();
+        let rows = 2_048usize;
+        let width = 16usize;
+        let times: Vec<i64> = (0..rows)
+            .map(|r| i64::try_from(r / width).unwrap() * 1_000_000)
+            .collect();
+        let symbols: Vec<String> = (0..rows).map(|r| format!("S{:02}", r % width)).collect();
+        let prices: Vec<f64> = (0..rows)
+            .map(|r| f64::from(u32::try_from(r % 100).unwrap()) + 1.0)
+            .collect();
+        let record = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")) as ArrayRef,
+                Arc::new(StringArray::from(symbols)) as ArrayRef,
+                Arc::new(Float64Array::from(prices)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut op =
+            WindowAggregateOperator::new("window", Arc::clone(&schema), spec.clone()).unwrap();
+        let job = crate::StreamJobContext::new(
+            1,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        )
+        .with_checkpointing(true);
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut collector = crate::EdgeCollector::new(op.output_ports().to_vec());
+        op.process_data(
+            "input",
+            Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+            &context,
+            &mut collector,
+        )
+        .await
+        .unwrap();
+        assert!(
+            op.state.periodic_slab.is_some(),
+            "periodic batch should activate periodic_slab"
+        );
+        op.prepare_checkpoint_async(&context).await.unwrap();
+        let snapshot = op.checkpoint(crate::Epoch::INITIAL).unwrap();
+        assert!(
+            op.state.periodic_slab.is_some(),
+            "checkpoint must keep PeriodicSlab active instead of permanently materializing to BTreeMap"
+        );
+        let mut restored = WindowAggregateOperator::new("window", schema, spec).unwrap();
+        restored.restore(&snapshot).unwrap();
+        let mut restored_out = crate::EdgeCollector::new(restored.output_ports().to_vec());
+        let mut live_out = crate::EdgeCollector::new(op.output_ports().to_vec());
+        let wm = EventTime::from_micros(200_000_000);
+        op.on_watermark(wm, &context, &mut live_out).await.unwrap();
+        restored
+            .on_watermark(wm, &context, &mut restored_out)
+            .await
+            .unwrap();
+        assert_eq!(
+            live_out.drain("output").len(),
+            restored_out.drain("output").len()
+        );
     }
 }

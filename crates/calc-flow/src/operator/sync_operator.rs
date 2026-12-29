@@ -183,6 +183,10 @@ impl Emitter {
         self.outbox.clear();
     }
 
+    pub(crate) fn outputs(&self) -> &[EmitterOutput] {
+        &self.outputs
+    }
+
     pub(crate) fn outputs_mut(&mut self) -> &mut [EmitterOutput] {
         &mut self.outputs
     }

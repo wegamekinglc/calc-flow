@@ -87,6 +87,10 @@ impl CallerDrivenOperator {
         sync_adapter::is_sync(&self.inputs.operator)
     }
 
+    pub(in crate::runtime::streaming) fn is_sync_session_only(&self) -> bool {
+        sync_adapter::all_outputs_session(&self.inputs.operator)
+    }
+
     pub(in crate::runtime::streaming) fn data_gate_open(&self) -> bool {
         *self.inputs.data_gate.borrow()
     }
@@ -245,18 +249,26 @@ pub(in crate::runtime::streaming) fn drain_in_order_sync(
     nodes: &mut [CallerDrivenOperator],
 ) -> Result<()> {
     for node in 0..nodes.len() {
-        let ingresses = nodes[node].ingress_names.len();
-        for ingress in 0..ingresses {
-            while let Some(envelope) = nodes[node].next_sync_envelope(ingress)? {
-                let spent = nodes[node].dispatch_sync(ingress, envelope.message)?;
-                if let (Some(producer), Some(batch)) = (envelope.producer, spent) {
-                    sync_adapter::recycle(&mut nodes[producer].inputs.operator, batch);
-                }
-            }
-        }
-        nodes[node].finish_sync_when_ended()?;
+        drain_one_sync_node(nodes, node)?;
     }
     Ok(())
+}
+
+/// Runs one sync node in `nodes[index]` and recycles spent batches back to its producer.
+pub(in crate::runtime::streaming) fn drain_one_sync_node(
+    nodes: &mut [CallerDrivenOperator],
+    node: usize,
+) -> Result<()> {
+    let ingresses = nodes[node].ingress_names.len();
+    for ingress in 0..ingresses {
+        while let Some(envelope) = nodes[node].next_sync_envelope(ingress)? {
+            let spent = nodes[node].dispatch_sync(ingress, envelope.message)?;
+            if let (Some(producer), Some(batch)) = (envelope.producer, spent) {
+                sync_adapter::recycle(&mut nodes[producer].inputs.operator, batch);
+            }
+        }
+    }
+    nodes[node].finish_sync_when_ended()
 }
 
 fn sync_data(

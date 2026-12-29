@@ -1489,13 +1489,16 @@ fn test_right_expiry_proves_singleton_axes_independently() {
         state.evict(progress(Some(3), 7)),
         super::EvictionSummary::default()
     );
-    assert_eq!(visits.replace([0; 2]), [0, 2]);
+    assert_eq!(visits.replace([0; 2]), [0, 0]);
     assert_eq!(
         state.evict(progress(None, 8)),
         super::EvictionSummary::default()
     );
     assert_eq!(visits.replace([0; 2]), [0; 2]);
     assert_eq!(state.right_payload_rows(), 3);
+    assert_eq!(state.evict(progress(Some(4), 8)).payloads, 1);
+    assert_eq!(visits.replace([0; 2]), [0, 2]);
+    assert_eq!(state.right_payload_rows(), 2);
 }
 
 #[test]

@@ -385,11 +385,15 @@ impl SinkMetricsHandle {
 #[derive(Clone)]
 pub(crate) struct OperatorMetricsHandle {
     node_id: Arc<str>,
-    metrics: Arc<Mutex<OperatorMetrics>>,
+    metrics: Option<Arc<Mutex<OperatorMetrics>>>,
     clock: Arc<dyn MetricsClock>,
 }
 
 impl OperatorMetricsHandle {
+    pub(crate) fn is_recording(&self) -> bool {
+        self.metrics.is_some()
+    }
+
     pub(crate) fn timer(&self) -> MetricsTimer {
         MetricsTimer {
             started: self.clock.now(),
@@ -398,7 +402,10 @@ impl OperatorMetricsHandle {
     }
 
     pub(crate) fn record_input(&self, cost: EnvelopeCost) -> Result<()> {
-        let mut guard = self.metrics.lock();
+        let Some(handle) = &self.metrics else {
+            return Ok(());
+        };
+        let mut guard = handle.lock();
         let metrics = &mut *guard;
         checked_traffic(
             &mut metrics.input_batches,
@@ -411,7 +418,10 @@ impl OperatorMetricsHandle {
     }
 
     pub(crate) fn record_output(&self, cost: EnvelopeCost) -> Result<()> {
-        let mut guard = self.metrics.lock();
+        let Some(handle) = &self.metrics else {
+            return Ok(());
+        };
+        let mut guard = handle.lock();
         let metrics = &mut *guard;
         checked_traffic(
             &mut metrics.fully_fanned_out_batches,
@@ -428,7 +438,10 @@ impl OperatorMetricsHandle {
         timer: &MetricsTimer,
         progress: &super::operator_task::OperatorProgressSnapshot,
     ) -> Result<()> {
-        let mut metrics = self.metrics.lock();
+        let Some(handle) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = handle.lock();
         observe_window_metrics(&mut metrics, progress);
         let elapsed = timer.elapsed(&self.node_id, "processing_duration")?;
         metrics.processing_duration = metrics
@@ -441,8 +454,11 @@ impl OperatorMetricsHandle {
     }
 
     pub(crate) fn record_watermark(&self, timer: &MetricsTimer) -> Result<()> {
+        let Some(handle) = &self.metrics else {
+            return Ok(());
+        };
         let elapsed = timer.elapsed(&self.node_id, "watermark_processing_duration")?;
-        let mut metrics = self.metrics.lock();
+        let mut metrics = handle.lock();
         let total = metrics
             .processing_duration
             .checked_add(elapsed)
@@ -465,7 +481,9 @@ impl OperatorMetricsHandle {
     }
 
     pub(crate) fn observe_window(&self, progress: &super::operator_task::OperatorProgressSnapshot) {
-        observe_window_metrics(&mut self.metrics.lock(), progress);
+        if let Some(handle) = &self.metrics {
+            observe_window_metrics(&mut handle.lock(), progress);
+        }
     }
 }
 
@@ -585,9 +603,9 @@ impl MetricsRecorder {
 
     pub(crate) fn operator(&self, node_id: &str) -> Result<OperatorMetricsHandle> {
         let metrics = match self.0.operators.get(node_id) {
-            Some(metrics) => Arc::clone(metrics),
+            Some(metrics) => Some(Arc::clone(metrics)),
             None if self.0.strict_ids => return Err(unregistered_id("node", node_id)),
-            None => Arc::default(),
+            None => None,
         };
         Ok(OperatorMetricsHandle {
             node_id: node_id.into(),
@@ -1390,7 +1408,11 @@ mod tests {
         assert_eq!(snapshot.nodes["node"].input_batches, 1);
         assert_eq!(snapshot.nodes["node"].input_rows, 2);
         assert_eq!(snapshot.nodes["node"].fully_fanned_out_bytes, 16);
-        node.metrics.lock().input_batches = u64::MAX;
+        node.metrics
+            .as_ref()
+            .expect("recorded node metrics")
+            .lock()
+            .input_batches = u64::MAX;
         let error = node.record_input(EnvelopeCost::new(1, 1, 1)).unwrap_err();
         assert!(matches!(
             error,

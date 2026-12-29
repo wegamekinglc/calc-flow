@@ -230,7 +230,11 @@ impl JobCore {
             .try_with(|probe| probe.available)
             .unwrap_or_else(|_| gather_work.parallelism());
         #[cfg(not(test))]
-        let morsel_workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let morsel_workers = {
+            let hw = std::thread::available_parallelism().map_or(1, usize::from);
+            tokio::runtime::Handle::try_current()
+                .map_or(hw, |handle| hw.min(handle.metrics().num_workers().max(1)))
+        };
         let morsels = JobMorselOwner::new(
             job_id,
             morsel_workers,
@@ -4567,8 +4571,13 @@ async fn prepare_inline_nodes(
 ) -> Result<BTreeMap<String, super::SharedInlinePipeline>, EntryFailure> {
     let mut prepared = Vec::with_capacity(nodes.len());
     let mut reservations = Vec::with_capacity(nodes.len());
-    for node in nodes {
+    for (node_index, node) in nodes.into_iter().enumerate() {
         let mut inputs = prepare_operator_task(node, registration)?;
+        for senders in inputs.outputs.values() {
+            for sender in senders {
+                sender.set_session_producer(node_index);
+            }
+        }
         let reservation = registration
             .supervisor
             .reserve_logical(format!("operator:{}", inputs.node_id));

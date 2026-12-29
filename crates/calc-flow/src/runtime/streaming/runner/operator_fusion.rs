@@ -1016,8 +1016,8 @@ mod tests {
                 .send(message)
                 .await
                 .unwrap();
-            if let Some(pipeline) = self.runtime.inline_pipelines.values().next() {
-                pipeline.lock().await.drain().await.unwrap();
+            if let Some(pipeline) = self.runtime.inline_pipelines.values_mut().next() {
+                pipeline.drain().await.unwrap();
             }
         }
         async fn receive(&mut self) -> crate::StreamMessage {
@@ -1142,7 +1142,11 @@ mod tests {
             .1
             .pop()
             .unwrap();
-        let pipeline = harness.runtime.inline_pipelines.values().next().cloned();
+        let mut pipeline = harness
+            .runtime
+            .inline_pipelines
+            .pop_first()
+            .map(|(_, pipeline)| pipeline);
         let producer = tokio::spawn(async move {
             for sequence in 0..8 {
                 let start = i64::try_from(sequence * 2 + 1).unwrap();
@@ -1153,19 +1157,19 @@ mod tests {
                         sequence,
                     )))
                     .await?;
-                if let Some(pipeline) = &pipeline {
-                    pipeline.lock().await.drain().await?;
+                if let Some(pipeline) = pipeline.as_deref_mut() {
+                    pipeline.drain().await?;
                 }
                 source
                     .send(StreamMessage::watermark(EventTime::from_micros(start + 1)))
                     .await?;
-                if let Some(pipeline) = &pipeline {
-                    pipeline.lock().await.drain().await?;
+                if let Some(pipeline) = pipeline.as_deref_mut() {
+                    pipeline.drain().await?;
                 }
             }
             source.send(StreamMessage::end_of_input()).await?;
-            if let Some(pipeline) = &pipeline {
-                pipeline.lock().await.drain().await?;
+            if let Some(pipeline) = pipeline.as_deref_mut() {
+                pipeline.drain().await?;
             }
             crate::Result::Ok(())
         });

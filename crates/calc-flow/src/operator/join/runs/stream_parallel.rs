@@ -8,14 +8,17 @@
 
 use std::{collections::BTreeMap, mem::size_of, ops::Range, sync::Arc};
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::{
+    array::{BooleanArray, BooleanBufferBuilder},
+    datatypes::SchemaRef,
+};
 use futures::future::try_join_all;
 
 use super::{
     Batch, BatchMetadata, Bucket, BucketLookup, GroupId, HotProjection, Incoming, InputMatches,
     JoinSide, JoinTimeBounds, LocatorEntry, Prepared, Probe, ProbeCursors, Run, RunId,
     RunOutputContext, RunPayloads, RunState, Side, StreamJoinType, finite_parallel,
-    merge_one_bucket, next_output_sequence, opposite, pack_output_envelopes, run_error,
+    merge_one_bucket, next_output_sequence, opposite, pack_output_envelopes, run_error, witnesses,
 };
 use crate::{
     CalcFlowError, EdgeBudget, Result, StreamCollector, StreamOperatorContext,
@@ -306,6 +309,219 @@ pub(super) async fn prepare_inner_stream_parallel(
     }
     let results = try_join_all(futures).await?;
     finite_parallel::collect_prepared_inner(state, results, matches, next_run, next_row_id)
+}
+
+fn probe_left_semi_checked(
+    opposite_side: &Side,
+    incoming: &Incoming,
+    bounds: JoinTimeBounds,
+    lease: &MorselLease,
+) -> Result<Probe> {
+    lease.check()?;
+    if opposite_side.buckets.is_empty() {
+        return Ok(Probe::default());
+    }
+    let mut probe = Probe::default();
+    let buckets = BucketLookup::new(&opposite_side.buckets, incoming.len());
+    let mut cursors = ProbeCursors::default();
+    for row in 0..incoming.len() {
+        if row.is_multiple_of(256) {
+            lease.check()?;
+        }
+        let group = incoming.groups[row];
+        if let Some(bucket) = buckets.get(group) {
+            let range = super::super::native_lookup::time_range(bounds, true, incoming.times[row]);
+            let found = cursors.window(group, incoming.len(), bucket, range);
+            if found.matches() != 0 {
+                let window = found.range();
+                probe.push(row, window.start..window.start + 1)?;
+            }
+        }
+    }
+    Ok(probe)
+}
+
+fn run_left_semi_morsel(
+    work: ProbeBuildWork,
+    lease: &MorselLease,
+) -> Result<Vec<(Prepared, Option<Arc<Run>>)>> {
+    let mut out = Vec::with_capacity(work.items.len());
+    for (run_id, mut incoming) in work.items {
+        let probe = probe_left_semi_checked(&work.opposite, &incoming, work.bounds, lease)?;
+        witnesses::retain_unwitnessed(&mut incoming, &probe);
+        lease.check()?;
+        let run = Run::new(RunId(run_id), &incoming)?;
+        out.push((
+            Prepared {
+                incoming_is_left: true,
+                incoming,
+                probe,
+            },
+            run,
+        ));
+    }
+    Ok(out)
+}
+
+pub(super) async fn prepare_left_semi_stream_parallel(
+    state: &mut RunState,
+    incoming: Vec<Incoming>,
+    matches: &mut InputMatches,
+    lanes: usize,
+    context: &StreamOperatorContext<'_>,
+) -> Result<finite_parallel::PreparedMorsels> {
+    let first_run = state.next_run;
+    let (next_run, next_row_id) = finite_parallel::validate_incoming_frontiers(
+        &incoming,
+        state.next_row_id(JoinSide::Left),
+        first_run,
+    )?;
+    let chunks = finite_parallel::split_into_lanes(
+        finite_parallel::assign_run_ids(incoming, first_run),
+        lanes,
+    );
+    let opposite_side = Arc::clone(&state.sides[JoinSide::Right.index()]);
+    let bounds = state.bounds;
+    let runner = ManagedMorselRunner::new(context.job(), Some(chunks.len()))?;
+    let op_id = context.operator_id();
+    let task_id = context.task_id();
+    let mut futures = Vec::with_capacity(chunks.len());
+    for items in chunks {
+        let rows: usize = items.iter().map(|(_, m)| m.len()).sum();
+        let work = ProbeBuildWork {
+            opposite: Arc::clone(&opposite_side),
+            bounds,
+            incoming_is_left: true,
+            items,
+        };
+        let morsel = ManagedMorsel::new(work, probe_cost(rows), run_left_semi_morsel);
+        futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
+    }
+    let results = try_join_all(futures).await?;
+    finite_parallel::collect_prepared_inner(state, results, matches, next_run, next_row_id)
+}
+
+struct LeftAntiWork {
+    opposite: Arc<Side>,
+    bounds: JoinTimeBounds,
+    max_matches: u64,
+    items: Vec<(u64, Incoming)>,
+}
+
+type LeftAntiChunkResult = (Vec<(Prepared, Option<Arc<Run>>)>, Vec<u64>);
+
+fn probe_left_anti_checked(
+    opposite_side: &Side,
+    incoming: &Incoming,
+    bounds: JoinTimeBounds,
+    max_matches: u64,
+    absent_ids: &mut Vec<u64>,
+    lease: &MorselLease,
+) -> Result<BooleanArray> {
+    let mut retained = BooleanBufferBuilder::new(incoming.len());
+    let mut cursors = ProbeCursors::default();
+    let buckets = BucketLookup::new(&opposite_side.buckets, incoming.len());
+    for row in 0..incoming.len() {
+        if row.is_multiple_of(256) {
+            lease.check()?;
+        }
+        let group = incoming.groups[row];
+        let absent = buckets.get(group).is_none_or(|bucket| {
+            let range = super::super::native_lookup::time_range(bounds, true, incoming.times[row]);
+            cursors
+                .window(group, incoming.len(), bucket, range)
+                .matches()
+                == 0
+        });
+        let pending = incoming.retained(row);
+        if !absent {
+            retained.append(false);
+            continue;
+        }
+        retained.append(pending);
+        if !pending {
+            absent_ids.push(incoming.row_ids[row]);
+            if absent_ids.len() as u64 > max_matches {
+                break;
+            }
+        }
+    }
+    Ok(BooleanArray::new(retained.finish(), None))
+}
+
+fn run_left_anti_morsel(work: LeftAntiWork, lease: &MorselLease) -> Result<LeftAntiChunkResult> {
+    let mut out = Vec::with_capacity(work.items.len());
+    let mut absent_ids = Vec::new();
+    for (run_id, mut incoming) in work.items {
+        incoming.retain = probe_left_anti_checked(
+            &work.opposite,
+            &incoming,
+            work.bounds,
+            work.max_matches,
+            &mut absent_ids,
+            lease,
+        )?;
+        lease.check()?;
+        let run = Run::new(RunId(run_id), &incoming)?;
+        out.push((
+            Prepared {
+                incoming_is_left: true,
+                incoming,
+                probe: Probe::default(),
+            },
+            run,
+        ));
+    }
+    Ok((out, absent_ids))
+}
+
+pub(super) async fn prepare_left_anti_stream_parallel(
+    state: &mut RunState,
+    incoming: Vec<Incoming>,
+    matches: &mut InputMatches,
+    lanes: usize,
+    context: &StreamOperatorContext<'_>,
+) -> Result<finite_parallel::PreparedMorsels> {
+    let first_run = state.next_run;
+    let (next_run, next_row_id) = finite_parallel::validate_incoming_frontiers(
+        &incoming,
+        state.next_row_id(JoinSide::Left),
+        first_run,
+    )?;
+    let chunks = finite_parallel::split_into_lanes(
+        finite_parallel::assign_run_ids(incoming, first_run),
+        lanes,
+    );
+    let opposite_side = Arc::clone(&state.sides[JoinSide::Right.index()]);
+    let bounds = state.bounds;
+    let max_matches = state.limits.max_matches_per_input_batch();
+    let runner = ManagedMorselRunner::new(context.job(), Some(chunks.len()))?;
+    let op_id = context.operator_id();
+    let task_id = context.task_id();
+    let mut futures = Vec::with_capacity(chunks.len());
+    for items in chunks {
+        let rows: usize = items.iter().map(|(_, m)| m.len()).sum();
+        let work = LeftAntiWork {
+            opposite: Arc::clone(&opposite_side),
+            bounds,
+            max_matches,
+            items,
+        };
+        let morsel = ManagedMorsel::new(work, probe_cost(rows), run_left_anti_morsel);
+        futures.push(runner.execute(op_id, task_id, morsel, map_morsel_error));
+    }
+    let chunk_results = try_join_all(futures).await?;
+    let mut prepared_chunks = Vec::with_capacity(chunk_results.len());
+    for (items, chunk_absent) in chunk_results {
+        matches.count = matches
+            .count
+            .checked_add(chunk_absent.len())
+            .ok_or_else(|| run_error("unmatched count overflowed"))?;
+        state.check_match_limit(matches.count)?;
+        matches.absent_ids.extend(chunk_absent);
+        prepared_chunks.push(items);
+    }
+    finite_parallel::collect_prepared_inner(state, prepared_chunks, matches, next_run, next_row_id)
 }
 
 struct BucketMergeWork {

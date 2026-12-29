@@ -208,9 +208,13 @@ impl StreamJobContext {
         #[cfg(test)]
         let available = self.gather.parallelism();
         #[cfg(not(test))]
-        let available = *self
-            .available_parallelism
-            .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+        let available = {
+            let hw = *self
+                .available_parallelism
+                .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+            tokio::runtime::Handle::try_current()
+                .map_or(hw, |handle| hw.min(handle.metrics().num_workers().max(1)))
+        };
         self.morsels
             .get()
             .map_or(available, |owner| owner.parallelism(available))

@@ -448,6 +448,10 @@ impl NumericLane {
         (self.values.len() / self.width - 1) * self.pages.len()
     }
 
+    pub(crate) const fn entity_count(&self) -> usize {
+        self.pages.len()
+    }
+
     pub(crate) fn single_numeric_window(&self) -> bool {
         self.windows.as_ref() == [self.max_window]
     }
@@ -1015,16 +1019,24 @@ impl NumericLane {
     }
 }
 
-fn numeric_stride(width: usize, rows: usize, lanes: usize) -> Result<usize> {
-    if lanes < 2
-        || width < lanes
-        || !width.is_multiple_of(lanes)
-        || rows <= width
-        || !rows.is_multiple_of(width)
-    {
+fn numeric_lane_ranges(
+    width: usize,
+    rows: usize,
+    lanes: usize,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    if lanes < 2 || width < lanes || rows <= width || !rows.is_multiple_of(width) {
         return Err(internal("invalid rolling numeric cycle"));
     }
-    Ok(width / lanes)
+    let base = width / lanes;
+    let rem = width % lanes;
+    let mut start = 0;
+    let mut ranges = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        let count = base + usize::from(lane < rem);
+        ranges.push(start..start + count);
+        start += count;
+    }
+    Ok(ranges)
 }
 
 fn finish_single_serial_tail(
@@ -1606,7 +1618,7 @@ impl StateTable {
         mut emit: impl FnMut(&[NumericAccumulator]) -> Result<()>,
     ) -> Result<Vec<NumericLane>> {
         let width = order.len();
-        let stride = numeric_stride(width, values.len(), lanes)?;
+        let ranges = numeric_lane_ranges(width, values.len(), lanes)?;
         if !Self::full_tick_order_is_valid(order) || !self.full_tick_entities_are_valid(order) {
             return Err(internal("invalid rolling numeric cycle"));
         }
@@ -1627,11 +1639,11 @@ impl StateTable {
             .get_mut(&KeyGroupId(0))
             .expect("validated partition")
             .rings[0];
-        let requests = order
-            .chunks_exact(stride)
-            .enumerate()
-            .map(|(lane, chunk)| {
-                let local = chunk
+        let requests = ranges
+            .into_iter()
+            .map(|range| {
+                let start = range.start;
+                let local = order[range]
                     .iter()
                     .map(|entity| {
                         let row = entity.row as usize;
@@ -1645,7 +1657,7 @@ impl StateTable {
                     max_window,
                     windows: Arc::clone(&windows),
                     values: values.clone(),
-                    start: lane * stride,
+                    start,
                     width,
                     nan_as_value,
                 }
