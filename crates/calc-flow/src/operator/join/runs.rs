@@ -955,7 +955,7 @@ impl SideUpdate {
             expiration_entries.sort_unstable_by_key(|entry| entry.identity());
         }
         let grouped_vec: Vec<_> = grouped.collect();
-        let stream_lanes = stream_parallel::stream_lanes(context, grouped_vec.len(), added_rows);
+        let stream_lanes = stream_parallel::merge_lanes(context, &grouped_vec, added_rows);
         let buckets = if stream_lanes >= 2 {
             stream_parallel::merge_buckets_stream_parallel(side, grouped_vec, stream_lanes, context)
                 .await?
@@ -1989,9 +1989,8 @@ impl RunState {
         context: &crate::StreamOperatorContext<'_>,
         matches: &mut InputMatches,
     ) -> Result<finite_parallel::PreparedMorsels> {
-        let total_rows: usize = incoming.iter().map(Incoming::len).sum();
         let lanes = if output.join_type == StreamJoinType::Inner {
-            stream_parallel::stream_lanes(context, incoming.len(), total_rows)
+            stream_parallel::probe_lanes(context, &incoming)
         } else {
             1
         };
@@ -2218,8 +2217,7 @@ impl RunState {
         pack: bool,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<(Vec<Vec<Batch>>, u64)> {
-        let total_matched: usize = prepared.iter().map(|p| p.probe.len()).sum();
-        let stream_lanes = stream_parallel::stream_lanes(context, prepared.len(), total_matched);
+        let stream_lanes = stream_parallel::materialize_lanes(context, &prepared);
         if stream_lanes >= 2 {
             return stream_parallel::materialize_outputs_stream_parallel(
                 self,
