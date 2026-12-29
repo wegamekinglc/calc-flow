@@ -7,7 +7,10 @@ use std::{
 
 use datafusion::{
     arrow::record_batch::RecordBatch,
-    common::{DataFusionError, cast::as_boolean_array},
+    common::{
+        DataFusionError,
+        cast::{as_boolean_array, as_uint64_array},
+    },
     physical_expr::expressions::Column,
 };
 use futures::future::try_join_all;
@@ -118,7 +121,7 @@ impl<'a> FilterWorkers<'a> {
             tokio::runtime::Handle::try_current().map_or(1, |h| h.metrics().num_workers());
         let lanes = owner.parallelism(workers).min(workers).min(MAX_LANES);
         let charge = cost(MIN_BLOCK_ROWS);
-        if lanes < 2 || !owner.admits(charge.rows, charge.scratch_bytes + charge.output_bytes) {
+        if lanes == 0 || !owner.admits(charge.rows, charge.scratch_bytes + charge.output_bytes) {
             return None;
         }
         Some(Self { owner, task, lanes })
@@ -166,12 +169,51 @@ impl CompiledExpression {
         let Some(filter) = self.simple_filter() else {
             return Ok(None);
         };
+        if workers.lanes == 1 && !matches!(filter.predicate, Predicate::MaskedEq { .. }) {
+            return Ok(None);
+        }
         let Some(projected) = filter.project(record, node_id)? else {
             return Ok(None);
         };
+        if workers.lanes == 1 {
+            return self.try_serial_filter(input, node_id, job, &filter, &projected);
+        }
         self.run_parallel_filter(input, node_id, job, workers, filter, projected)
             .await
             .map(Some)
+    }
+
+    fn try_serial_filter(
+        &self,
+        input: &Batch,
+        node_id: &str,
+        job: &StreamJobContext,
+        filter: &SimpleFilter<'_>,
+        projected: &RecordBatch,
+    ) -> Result<Option<Batch>> {
+        let Some(block_rows) = serial_block_rows(filter.predicate, projected) else {
+            return Ok(None);
+        };
+        let mut state = self.state();
+        let mut output = Output::default();
+        let (active, active_tail) = state.steps[usize::from(filter.columns.is_some())..]
+            .split_first_mut()
+            .expect("the filter has a matching coalescer");
+        for start in (0..projected.num_rows()).step_by(block_rows) {
+            job.check_cancelled()?;
+            let part = projected.slice(start, block_rows.min(projected.num_rows() - start));
+            let record = select_block(filter.predicate, &part, None)
+                .map_err(|error| datafusion_error(Some(node_id), error))?;
+            push_filtered(
+                active,
+                filter.tail,
+                active_tail,
+                record,
+                &mut output,
+                (node_id, job),
+            )?;
+        }
+        finish(self, &mut state, input, output, node_id, job).map(Some)
     }
 
     async fn run_parallel_filter(
@@ -243,6 +285,22 @@ impl CompiledExpression {
     }
 }
 
+// Aim for 64 KiB per output column so large, regularly filtered records
+// can reuse heap pages without allocating job-wide scratch or starting workers.
+fn serial_block_rows(predicate: &Predicate, record: &RecordBatch) -> Option<usize> {
+    let Predicate::MaskedEq {
+        index,
+        mask,
+        expected,
+    } = predicate
+    else {
+        return None;
+    };
+    let values = as_uint64_array(record.column(*index)).ok()?.values();
+    let (_, stride) = selection::sample_stride(values, *mask, *expected)?;
+    Some((8192 * stride).min(MAX_BLOCK_ROWS))
+}
+
 // A full first bitmap word can mean the entire record passes. Let the
 // serial kernel check every row and share the input buffers in that case.
 fn matches_prefix(predicate: &Predicate, record: &RecordBatch, name: &str) -> Result<bool> {
@@ -254,7 +312,7 @@ fn matches_prefix(predicate: &Predicate, record: &RecordBatch, name: &str) -> Re
         expected,
     } = predicate
     {
-        let column = datafusion::common::cast::as_uint64_array(record.column(*index))
+        let column = as_uint64_array(record.column(*index))
             .map_err(|error| datafusion_error(Some(name), error))?;
         return Ok(column.values()[..WORD]
             .iter()
@@ -278,7 +336,7 @@ fn prepare_output(
             mask,
             expected,
         } = predicate
-        && let Ok(column) = datafusion::common::cast::as_uint64_array(record.column(*index))
+        && let Ok(column) = as_uint64_array(record.column(*index))
     {
         selection::prepare_strided_buffers(buffers, column.values(), *mask, *expected, block_rows);
     }
@@ -329,8 +387,7 @@ impl Part {
             before(self.index);
         }
         lease.check()?;
-        let result = self
-            .select()
+        let result = select_block(&self.predicate, &self.batch, self.buffers.as_ref())
             .map_err(|error| datafusion_error(Some(&self.name), error))?;
         lease.check()?;
         #[cfg(test)]
@@ -339,20 +396,24 @@ impl Part {
         }
         Ok(result)
     }
+}
 
-    // Even a completely selected block must not pin a large parent record.
-    fn select(&self) -> datafusion::common::Result<RecordBatch> {
-        let mode = selection::PairOutput::Block(self.buffers.as_ref());
-        if let Some(output) = self.predicate.try_masked_pair(&self.batch, mode)? {
-            return Ok(output);
-        }
-        let mask = self.predicate.evaluate(&self.batch)?;
-        Ok(selection::filter_pair(
-            &self.batch,
-            as_boolean_array(&mask)?,
-            mode,
-        )?)
+// Even a completely selected block must not pin a large parent record.
+fn select_block(
+    predicate: &Predicate,
+    batch: &RecordBatch,
+    buffers: Option<&FilterBuffers>,
+) -> datafusion::common::Result<RecordBatch> {
+    let mode = selection::PairOutput::Block(buffers);
+    if let Some(output) = predicate.try_masked_pair(batch, mode)? {
+        return Ok(output);
     }
+    let mask = predicate.evaluate(batch)?;
+    Ok(selection::filter_pair(
+        batch,
+        as_boolean_array(&mask)?,
+        mode,
+    )?)
 }
 
 #[test]

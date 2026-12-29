@@ -75,9 +75,19 @@ impl MaterializeView {
     }
 }
 
-pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+fn stream_workers(context: &StreamOperatorContext<'_>) -> usize {
     let job = context.job();
-    job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
+    if job.morsel_owner().is_none() {
+        return 1;
+    }
+    // The shared pool is sized for the host, even on a single-worker runtime.
+    let workers =
+        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
+    workers.min(job.morsel_worker_count()).min(MAX_STREAM_LANES)
+}
+
+pub(in crate::operator::join) fn has_stream_pool(context: &StreamOperatorContext<'_>) -> bool {
+    stream_workers(context) >= 2
 }
 
 pub(super) fn stream_lanes(
@@ -85,15 +95,10 @@ pub(super) fn stream_lanes(
     items: usize,
     total_rows: usize,
 ) -> usize {
-    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS || !has_stream_pool(context) {
+    if items < 2 || total_rows < finite_parallel::MIN_PARALLEL_ROWS {
         return 1;
     }
-    let lanes = context
-        .job()
-        .morsel_worker_count()
-        .min(MAX_STREAM_LANES)
-        .min(items);
-    if lanes >= 2 { lanes } else { 1 }
+    stream_workers(context).min(items)
 }
 
 fn map_morsel_error(error: CalcFlowError) -> CalcFlowError {

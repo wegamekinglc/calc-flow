@@ -140,9 +140,18 @@ fn extend_strided(output: &mut Vec<u64>, values: &[u64], stride: usize) {
     }
 }
 
-// Sample the ends to reserve capacity on the submitting thread. Blocks
-// start at word boundaries. Workers still count every hit and take only
-// an exact match, even if the interior has a different pattern.
+// The sampled start and stride are only layout hints. Each block still
+// checks every row, including when the interior has a different pattern.
+pub(super) fn sample_stride(values: &[u64], mask: u64, expected: u64) -> Option<(usize, usize)> {
+    let (words, tail) = values.as_chunks::<64>();
+    let first_word = words.first()?;
+    let first = pack_word(first_word, mask, expected);
+    let last = pack_word(tail, mask, expected);
+    let stride = selection_stride(first, last, tail.len())?;
+    same_masked_values(first_word, words.last()?, mask)
+        .then_some((first.trailing_zeros() as usize, stride))
+}
+
 pub(super) fn prepare_strided_buffers(
     buffers: &FilterBuffers,
     values: &[u64],
@@ -150,16 +159,9 @@ pub(super) fn prepare_strided_buffers(
     expected: u64,
     block_rows: usize,
 ) {
-    let (words, tail) = values.as_chunks::<64>();
-    let first = pack_word(&words[0], mask, expected);
-    let last = pack_word(tail, mask, expected);
-    let Some(stride) = selection_stride(first, last, tail.len()) else {
+    let Some((start, stride)) = sample_stride(values, mask, expected) else {
         return;
     };
-    if !same_masked_values(&words[0], &words[words.len() - 1], mask) {
-        return;
-    }
-    let start = first.trailing_zeros() as usize;
     buffers.prepare_pairs(
         values
             .chunks(block_rows)

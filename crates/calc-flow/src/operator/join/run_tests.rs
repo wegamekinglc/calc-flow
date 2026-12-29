@@ -1866,7 +1866,8 @@ fn fixed_fanout_plan_does_not_allocate_per_output_chunk() {
 fn fixed_fanout_delivery_only_prepares_one_wave_before_refusal_or_cancellation() {
     use crate::runtime::streaming::morsel_pool::JobMorselOwner;
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .build()
         .unwrap();
     let owner = JobMorselOwner::new(1, 2, Arc::default());
@@ -1912,12 +1913,21 @@ fn fixed_fanout_delivery_only_prepares_one_wave_before_refusal_or_cancellation()
     runtime.block_on(owner.close_and_drain()).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fixed_fanout_parallel_waves_keep_sequences_across_pieces() {
+    check_fanout_delivery(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_single_worker_fanout_keeps_sequences_without_starting_pool() {
+    check_fanout_delivery(0).await;
+}
+
+async fn check_fanout_delivery(expected_workers: usize) {
     use crate::runtime::streaming::morsel_pool::JobMorselOwner;
 
-    let owner = JobMorselOwner::new(1, 2, Arc::default());
-    owner.set_worker_limit_for_test(2);
+    let owner = JobMorselOwner::new(1, 4, Arc::default());
+    owner.set_worker_limit_for_test(4);
     let job = crate::StreamJobContext::new(
         1,
         "join",
@@ -1975,7 +1985,7 @@ async fn fixed_fanout_parallel_waves_keep_sequences_across_pieces() {
                 .eq((0..65_536).map(|i| 100 + i / 256))
         );
     }
-    assert!(owner.started_workers() >= 2);
+    assert_eq!(owner.started_workers(), expected_workers);
     owner.close_and_drain().await.unwrap();
 }
 
