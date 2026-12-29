@@ -9,6 +9,20 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-29 — Prepare `calc-flow` and the portable `calc-flow-python`
+  distribution for version `2026.12.29`. Repeated Python `compute` and
+  `collect` calls can reuse compiled plans while keeping input data and
+  rolling state separate for each call. The Rust runtime shares arithmetic
+  across eligible batch outputs and runs more rolling calculations and
+  joins in parallel. Managed SQL streams can distribute grouped integer
+  `SUM` updates across workers for large batches.
+
+- 2026-12-29 — Fix a naming conflict that could cause Python projections
+  and filters to read a temporary value in place of an input column such
+  as `__cf_cse_0`. If this changes the compiled plan fingerprint, follow
+  the [session upgrade guide](docs/table-engine/streaming-guide.md#upgrade-python-sessions-with-shared-expressions)
+  to replay the input in a new checkpoint directory.
+
 - 2026-12-28 — Preserve integer arithmetic and Arrow dictionary nulls in
   native projections and counts. Fix changelog group projection checks and
   finite extreme values in cross-section means and winsorization. Account
