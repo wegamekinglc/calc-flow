@@ -215,6 +215,42 @@ async fn test_band_gathers_ordered_fanout_from_multiple_runs_into_owned_columns(
 }
 
 #[tokio::test]
+async fn test_band_double_nan_late_in_a_window_replays_the_whole_gather() {
+    let left_nan = f64::from_bits(std::hint::black_box(0x7ff8_0000_0000_0042));
+    let right_nan = f64::from_bits(std::hint::black_box(0x7ff8_0000_0000_0a11));
+    let left = [2.0, left_nan];
+    let right = [3.0, right_nan];
+    let expected = HotProjection::products(
+        &Float64Array::from(vec![left[0], left[1], left[0], left[1]]),
+        &Float64Array::from(vec![right[0], right[0], right[1], right[1]]),
+    );
+    let mut operator = band_operator(true);
+    let job = job();
+    let context = hot_progress_context(&job, -1, EdgeBudget::new(4, 96).unwrap());
+    let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+    for (port, prices) in [("left", left), ("right", right)] {
+        let mut columns = band_history(prices).columns().to_vec();
+        columns[0] = Arc::new(TimestampMicrosecondArray::from(vec![0, 0]).with_timezone("UTC"));
+        let record = RecordBatch::try_new(quote_schema(), columns).unwrap();
+        operator
+            .process_data(port, input(record), &context, &mut collector)
+            .await
+            .unwrap();
+    }
+    let messages = collector.drain("output");
+    assert_eq!(messages.len(), 1);
+    let batch = messages[0].as_data().unwrap();
+    let record = &batch.table_payload().unwrap().batches()[0];
+    let actual = record.column(2).as_primitive::<Float64Type>();
+    assert!(
+        actual
+            .iter()
+            .map(|v| v.map(f64::to_bits))
+            .eq(expected.iter().map(|v| v.map(f64::to_bits)))
+    );
+}
+
+#[tokio::test]
 async fn test_queue_admission_reuses_measured_join_envelopes() {
     let job = job();
     let context = hot_progress_context(&job, -1, EdgeBudget::new(1, 1024).unwrap());

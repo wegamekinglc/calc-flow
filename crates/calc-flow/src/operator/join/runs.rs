@@ -785,10 +785,8 @@ fn merge_one_bucket(
     {
         entries.sort_unstable_by_key(|entry| entry.identity());
     }
-    let merged = side.buckets.get(&group).map_or_else(
-        || merge(&[], &entries),
-        |bucket| merge(bucket.active(), &entries),
-    );
+    let previous = side.buckets.get(&group).map_or(&[][..], Bucket::active);
+    let merged = merge(previous, entries);
     (
         group,
         Bucket {
@@ -1159,8 +1157,8 @@ impl Probe {
             .checked_add(window.len())
             .ok_or_else(|| run_error("match count overflowed"))?;
         let position = u16::try_from(position).expect("input position fits a Join morsel");
-        if window.len() == 1
-            && let Some(span) = self.spans.last_mut()
+        // Each position resolves the same relative window in its own key bucket.
+        if let Some(span) = self.spans.last_mut()
             && span.positions.end == position
             && span.window == window
         {
@@ -1435,8 +1433,39 @@ struct EvictionPlan {
 impl EvictionPlan {
     fn new(side: &Side, cut: usize) -> Result<Self> {
         let mut plan = Self::empty(cut);
-        plan.count(side.expiring(cut).iter().rev());
+        let live = side.live_expiration();
+        let keep = live.len() - cut;
+        if keep + side.runs.len() + side.buckets.len() < cut {
+            // For a large watermark advance, subtract the surviving prefix of
+            // the newest-first index from each owner's current live count.
+            plan.run_cuts = side
+                .runs
+                .iter()
+                .map(|(&id, live)| (id, live.run.len() - live.head))
+                .collect();
+            plan.group_cuts = side
+                .buckets
+                .iter()
+                .map(|(&group, bucket)| (group, bucket.active().len()))
+                .collect();
+            for entry in &live[..keep] {
+                Self::keep_one(plan.run_cuts.get_mut(&entry.locator.run))?;
+                Self::keep_one(plan.group_cuts.get_mut(&entry.group))?;
+            }
+            plan.run_cuts.retain(|_, count| *count != 0);
+            plan.group_cuts.retain(|_, count| *count != 0);
+        } else {
+            plan.count(side.expiring(cut).iter().rev());
+        }
         plan.finish(side, &mut || Ok(()))
+    }
+
+    fn keep_one(count: Option<&mut usize>) -> Result<()> {
+        let count = count.ok_or_else(|| run_error("expiration references a missing owner"))?;
+        *count = count
+            .checked_sub(1)
+            .ok_or_else(|| run_error("expiration exceeds live rows"))?;
+        Ok(())
     }
 
     fn empty(cut: usize) -> Self {
@@ -3090,9 +3119,13 @@ fn merge_expiration(
     merged
 }
 
-fn merge(left: &[LocatorEntry], right: &[LocatorEntry]) -> Vec<LocatorEntry> {
+fn merge(left: &[LocatorEntry], right: Vec<LocatorEntry>) -> Vec<LocatorEntry> {
     #[cfg(test)]
     MERGE_VISITS.with(|count| count.set(count.get() + left.len() + right.len()));
+    if left.is_empty() {
+        // Reuse the sorted incoming bucket while keeping its exact capacity charge.
+        return right.into_boxed_slice().into_vec();
+    }
     let Some((first, mut newer)) = right.split_first() else {
         return left.to_vec();
     };
@@ -3326,6 +3359,27 @@ fn test_probe_clips_sparse_fanout_and_singleton_runs_at_output_boundaries() {
 
 #[cfg(test)]
 #[test]
+fn test_probe_compacts_equal_fanout_windows_and_clips_partial_groups() {
+    let mut probe = Probe::default();
+    let mut expected = Vec::new();
+    for (position, window) in [(0, 1..4), (1, 1..4), (2, 1..4), (3, 2..5), (5, 2..5)] {
+        probe.push(position, window.clone()).unwrap();
+        expected.extend(window.map(|entry| (position, entry)));
+    }
+    for start in 0..=expected.len() {
+        for end in start..=expected.len() {
+            let actual = probe
+                .windows(start..end)
+                .flat_map(|(position, window)| window.map(move |entry| (position, entry)))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected[start..end]);
+        }
+    }
+    assert_eq!(probe.spans.len(), 3);
+}
+
+#[cfg(test)]
+#[test]
 fn test_fanout_probe_compresses_uniform_windows() {
     use super::run_tests::fanout_input;
     let mut state = RunState::new(
@@ -3555,6 +3609,64 @@ fn test_run_charge_enforces_the_variable_payload_byte_limit() {
             ..
         })
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn test_eviction_cuts_match_chronological_counts_after_partial_expiry() {
+    use super::run_tests::{fanout_input, output_schema};
+    let mut state = RunState::new(
+        "eviction",
+        JoinStateLimits::new(128, 1_000_000, 128).unwrap(),
+        JoinTimeBounds::from_micros(0, 0).unwrap(),
+    )
+    .unwrap();
+    // Two interleaved runs, then an independent key and run that survive both cuts.
+    for (start, len, key) in [(0, 48, 0), (48, 48, 1), (96, 4, 2)] {
+        let mut input = fanout_input(len, 0, true);
+        input.groups.fill(GroupId::new(key).unwrap());
+        input.row_ids = (start..start + len as u64).collect();
+        input.next_row_id = start + len as u64;
+        input.times = (0..len)
+            .map(|i| {
+                EventTime::from_micros(if key == 2 {
+                    100
+                } else {
+                    i64::try_from(i).unwrap()
+                })
+            })
+            .collect();
+        state
+            .apply(
+                JoinSide::Left,
+                input,
+                &output_schema(),
+                Some(&[1, 3]),
+                2,
+                EdgeBudget::default(),
+            )
+            .unwrap();
+    }
+    state
+        .evict(JoinSide::Left, 0, EventTime::from_micros(3))
+        .unwrap();
+    let side = &state.sides[JoinSide::Left.index()];
+    for cut in [0, 1, 80, 90, 94] {
+        let mut reference = EvictionPlan::empty(cut);
+        reference.count(side.expiring(cut).iter().rev());
+        let reference = reference.finish(side, &mut || Ok(())).unwrap();
+        let plan = EvictionPlan::new(side, cut).unwrap();
+        assert_eq!(plan.run_cuts, reference.run_cuts);
+        assert_eq!(plan.group_cuts, reference.group_cuts);
+        assert_eq!(plan.bytes, reference.bytes);
+    }
+    state
+        .evict(JoinSide::Left, 0, EventTime::from_micros(48))
+        .unwrap();
+    let saved = state.snapshot();
+    let restored = RunState::restore(saved.clone()).unwrap();
+    assert_eq!(restored.rows(JoinSide::Left), 4);
+    assert_eq!(restored.snapshot().fingerprint(), saved.fingerprint());
 }
 
 #[cfg(test)]

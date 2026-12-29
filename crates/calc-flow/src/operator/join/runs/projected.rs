@@ -1,4 +1,4 @@
-use super::{BucketLookup, HotProjection, Prepared, RunId, RunPayloads};
+use super::{BucketLookup, HotProjection, LocatorEntry, Prepared, RunId, RunPayloads};
 use datafusion::arrow::{
     array::{Array, ArrayRef, AsArray, Float64Array, UInt64Array},
     datatypes::{Float64Type, UInt64Type},
@@ -51,20 +51,38 @@ impl ProjectedColumns {
         }
     }
 
-    fn push<const LEFT: bool>(&mut self, id: u64, other_id: u64, price: f64, other_price: f64) {
-        self.sequence.push(if LEFT { id } else { other_id });
-        if let Some(right_sequence) = &mut self.right_sequence {
-            right_sequence.push(if LEFT { other_id } else { id });
+    fn extend_run<const LEFT: bool>(
+        &mut self,
+        (id, price): (u64, f64),
+        retained: Operands<'_>,
+        entries: &[LocatorEntry],
+    ) -> Option<()> {
+        let rows = entries.iter().map(|entry| usize::from(entry.locator.row));
+        if price.is_nan() && rows.clone().any(|row| retained.price[row].is_nan()) {
+            return None;
+        }
+        let left = Some(&mut self.sequence);
+        let right = self.right_sequence.as_mut();
+        let (repeated, gathered) = if LEFT { (left, right) } else { (right, left) };
+        if let Some(sequence) = repeated {
+            sequence.extend(std::iter::repeat_n(id, entries.len()));
+        }
+        if let Some(sequence) = gathered {
+            let ids = retained.sequence?;
+            sequence.extend(rows.clone().map(|row| ids[row]));
         }
         #[expect(
             clippy::if_same_then_else,
             reason = "keep the logical operand order used by the general float product"
         )]
-        self.values.push(if LEFT {
-            price * other_price
-        } else {
-            other_price * price
-        });
+        self.values.extend(rows.map(|row| {
+            if LEFT {
+                price * retained.price[row]
+            } else {
+                retained.price[row] * price
+            }
+        }));
+        Some(())
     }
 
     fn into_columns(self) -> Vec<ArrayRef> {
@@ -143,20 +161,16 @@ impl Prepared {
                 .get(self.incoming.groups[position])
                 .expect("probed bucket");
             let entries = &bucket.active()[window];
-            for entry in entries {
-                let locator = entry.locator;
+            // Only adjacent locators can share a gather without reordering matches.
+            for chunk in entries.chunk_by(|a, b| a.locator.run == b.locator.run) {
                 let operands = read_retained(
                     &mut last,
                     retained,
-                    locator.run,
+                    chunk[0].locator.run,
                     retained_sequence,
                     retained_price,
                 )?;
-                let (other_id, other_price) = operands.at(usize::from(locator.row));
-                if price.is_nan() && other_price.is_nan() {
-                    return None;
-                }
-                columns.push::<LEFT>(id, other_id, price, other_price);
+                columns.extend_run::<LEFT>((id, price), operands, chunk)?;
             }
         }
         Some(columns.into_columns())
