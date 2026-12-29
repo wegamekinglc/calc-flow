@@ -9,6 +9,17 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-30 — Prepare `calc-flow` and the portable `calc-flow-python`
+  distribution for version `2026.12.30`. Streaming joins now respect both
+  runtime and job worker limits. Interval joins batch adjacent matches
+  and share large fixed-width writes across workers within the output
+  budget. On a single worker, large masked equality filters can process
+  matches in ordered blocks.
+
+- 2026-12-30 — Pin the Linux ARM64 build image for the portable Python
+  `cp39-abi3` wheel so the build can run Python 3.9 on the host during
+  cross-compilation.
+
 - 2026-12-29 — Prepare `calc-flow` and the portable `calc-flow-python`
   distribution for version `2026.12.29`. Repeated Python `compute` and
   `collect` calls can reuse compiled plans while keeping input data and
