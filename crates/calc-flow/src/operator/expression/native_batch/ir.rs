@@ -298,27 +298,46 @@ fn math_unary_is_heavy(op: FloatMathUnary) -> bool {
     )
 }
 
-pub(crate) fn float_has_heavy_op(expr: &FloatExpr) -> bool {
-    match expr {
+fn case_has_heavy_float_op(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+) -> bool {
+    branches.iter().any(|(_, v)| float_has_heavy_op(v)) || else_expr.is_some_and(float_has_heavy_op)
+}
+
+fn float_is_direct_heavy(expr: &FloatExpr) -> bool {
+    matches!(
+        expr,
         FloatExpr::Sqrt(_)
-        | FloatExpr::GuardedSqrt(_)
-        | FloatExpr::Ln(_)
-        | FloatExpr::Exp(_)
-        | FloatExpr::NormInv(_)
-        | FloatExpr::Power { .. } => true,
-        FloatExpr::MathUnary { op, arg } => math_unary_is_heavy(*op) || float_has_heavy_op(arg),
-        FloatExpr::Neg(e) | FloatExpr::Abs(e) => float_has_heavy_op(e),
+            | FloatExpr::GuardedSqrt(_)
+            | FloatExpr::Ln(_)
+            | FloatExpr::Exp(_)
+            | FloatExpr::NormInv(_)
+            | FloatExpr::Power { .. }
+    )
+}
+
+fn float_composite_has_heavy_op(expr: &FloatExpr) -> bool {
+    match expr {
         FloatExpr::Binary { left, right, .. } => {
             float_has_heavy_op(left) || float_has_heavy_op(right)
         }
         FloatExpr::Case {
             branches,
             else_expr,
-        } => {
-            branches.iter().any(|(_, v)| float_has_heavy_op(v))
-                || else_expr.as_deref().is_some_and(float_has_heavy_op)
-        }
+        } => case_has_heavy_float_op(branches, else_expr.as_deref()),
         FloatExpr::Coalesce(args) => args.iter().any(float_has_heavy_op),
         _ => false,
+    }
+}
+
+pub(crate) fn float_has_heavy_op(expr: &FloatExpr) -> bool {
+    if float_is_direct_heavy(expr) {
+        return true;
+    }
+    match expr {
+        FloatExpr::MathUnary { op, arg } => math_unary_is_heavy(*op) || float_has_heavy_op(arg),
+        FloatExpr::Neg(e) | FloatExpr::Abs(e) => float_has_heavy_op(e),
+        other => float_composite_has_heavy_op(other),
     }
 }

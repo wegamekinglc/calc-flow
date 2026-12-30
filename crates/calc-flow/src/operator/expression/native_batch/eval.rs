@@ -709,18 +709,12 @@ fn eval_f64_dynamic_cast_slice(
     }
 }
 
-fn eval_f64_dynamic_slice(
+fn eval_f64_dynamic_binary_slice(
     expr: &FloatExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        FloatExpr::NormInv(arg) => norminv::eval_norminv_slice(arg, batch, range),
-        FloatExpr::Case {
-            branches,
-            else_expr,
-        } => eval_f64_case_slice(branches, else_expr.as_deref(), batch, range),
-        FloatExpr::Coalesce(args) => eval_f64_coalesce_slice(args, batch, range),
         FloatExpr::Binary { op, left, right } => {
             let (mut lv, ln) = eval_f64_array_slice(left, batch, range)?;
             let (rv, rn) = eval_f64_array_slice(right, batch, range)?;
@@ -734,6 +728,22 @@ fn eval_f64_dynamic_slice(
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
         other => eval_f64_dynamic_cast_slice(other, batch, range),
+    }
+}
+
+fn eval_f64_dynamic_slice(
+    expr: &FloatExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        FloatExpr::NormInv(arg) => norminv::eval_norminv_slice(arg, batch, range),
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        } => eval_f64_case_slice(branches, else_expr.as_deref(), batch, range),
+        FloatExpr::Coalesce(args) => eval_f64_coalesce_slice(args, batch, range),
+        other => eval_f64_dynamic_binary_slice(other, batch, range),
     }
 }
 
@@ -834,24 +844,30 @@ fn apply_bin_i64_slice(
     apply_bin_i64_nonnull(op, dst, rhs)
 }
 
-fn apply_bin_i64_scalar(
+#[inline]
+fn try_apply_i64_rem_scalar(dst: &mut [i64], lit: i64) -> bool {
+    if lit > 0 && lit.unsigned_abs().is_power_of_two() {
+        for d in dst.iter_mut() {
+            *d = signed_rem_pow2(*d, lit);
+        }
+        return true;
+    }
+    if lit != 0 && lit != -1 {
+        for d in dst.iter_mut() {
+            *d %= lit;
+        }
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn apply_bin_i64_scalar_checked(
     op: IntArith,
     dst: &mut [i64],
     lit: i64,
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
-    if matches!(op, IntArith::Rem) && lit > 0 && lit.unsigned_abs().is_power_of_two() {
-        for d in dst.iter_mut() {
-            *d = signed_rem_pow2(*d, lit);
-        }
-        return Ok(());
-    }
-    if matches!(op, IntArith::Rem) && lit != 0 && lit != -1 {
-        for d in dst.iter_mut() {
-            *d %= lit;
-        }
-        return Ok(());
-    }
     if let Some(mask) = nulls {
         for (i, d) in dst.iter_mut().enumerate() {
             if mask.is_valid(i) {
@@ -867,6 +883,18 @@ fn apply_bin_i64_scalar(
         overflow |= ov;
     }
     if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
+fn apply_bin_i64_scalar(
+    op: IntArith,
+    dst: &mut [i64],
+    lit: i64,
+    nulls: Option<&NullBuffer>,
+) -> Result<(), EvalFallback> {
+    if matches!(op, IntArith::Rem) && try_apply_i64_rem_scalar(dst, lit) {
+        return Ok(());
+    }
+    apply_bin_i64_scalar_checked(op, dst, lit, nulls)
 }
 
 fn apply_unary_i64_nonnull(is_abs: bool, dst: &mut [i64]) -> Result<(), EvalFallback> {
@@ -931,36 +959,48 @@ fn apply_rhs_i64_vec(
     }
 }
 
+fn eval_i64_leaf_vec(
+    expr: &IntExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<Vec<i64>> {
+    match expr {
+        IntExpr::Col(idx) => Some(i64_col(batch, *idx).values()[range.clone()].to_vec()),
+        IntExpr::TimestampCol(idx, unit) => {
+            Some(timestamp_values(batch, *idx, *unit)[range.clone()].to_vec())
+        }
+        IntExpr::Date64Col(idx) => Some(date64_values(batch, *idx)[range.clone()].to_vec()),
+        IntExpr::CastInt32(idx) => Some(
+            i32_col(batch, *idx).values()[range.clone()]
+                .iter()
+                .map(|&v| i64::from(v))
+                .collect(),
+        ),
+        IntExpr::CastUInt32(idx) => Some(
+            u32_col(batch, *idx).values()[range.clone()]
+                .iter()
+                .map(|&v| i64::from(v))
+                .collect(),
+        ),
+        IntExpr::Lit(val) => Some(vec![*val; range.len()]),
+        IntExpr::Null => Some(vec![0_i64; range.len()]),
+        _ => None,
+    }
+}
+
 pub(super) fn eval_i64_vec(
     expr: &IntExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
     nulls: Option<&NullBuffer>,
 ) -> Result<Vec<i64>, EvalFallback> {
+    if let Some(leaf) = eval_i64_leaf_vec(expr, batch, range) {
+        return Ok(leaf);
+    }
     match expr {
-        IntExpr::Col(idx) => Ok(i64_col(batch, *idx).values()[range.clone()].to_vec()),
-        IntExpr::TimestampCol(idx, unit) => {
-            Ok(timestamp_values(batch, *idx, *unit)[range.clone()].to_vec())
-        }
-        IntExpr::Date64Col(idx) => Ok(date64_values(batch, *idx)[range.clone()].to_vec()),
-        IntExpr::CastInt32(idx) => Ok(i32_col(batch, *idx).values()[range.clone()]
-            .iter()
-            .map(|&v| i64::from(v))
-            .collect()),
-        IntExpr::CastUInt32(idx) => Ok(u32_col(batch, *idx).values()[range.clone()]
-            .iter()
-            .map(|&v| i64::from(v))
-            .collect()),
-        IntExpr::Lit(val) => Ok(vec![*val; range.len()]),
-        IntExpr::Null => Ok(vec![0_i64; range.len()]),
-        IntExpr::Neg(inner) => {
+        IntExpr::Neg(inner) | IntExpr::Abs(inner) => {
             let mut dst = eval_i64_vec(inner, batch, range, nulls)?;
-            apply_unary_i64(false, &mut dst, nulls)?;
-            Ok(dst)
-        }
-        IntExpr::Abs(inner) => {
-            let mut dst = eval_i64_vec(inner, batch, range, nulls)?;
-            apply_unary_i64(true, &mut dst, nulls)?;
+            apply_unary_i64(matches!(expr, IntExpr::Abs(_)), &mut dst, nulls)?;
             Ok(dst)
         }
         IntExpr::Binary { op, left, right } => {
@@ -1260,18 +1300,12 @@ fn eval_f64_dynamic_cast_sel(
     }
 }
 
-fn eval_f64_dynamic_sel(
+fn eval_f64_dynamic_binary_sel(
     expr: &FloatExpr,
     batch: &RecordBatch,
     sel: &[usize],
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        FloatExpr::NormInv(arg) => norminv::eval_norminv_sel(arg, batch, sel),
-        FloatExpr::Case {
-            branches,
-            else_expr,
-        } => eval_f64_case_sel(branches, else_expr.as_deref(), batch, sel),
-        FloatExpr::Coalesce(args) => eval_f64_coalesce_sel(args, batch, sel),
         FloatExpr::Binary { op, left, right } => {
             let (mut lv, ln) = eval_f64_array_sel(left, batch, sel)?;
             let (rv, rn) = eval_f64_array_sel(right, batch, sel)?;
@@ -1285,6 +1319,22 @@ fn eval_f64_dynamic_sel(
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
         other => eval_f64_dynamic_cast_sel(other, batch, sel),
+    }
+}
+
+fn eval_f64_dynamic_sel(
+    expr: &FloatExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        FloatExpr::NormInv(arg) => norminv::eval_norminv_sel(arg, batch, sel),
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        } => eval_f64_case_sel(branches, else_expr.as_deref(), batch, sel),
+        FloatExpr::Coalesce(args) => eval_f64_coalesce_sel(args, batch, sel),
+        other => eval_f64_dynamic_binary_sel(other, batch, sel),
     }
 }
 
@@ -1349,45 +1399,65 @@ fn collect_int_nulls_sel(expr: &IntExpr, batch: &RecordBatch, sel: &[usize]) -> 
     }
 }
 
+fn eval_i64_leaf_sel_vec(expr: &IntExpr, batch: &RecordBatch, sel: &[usize]) -> Option<Vec<i64>> {
+    match expr {
+        IntExpr::Col(idx) => {
+            let src = i64_col(batch, *idx).values();
+            Some(sel.iter().map(|&i| src[i]).collect())
+        }
+        IntExpr::TimestampCol(idx, unit) => {
+            let src = timestamp_values(batch, *idx, *unit);
+            Some(sel.iter().map(|&i| src[i]).collect())
+        }
+        IntExpr::Date64Col(idx) => {
+            let src = date64_values(batch, *idx);
+            Some(sel.iter().map(|&i| src[i]).collect())
+        }
+        IntExpr::CastInt32(idx) => {
+            let src = i32_col(batch, *idx).values();
+            Some(sel.iter().map(|&i| i64::from(src[i])).collect())
+        }
+        IntExpr::CastUInt32(idx) => {
+            let src = u32_col(batch, *idx).values();
+            Some(sel.iter().map(|&i| i64::from(src[i])).collect())
+        }
+        IntExpr::Lit(val) => Some(vec![*val; sel.len()]),
+        IntExpr::Null => Some(vec![0_i64; sel.len()]),
+        _ => None,
+    }
+}
+
+fn eval_i64_bin_sel_vec(
+    op: IntArith,
+    left: &IntExpr,
+    right: &IntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+    nulls: Option<&NullBuffer>,
+) -> Result<Vec<i64>, EvalFallback> {
+    let mut dst = eval_i64_sel_vec(left, batch, sel, nulls)?;
+    let tmp = eval_i64_sel_vec(right, batch, sel, nulls)?;
+    apply_bin_i64_slice(op, &mut dst, &tmp, nulls)?;
+    Ok(dst)
+}
+
 fn eval_i64_sel_vec(
     expr: &IntExpr,
     batch: &RecordBatch,
     sel: &[usize],
     nulls: Option<&NullBuffer>,
 ) -> Result<Vec<i64>, EvalFallback> {
+    if let Some(leaf) = eval_i64_leaf_sel_vec(expr, batch, sel) {
+        return Ok(leaf);
+    }
     match expr {
-        IntExpr::Col(idx) => {
-            let src = i64_col(batch, *idx).values();
-            Ok(sel.iter().map(|&i| src[i]).collect())
-        }
-        IntExpr::TimestampCol(idx, unit) => {
-            let src = timestamp_values(batch, *idx, *unit);
-            Ok(sel.iter().map(|&i| src[i]).collect())
-        }
-        IntExpr::Date64Col(idx) => {
-            let src = date64_values(batch, *idx);
-            Ok(sel.iter().map(|&i| src[i]).collect())
-        }
-        IntExpr::CastInt32(idx) => {
-            let src = i32_col(batch, *idx).values();
-            Ok(sel.iter().map(|&i| i64::from(src[i])).collect())
-        }
-        IntExpr::CastUInt32(idx) => {
-            let src = u32_col(batch, *idx).values();
-            Ok(sel.iter().map(|&i| i64::from(src[i])).collect())
-        }
-        IntExpr::Lit(val) => Ok(vec![*val; sel.len()]),
-        IntExpr::Null => Ok(vec![0_i64; sel.len()]),
         IntExpr::Neg(inner) | IntExpr::Abs(inner) => {
             let mut dst = eval_i64_sel_vec(inner, batch, sel, nulls)?;
             apply_unary_i64(matches!(expr, IntExpr::Abs(_)), &mut dst, nulls)?;
             Ok(dst)
         }
         IntExpr::Binary { op, left, right } => {
-            let mut dst = eval_i64_sel_vec(left, batch, sel, nulls)?;
-            let tmp = eval_i64_sel_vec(right, batch, sel, nulls)?;
-            apply_bin_i64_slice(*op, &mut dst, &tmp, nulls)?;
-            Ok(dst)
+            eval_i64_bin_sel_vec(*op, left, right, batch, sel, nulls)
         }
         _ => Err(EvalFallback),
     }

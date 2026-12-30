@@ -212,6 +212,36 @@ impl MultiOutput {
         }
     }
 
+    fn collect_inputs<'a>(
+        &self,
+        batch: &'a RecordBatch,
+        range: &Range<usize>,
+    ) -> Option<Vec<&'a [f64]>> {
+        let mut inputs = Vec::with_capacity(self.input_cols.len());
+        for &col in &self.input_cols {
+            let arr = f64_col(batch, col);
+            if arr.null_count() != 0 {
+                return None;
+            }
+            inputs.push(&arr.values()[range.clone()]);
+        }
+        Some(inputs)
+    }
+
+    fn finalize_outputs(&self, buffers: Vec<Vec<f64>>) -> Vec<(usize, ArrayRef)> {
+        let arrays: Vec<ArrayRef> = buffers
+            .into_iter()
+            .map(|buf| Arc::new(Float64Array::from(buf)) as ArrayRef)
+            .collect();
+        let mut out: Vec<(usize, ArrayRef)> = self
+            .outputs
+            .iter()
+            .map(|&(pos, id)| (pos, Arc::clone(&arrays[id])))
+            .collect();
+        out.sort_unstable_by_key(|&(pos, _)| pos);
+        out
+    }
+
     pub(crate) fn evaluate(
         &self,
         batch: &RecordBatch,
@@ -223,14 +253,7 @@ impl MultiOutput {
         if range.len() < WIDTH {
             return None;
         }
-        let mut inputs = Vec::with_capacity(self.input_cols.len());
-        for &col in &self.input_cols {
-            let arr = f64_col(batch, col);
-            if arr.null_count() != 0 {
-                return None;
-            }
-            inputs.push(&arr.values()[range.clone()]);
-        }
+        let inputs = self.collect_inputs(batch, range)?;
         let n = range.len();
         let mut temps = [[0.0_f64; WIDTH]; MAX_VALUES];
         let mut buffers: Vec<Vec<f64>> = self.results.iter().map(|_| vec![0.0_f64; n]).collect();
@@ -248,17 +271,7 @@ impl MultiOutput {
                 buf[full_end..n].copy_from_slice(&temps[slot][..rem]);
             }
         }
-        let arrays: Vec<ArrayRef> = buffers
-            .into_iter()
-            .map(|buf| Arc::new(Float64Array::from(buf)) as ArrayRef)
-            .collect();
-        let mut out: Vec<(usize, ArrayRef)> = self
-            .outputs
-            .iter()
-            .map(|&(pos, id)| (pos, Arc::clone(&arrays[id])))
-            .collect();
-        out.sort_unstable_by_key(|&(pos, _)| pos);
-        Some(out)
+        Some(self.finalize_outputs(buffers))
     }
 }
 
@@ -289,6 +302,15 @@ fn eval_steps_full(
 }
 
 #[inline]
+fn operand_tile<'a>(op: Operand, inputs: &'a [&[f64]], read: &'a [Tile], start: usize) -> &'a Tile {
+    match op {
+        Operand::Input(idx) => inputs[idx][start..start + WIDTH].try_into().unwrap(),
+        Operand::Temp(idx) => &read[idx],
+        Operand::Lit(_) => unreachable!("literal handled before tile lookup"),
+    }
+}
+
+#[inline]
 fn eval_bin_full(
     op: BinArith,
     lhs: Operand,
@@ -299,45 +321,29 @@ fn eval_bin_full(
     start: usize,
 ) {
     match (lhs, rhs) {
-        (Operand::Input(a), Operand::Input(b)) => apply_full_ss(
-            op,
-            dst,
-            inputs[a][start..start + WIDTH].try_into().unwrap(),
-            inputs[b][start..start + WIDTH].try_into().unwrap(),
-        ),
-        (Operand::Input(a), Operand::Temp(b)) => apply_full_ss(
-            op,
-            dst,
-            inputs[a][start..start + WIDTH].try_into().unwrap(),
-            &read[b],
-        ),
-        (Operand::Temp(a), Operand::Input(b)) => apply_full_ss(
-            op,
-            dst,
-            &read[a],
-            inputs[b][start..start + WIDTH].try_into().unwrap(),
-        ),
-        (Operand::Temp(a), Operand::Temp(b)) => apply_full_ss(op, dst, &read[a], &read[b]),
-        (Operand::Input(a), Operand::Lit(bits)) => apply_full_sc(
-            op,
-            dst,
-            inputs[a][start..start + WIDTH].try_into().unwrap(),
-            f64::from_bits(bits),
-        ),
-        (Operand::Temp(a), Operand::Lit(bits)) => {
-            apply_full_sc(op, dst, &read[a], f64::from_bits(bits));
-        }
-        (Operand::Lit(bits), Operand::Input(b)) => apply_full_cs(
-            op,
-            dst,
-            f64::from_bits(bits),
-            inputs[b][start..start + WIDTH].try_into().unwrap(),
-        ),
-        (Operand::Lit(bits), Operand::Temp(b)) => {
-            apply_full_cs(op, dst, f64::from_bits(bits), &read[b]);
-        }
         (Operand::Lit(a), Operand::Lit(b)) => {
             dst.fill(apply_scalar(op, f64::from_bits(a), f64::from_bits(b)));
+        }
+        (lhs, Operand::Lit(bits)) => {
+            apply_full_sc(
+                op,
+                dst,
+                operand_tile(lhs, inputs, read, start),
+                f64::from_bits(bits),
+            );
+        }
+        (Operand::Lit(bits), rhs) => {
+            apply_full_cs(
+                op,
+                dst,
+                f64::from_bits(bits),
+                operand_tile(rhs, inputs, read, start),
+            );
+        }
+        (lhs, rhs) => {
+            let x = operand_tile(lhs, inputs, read, start);
+            let y = operand_tile(rhs, inputs, read, start);
+            apply_full_ss(op, dst, x, y);
         }
     }
 }
@@ -493,17 +499,35 @@ fn as_lit(expr: &FloatExpr) -> Option<f64> {
     }
 }
 
+fn match_sub_cols(expr: &FloatExpr) -> Option<(usize, usize)> {
+    let (l, r) = as_bin(expr, BinArith::Sub)?;
+    Some((as_col(l)?, as_col(r)?))
+}
+
+fn match_flow_div(div: &FloatExpr) -> Option<(usize, usize, usize)> {
+    let (num, den) = as_bin(div, BinArith::Div)?;
+    let (yl, xy) = as_bin(num, BinArith::Sub)?;
+    let (y, low) = match_sub_cols(yl)?;
+    let (x, y2) = match_sub_cols(xy)?;
+    let (x2, low2) = match_sub_cols(den)?;
+    (y2 == y && x2 == x && low2 == low).then_some((x, y, low))
+}
+
 /// Matches `((y - low) - (x - y)) / (x - low) * vol` -> `(x, y, low, vol)`.
 fn match_flow(expr: &FloatExpr) -> Option<(usize, usize, usize, usize)> {
     let (div, vol_e) = as_bin(expr, BinArith::Mul)?;
-    let (num, den) = as_bin(div, BinArith::Div)?;
-    let (yl, xy) = as_bin(num, BinArith::Sub)?;
-    let (y1, low1) = as_bin(yl, BinArith::Sub)?;
-    let (x1, y2) = as_bin(xy, BinArith::Sub)?;
-    let (x2, low2) = as_bin(den, BinArith::Sub)?;
-    let (x, y, low, vol) = (as_col(x1)?, as_col(y1)?, as_col(low1)?, as_col(vol_e)?);
-    (as_col(y2) == Some(y) && as_col(x2) == Some(x) && as_col(low2) == Some(low))
-        .then_some((x, y, low, vol))
+    let (x, y, low) = match_flow_div(div)?;
+    Some((x, y, low, as_col(vol_e)?))
+}
+
+fn match_sum3_cols(expr: &FloatExpr, x: usize, low: usize, y: usize) -> bool {
+    let Some((sum2, y_e)) = as_bin(expr, BinArith::Add) else {
+        return false;
+    };
+    let Some((x_e, low_e)) = as_bin(sum2, BinArith::Add) else {
+        return false;
+    };
+    as_col(x_e) == Some(x) && as_col(low_e) == Some(low) && as_col(y_e) == Some(y)
 }
 
 /// Matches `(x + low + y) / mean_div * vol`.
@@ -514,17 +538,11 @@ fn match_typical(expr: &FloatExpr, x: usize, y: usize, low: usize, vol: usize) -
     }
     let (sum3, mean_e) = as_bin(div, BinArith::Div)?;
     let mean_div = as_lit(mean_e)?;
-    let (sum2, y_e) = as_bin(sum3, BinArith::Add)?;
-    let (x_e, low_e) = as_bin(sum2, BinArith::Add)?;
-    (as_col(x_e) == Some(x) && as_col(low_e) == Some(low) && as_col(y_e) == Some(y))
-        .then_some(mean_div)
+    match_sum3_cols(sum3, x, low, y).then_some(mean_div)
 }
 
-/// Matches `(y * weight_mul + x + low) / weight_div`.
-fn match_weighted(expr: &FloatExpr, x: usize, y: usize, low: usize) -> Option<(f64, f64)> {
-    let (sum3, div_e) = as_bin(expr, BinArith::Div)?;
-    let weight_div = as_lit(div_e)?;
-    let (sum2, low_e) = as_bin(sum3, BinArith::Add)?;
+fn match_weighted_num(expr: &FloatExpr, x: usize, y: usize, low: usize) -> Option<f64> {
+    let (sum2, low_e) = as_bin(expr, BinArith::Add)?;
     if as_col(low_e) != Some(low) {
         return None;
     }
@@ -533,7 +551,15 @@ fn match_weighted(expr: &FloatExpr, x: usize, y: usize, low: usize) -> Option<(f
         return None;
     }
     let (y_e, w_e) = as_bin(mul, BinArith::Mul)?;
-    (as_col(y_e) == Some(y)).then_some((as_lit(w_e)?, weight_div))
+    (as_col(y_e) == Some(y)).then(|| as_lit(w_e)).flatten()
+}
+
+/// Matches `(y * weight_mul + x + low) / weight_div`.
+fn match_weighted(expr: &FloatExpr, x: usize, y: usize, low: usize) -> Option<(f64, f64)> {
+    let (sum3, div_e) = as_bin(expr, BinArith::Div)?;
+    let weight_div = as_lit(div_e)?;
+    let weight_mul = match_weighted_num(sum3, x, y, low)?;
+    Some((weight_mul, weight_div))
 }
 
 fn try_match_ohlc_flow(exprs: &[(usize, &FloatExpr)]) -> Option<StaticKernel> {
@@ -593,30 +619,32 @@ fn match_div_add(expr: &FloatExpr, x: usize, y: usize) -> Option<f64> {
     (as_col(y_e) == Some(y)).then_some(as_lit(c_e)?)
 }
 
+fn find_matching_expr<T>(
+    exprs: &[(usize, &FloatExpr)],
+    excluded: &[usize],
+    matcher: impl Fn(&FloatExpr) -> Option<T>,
+) -> Option<(usize, T)> {
+    exprs.iter().find_map(|&(pos, e)| {
+        (!excluded.contains(&pos))
+            .then(|| matcher(e))
+            .flatten()
+            .map(|v| (pos, v))
+    })
+}
+
 fn try_match_two_input_scales(exprs: &[(usize, &FloatExpr)]) -> Option<StaticKernel> {
     if exprs.len() < 4 {
         return None;
     }
-    let (pos_mul, (x, y, scale)) = exprs
-        .iter()
-        .find_map(|&(pos, e)| match_div_mul(e).map(|m| (pos, m)))?;
-    let (pos_add, div_a) = exprs.iter().find_map(|&(pos, e)| {
-        (pos != pos_mul)
-            .then(|| match_add_sub_div(e, BinArith::Add, x, y))
-            .flatten()
-            .map(|c| (pos, c))
+    let (pos_mul, (x, y, scale)) = find_matching_expr(exprs, &[], match_div_mul)?;
+    let (pos_add, div_a) = find_matching_expr(exprs, &[pos_mul], |e| {
+        match_add_sub_div(e, BinArith::Add, x, y)
     })?;
-    let (pos_sub, div_b) = exprs.iter().find_map(|&(pos, e)| {
-        (pos != pos_mul && pos != pos_add)
-            .then(|| match_add_sub_div(e, BinArith::Sub, x, y))
-            .flatten()
-            .map(|c| (pos, c))
+    let (pos_sub, div_b) = find_matching_expr(exprs, &[pos_mul, pos_add], |e| {
+        match_add_sub_div(e, BinArith::Sub, x, y)
     })?;
-    let (pos_div, offset) = exprs.iter().find_map(|&(pos, e)| {
-        (pos != pos_mul && pos != pos_add && pos != pos_sub)
-            .then(|| match_div_add(e, x, y))
-            .flatten()
-            .map(|c| (pos, c))
+    let (pos_div, offset) = find_matching_expr(exprs, &[pos_mul, pos_add, pos_sub], |e| {
+        match_div_add(e, x, y)
     })?;
     Some(StaticKernel::TwoInputScales(TwoInputScalesTemplate {
         x_col: x,
@@ -636,32 +664,31 @@ fn try_match_static_kernel(exprs: &[(usize, &FloatExpr)]) -> Option<StaticKernel
     try_match_ohlc_flow(exprs).or_else(|| try_match_two_input_scales(exprs))
 }
 
-fn eval_ohlc_flow(
-    tpl: OhlcFlowTemplate,
-    batch: &RecordBatch,
+#[inline]
+fn non_null_f64_slice<'a>(
+    batch: &'a RecordBatch,
+    col: usize,
     range: &Range<usize>,
-) -> Option<Vec<(usize, ArrayRef)>> {
-    let x_arr = f64_col(batch, tpl.x_col);
-    let y_arr = f64_col(batch, tpl.y_col);
-    let low_arr = f64_col(batch, tpl.low_col);
-    let vol_arr = f64_col(batch, tpl.vol_col);
-    if x_arr.null_count() != 0
-        || y_arr.null_count() != 0
-        || low_arr.null_count() != 0
-        || vol_arr.null_count() != 0
-    {
-        return None;
-    }
-    let xs = &x_arr.values()[range.clone()];
-    let ys = &y_arr.values()[range.clone()];
-    let lows = &low_arr.values()[range.clone()];
-    let vols = &vol_arr.values()[range.clone()];
+) -> Option<&'a [f64]> {
+    let arr = f64_col(batch, col);
+    (arr.null_count() == 0).then(|| &arr.values()[range.clone()])
+}
+
+#[inline]
+fn eval_ohlc_flow_loop(
+    xs: &[f64],
+    ys: &[f64],
+    lows: &[f64],
+    vols: &[f64],
+    tpl: OhlcFlowTemplate,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = xs.len();
-    assert!(ys.len() == n && lows.len() == n && vols.len() == n);
+    assert_eq!(ys.len(), n);
+    assert_eq!(lows.len(), n);
+    assert_eq!(vols.len(), n);
     let mut flow = vec![0.0_f64; n];
     let mut typical = vec![0.0_f64; n];
     let mut weighted = vec![0.0_f64; n];
-    assert!(flow.len() == n && typical.len() == n && weighted.len() == n);
     let (mean_div, weight_mul, weight_div) = (tpl.mean_div, tpl.weight_mul, tpl.weight_div);
     for i in 0..n {
         let (x, y, low, v) = (xs[i], ys[i], lows[i], vols[i]);
@@ -669,6 +696,19 @@ fn eval_ohlc_flow(
         typical[i] = (x + low + y) / mean_div * v;
         weighted[i] = (y * weight_mul + x + low) / weight_div;
     }
+    (flow, typical, weighted)
+}
+
+fn eval_ohlc_flow(
+    tpl: OhlcFlowTemplate,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<Vec<(usize, ArrayRef)>> {
+    let xs = non_null_f64_slice(batch, tpl.x_col, range)?;
+    let ys = non_null_f64_slice(batch, tpl.y_col, range)?;
+    let lows = non_null_f64_slice(batch, tpl.low_col, range)?;
+    let vols = non_null_f64_slice(batch, tpl.vol_col, range)?;
+    let (flow, typical, weighted) = eval_ohlc_flow_loop(xs, ys, lows, vols, tpl);
     let mut out = vec![
         (tpl.flow_pos, Arc::new(Float64Array::from(flow)) as ArrayRef),
         (

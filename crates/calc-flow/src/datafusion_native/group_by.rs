@@ -1898,58 +1898,106 @@ fn scan_table<'a>(scan: &TableScan, tables: &'a BTreeMap<String, Batch>) -> Opti
         .filter(|t| t.num_rows() > 0)
 }
 
+fn build_single_fast_spec(
+    key_col: usize,
+    key_kind: KeyKind,
+    aggs: Vec<AggOp>,
+    outputs: Vec<OutputSource>,
+) -> GroupBySpec {
+    let key_expr = match key_kind {
+        KeyKind::Utf8 => multi::KeyExpr::Utf8(key_col),
+        KeyKind::Int64 => multi::KeyExpr::Int64(key_col),
+        KeyKind::UInt64 => multi::KeyExpr::UInt64(key_col),
+    };
+    let multi_outputs = outputs
+        .iter()
+        .map(|&o| match o {
+            OutputSource::Key => multi::MultiOutputSource::Key(0),
+            OutputSource::Agg(i) => multi::MultiOutputSource::Agg(i),
+        })
+        .collect();
+    let fallback = multi::MultiGroupBySpec {
+        keys: vec![key_expr],
+        aggs: aggs.clone(),
+        outputs: multi_outputs,
+        filter: None,
+    };
+    GroupBySpec(GroupBySpecInner::SingleFast {
+        key_col,
+        key_kind,
+        aggs,
+        outputs,
+        fallback,
+    })
+}
+
+fn match_single_fast_spec<'a>(
+    logical: &LogicalPlan,
+    tables: &'a BTreeMap<String, Batch>,
+    out_schema: &Schema,
+) -> Option<(GroupBySpec, &'a Batch)> {
+    let (proj_exprs, agg, scan) = match_plan(logical)?;
+    let table = scan_table(scan, tables)?;
+    let input_schema = table.table_payload().ok()?.schema();
+    let scan_proj = scan.projection.as_deref();
+    let (key_col, key_kind) = resolve_group_key(agg, scan_proj, input_schema)?;
+    if agg.aggr_expr.is_empty() {
+        return None;
+    }
+    let aggs = agg
+        .aggr_expr
+        .iter()
+        .map(|e| parse_agg_expr(e, scan_proj, input_schema))
+        .collect::<Option<Vec<_>>>()?;
+    let key_dt = input_schema.field(key_col).data_type();
+    let outputs = resolve_outputs(proj_exprs, agg, key_dt, &aggs, out_schema)?;
+    Some((
+        build_single_fast_spec(key_col, key_kind, aggs, outputs),
+        table,
+    ))
+}
+
+#[inline]
+fn single_fast_lane_count(batches: &[RecordBatch], partitions: usize) -> usize {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2 {
+        partitions.clamp(1, MAX_LANES).min(batches.len())
+    } else {
+        1
+    }
+}
+
+fn try_run_single_fast(
+    input: &Batch,
+    key_col: usize,
+    key_kind: KeyKind,
+    aggs: &[AggOp],
+    outputs: &[OutputSource],
+    partitions: usize,
+    stop: &CancellationToken,
+) -> Option<NativeGroupBy> {
+    let batches = crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
+    if has_null_key(&batches, key_col) {
+        return None;
+    }
+    let lanes = single_fast_lane_count(&batches, partitions);
+    let plan = build_lane_plan(&batches, aggs);
+    let parts = run_fused_lanes(&batches, key_col, key_kind, &plan, lanes, stop)?;
+    let (columns, num_rows) = finish_fused(key_kind, outputs, &plan, parts)?;
+    Some(NativeGroupBy {
+        batches: vec![(columns, num_rows)],
+        lanes,
+    })
+}
+
 impl NativeGroupBy {
     pub(super) fn spec<'a>(
         logical: &LogicalPlan,
         tables: &'a BTreeMap<String, Batch>,
         out_schema: &Schema,
     ) -> Option<(GroupBySpec, &'a Batch)> {
-        if let Some((proj_exprs, agg, scan)) = match_plan(logical)
-            && let Some(table) = scan_table(scan, tables)
-            && let Ok(payload) = table.table_payload()
-        {
-            let input_schema = payload.schema();
-            let scan_proj = scan.projection.as_deref();
-            if let Some((key_col, key_kind)) = resolve_group_key(agg, scan_proj, input_schema)
-                && !agg.aggr_expr.is_empty()
-                && let Some(aggs) = agg
-                    .aggr_expr
-                    .iter()
-                    .map(|e| parse_agg_expr(e, scan_proj, input_schema))
-                    .collect::<Option<Vec<_>>>()
-            {
-                let key_dt = input_schema.field(key_col).data_type();
-                if let Some(outputs) = resolve_outputs(proj_exprs, agg, key_dt, &aggs, out_schema) {
-                    let key_expr = match key_kind {
-                        KeyKind::Utf8 => multi::KeyExpr::Utf8(key_col),
-                        KeyKind::Int64 => multi::KeyExpr::Int64(key_col),
-                        KeyKind::UInt64 => multi::KeyExpr::UInt64(key_col),
-                    };
-                    let multi_outputs = outputs
-                        .iter()
-                        .map(|&o| match o {
-                            OutputSource::Key => multi::MultiOutputSource::Key(0),
-                            OutputSource::Agg(i) => multi::MultiOutputSource::Agg(i),
-                        })
-                        .collect();
-                    let fallback = multi::MultiGroupBySpec {
-                        keys: vec![key_expr],
-                        aggs: aggs.clone(),
-                        outputs: multi_outputs,
-                        filter: None,
-                    };
-                    return Some((
-                        GroupBySpec(GroupBySpecInner::SingleFast {
-                            key_col,
-                            key_kind,
-                            aggs,
-                            outputs,
-                            fallback,
-                        }),
-                        table,
-                    ));
-                }
-            }
+        if let Some(single) = match_single_fast_spec(logical, tables, out_schema) {
+            return Some(single);
         }
         let (multi_spec, table) = multi::match_multi_spec(logical, tables, out_schema)?;
         Some((GroupBySpec(GroupBySpecInner::Multi(multi_spec)), table))
@@ -1969,28 +2017,10 @@ impl NativeGroupBy {
                 outputs,
                 fallback,
             } => {
-                let batches =
-                    crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
-                if !has_null_key(&batches, *key_col) {
-                    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                    let lanes =
-                        if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2
-                        {
-                            partitions.clamp(1, MAX_LANES).min(batches.len())
-                        } else {
-                            1
-                        };
-                    let plan = build_lane_plan(&batches, aggs);
-                    if let Some(parts) =
-                        run_fused_lanes(&batches, *key_col, *key_kind, &plan, lanes, stop)
-                        && let Some((columns, num_rows)) =
-                            finish_fused(*key_kind, outputs, &plan, parts)
-                    {
-                        return Some(Self {
-                            batches: vec![(columns, num_rows)],
-                            lanes,
-                        });
-                    }
+                if let Some(fast) =
+                    try_run_single_fast(input, *key_col, *key_kind, aggs, outputs, partitions, stop)
+                {
+                    return Some(fast);
                 }
                 let (batches, lanes) =
                     multi::execute_multi_group_by(fallback, input, partitions, stop)?;

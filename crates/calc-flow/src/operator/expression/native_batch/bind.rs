@@ -450,6 +450,22 @@ fn bind_u64_col_or_lit(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> 
     parse_u64_literal(expr).map(|v| (UIntExpr::Lit(v), false))
 }
 
+fn map_u64_cmp_arith(op: &BinaryOperator) -> Option<UIntArith> {
+    match op {
+        BinaryOperator::Modulo => Some(UIntArith::Rem),
+        BinaryOperator::BitwiseAnd => Some(UIntArith::BitAnd),
+        _ => None,
+    }
+}
+
+fn is_valid_u64_cmp_operands(arith: UIntArith, lhs: &UIntExpr, rhs: &UIntExpr) -> bool {
+    if matches!(arith, UIntArith::Rem) && matches!(rhs, UIntExpr::Lit(0)) {
+        return false;
+    }
+    // Require at least one UInt64 column so two plain literals still bind as Int64.
+    matches!(lhs, UIntExpr::Col(_)) || matches!(rhs, UIntExpr::Col(_))
+}
+
 fn bind_u64_cmp_expr(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
     let expr = unwrap_nested(expr);
     if let Some(res) = bind_u64_col_or_lit(expr, input) {
@@ -458,18 +474,10 @@ fn bind_u64_cmp_expr(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
     let Expr::BinaryOp { left, op, right } = expr else {
         return None;
     };
-    let arith = match op {
-        BinaryOperator::Modulo => UIntArith::Rem,
-        BinaryOperator::BitwiseAnd => UIntArith::BitAnd,
-        _ => return None,
-    };
+    let arith = map_u64_cmp_arith(op)?;
     let (lhs, ln) = bind_u64_col_or_lit(left, input)?;
     let (rhs, rn) = bind_u64_col_or_lit(right, input)?;
-    if matches!(arith, UIntArith::Rem) && matches!(rhs, UIntExpr::Lit(0)) {
-        return None;
-    }
-    // Require at least one UInt64 column so two plain literals still bind as Int64.
-    if !matches!(lhs, UIntExpr::Col(_)) && !matches!(rhs, UIntExpr::Col(_)) {
+    if !is_valid_u64_cmp_operands(arith, &lhs, &rhs) {
         return None;
     }
     Some((

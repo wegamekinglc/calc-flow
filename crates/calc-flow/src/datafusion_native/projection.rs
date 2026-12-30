@@ -464,37 +464,51 @@ fn bind_proj_multi_output(columns: &[ProjColumn], lanes: usize) -> Option<MultiO
     MultiOutput::bind_float_exprs(&exprs, lanes)
 }
 
-fn eval_filtered_chunk(
+fn collect_passthrough_columns(columns: &[ProjColumn]) -> Option<Vec<usize>> {
+    if columns.len() > 4 {
+        return None;
+    }
+    columns
+        .iter()
+        .map(|c| match c {
+            ProjColumn::Input(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect()
+}
+
+enum FastMaskedRecord {
+    Unsupported,
+    Empty,
+    Matched(RecordBatch),
+}
+
+fn try_eval_fast_masked_record(
     work: &ProjWork,
     pred: &BoolExpr,
     schema: &SchemaRef,
     batch: &RecordBatch,
     range: &Range<usize>,
-) -> DataFusionResult<Option<RecordBatch>> {
-    if work.columns.len() <= 4
-        && work
-            .columns
-            .iter()
-            .all(|c| matches!(c, ProjColumn::Input(_)))
-    {
-        let pass_cols: Vec<usize> = work
-            .columns
-            .iter()
-            .map(|c| match c {
-                ProjColumn::Input(idx) => *idx,
-                _ => unreachable!(),
-            })
-            .collect();
-        match try_eval_fast_masked_filter(pred, &pass_cols, batch, range) {
-            FastMaskedFilter::Empty => return Ok(None),
-            FastMaskedFilter::Matched(arrays) => {
-                return Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?));
-            }
-            FastMaskedFilter::Unsupported => {}
-        }
+) -> DataFusionResult<FastMaskedRecord> {
+    let Some(pass_cols) = collect_passthrough_columns(&work.columns) else {
+        return Ok(FastMaskedRecord::Unsupported);
+    };
+    match try_eval_fast_masked_filter(pred, &pass_cols, batch, range) {
+        FastMaskedFilter::Empty => Ok(FastMaskedRecord::Empty),
+        FastMaskedFilter::Matched(arrays) => Ok(FastMaskedRecord::Matched(RecordBatch::try_new(
+            Arc::clone(schema),
+            arrays,
+        )?)),
+        FastMaskedFilter::Unsupported => Ok(FastMaskedRecord::Unsupported),
     }
-    let mut selection = eval_filter_selection(pred, batch, range)
-        .map_err(|_| DataFusionError::Internal("infallible native filter failed".into()))?;
+}
+
+fn eval_selected_columns(
+    work: &ProjWork,
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    mut selection: FilterSelection,
+) -> DataFusionResult<Option<RecordBatch>> {
     if selection.is_empty() {
         return Ok(None);
     }
@@ -503,6 +517,23 @@ fn eval_filtered_chunk(
         arrays.push(eval_column_selected(batch, col, &mut selection)?);
     }
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
+}
+
+fn eval_filtered_chunk(
+    work: &ProjWork,
+    pred: &BoolExpr,
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> DataFusionResult<Option<RecordBatch>> {
+    match try_eval_fast_masked_record(work, pred, schema, batch, range)? {
+        FastMaskedRecord::Empty => return Ok(None),
+        FastMaskedRecord::Matched(record) => return Ok(Some(record)),
+        FastMaskedRecord::Unsupported => {}
+    }
+    let selection = eval_filter_selection(pred, batch, range)
+        .map_err(|_| DataFusionError::Internal("infallible native filter failed".into()))?;
+    eval_selected_columns(work, schema, batch, selection)
 }
 
 fn eval_chunk(
@@ -533,20 +564,42 @@ fn eval_chunk(
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
 }
 
+#[inline]
+fn overflow_df_error<E>(_: E) -> DataFusionError {
+    DataFusionError::ArrowError(
+        Box::new(datafusion::arrow::error::ArrowError::ComputeError(
+            "Overflow happened".into(),
+        )),
+        None,
+    )
+}
+
+#[inline]
+fn eval_typed_expr_column(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    range: &Range<usize>,
+) -> DataFusionResult<ArrayRef> {
+    match col {
+        ProjColumn::Float(expr) => eval_float_expr_slice(expr, batch, range),
+        ProjColumn::Float32(expr) => eval_f32_expr_slice(expr, batch, range),
+        ProjColumn::Int64(expr) => eval_int_expr_slice(expr, batch, range),
+        ProjColumn::Int32(expr) => eval_i32_expr_slice(expr, batch, range),
+        ProjColumn::UInt64(expr) => eval_uint_expr_slice(expr, batch, range),
+        ProjColumn::Bool(expr) => eval_bool_expr_slice(expr, batch, range),
+        ProjColumn::Utf8(expr) => eval_utf8_expr_slice(expr, batch, range),
+        ProjColumn::Input(_) | ProjColumn::Affine { .. } => unreachable!(),
+    }
+    .map_err(overflow_df_error)
+}
+
+#[inline]
 fn eval_column(
     batch: &RecordBatch,
     col: &ProjColumn,
     range: &Range<usize>,
     full: bool,
 ) -> DataFusionResult<ArrayRef> {
-    let ov_err = |_| {
-        DataFusionError::ArrowError(
-            Box::new(datafusion::arrow::error::ArrowError::ComputeError(
-                "Overflow happened".into(),
-            )),
-            None,
-        )
-    };
     match col {
         ProjColumn::Input(index) => {
             let array = batch.column(*index);
@@ -559,57 +612,43 @@ fn eval_column(
         ProjColumn::Affine { index, op } => {
             Ok(op.eval_slice(batch.column(*index).as_primitive::<Float64Type>(), range))
         }
-        ProjColumn::Float(expr) => eval_float_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::Float32(expr) => eval_f32_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::Int64(expr) => eval_int_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::Int32(expr) => eval_i32_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::UInt64(expr) => eval_uint_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::Bool(expr) => eval_bool_expr_slice(expr, batch, range).map_err(ov_err),
-        ProjColumn::Utf8(expr) => eval_utf8_expr_slice(expr, batch, range).map_err(ov_err),
+        other => eval_typed_expr_column(batch, other, range),
     }
 }
 
+#[inline]
+fn eval_typed_expr_selected(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    indices: &[usize],
+) -> DataFusionResult<ArrayRef> {
+    match col {
+        ProjColumn::Float(expr) => eval_float_expr_selected(expr, batch, indices),
+        ProjColumn::Float32(expr) => eval_f32_expr_selected(expr, batch, indices),
+        ProjColumn::Int64(expr) => eval_int_expr_selected(expr, batch, indices),
+        ProjColumn::Int32(expr) => eval_i32_expr_selected(expr, batch, indices),
+        ProjColumn::UInt64(expr) => eval_uint_expr_selected(expr, batch, indices),
+        ProjColumn::Bool(expr) => eval_bool_expr_selected(expr, batch, indices),
+        ProjColumn::Utf8(expr) => eval_utf8_expr_selected(expr, batch, indices),
+        ProjColumn::Input(_) | ProjColumn::Affine { .. } => unreachable!(),
+    }
+    .map_err(overflow_df_error)
+}
+
+#[inline]
 fn eval_column_selected(
     batch: &RecordBatch,
     col: &ProjColumn,
     selection: &mut FilterSelection,
 ) -> DataFusionResult<ArrayRef> {
-    let err = |_| {
-        DataFusionError::ArrowError(
-            Box::new(datafusion::arrow::error::ArrowError::ComputeError(
-                "Overflow happened".into(),
-            )),
-            None,
-        )
-    };
     match col {
         ProjColumn::Input(index) => {
-            filter_pass_through(batch.column(*index), selection).map_err(err)
+            filter_pass_through(batch.column(*index), selection).map_err(overflow_df_error)
         }
         ProjColumn::Affine { index, op } => Ok(op.eval_selected(
             batch.column(*index).as_primitive::<Float64Type>(),
             &selection.indices,
         )),
-        ProjColumn::Float(expr) => {
-            eval_float_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Float32(expr) => {
-            eval_f32_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Int64(expr) => {
-            eval_int_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Int32(expr) => {
-            eval_i32_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::UInt64(expr) => {
-            eval_uint_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Bool(expr) => {
-            eval_bool_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Utf8(expr) => {
-            eval_utf8_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
+        other => eval_typed_expr_selected(batch, other, &selection.indices),
     }
 }

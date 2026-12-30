@@ -89,6 +89,40 @@ def _is_float_lit(node: Node, expected: float) -> bool:
     return isinstance(val, CFloat) and val.value == expected
 
 
+def _acklam_open_unit_prob(cond: Node) -> str | None:
+    if cond.op.name != "and" or len(cond.args) != 2:
+        return None
+    gt_node, lt_node = cond.args
+    if gt_node.op.name != "gt" or lt_node.op.name != "lt":
+        return None
+    if not _is_float_lit(gt_node.args[1], 0.0) or not _is_float_lit(
+        lt_node.args[1], 1.0
+    ):
+        return None
+    prob_digest = gt_node.args[0].digest
+    return prob_digest if prob_digest == lt_node.args[0].digest else None
+
+
+def _is_null_f64_cast(node: Node) -> bool:
+    if node.op.name != "cast" or len(node.args) != 1:
+        return False
+    if node.attr("data_type") != CDType("float64"):
+        return False
+    inner = node.args[0]
+    return inner.op.name == "literal" and isinstance(inner.attr("value"), CNull)
+
+
+def _is_acklam_branch(node: Node, op_name: str, prob_digest: str, bound: float) -> bool:
+    if node.op.name != "where" or len(node.args) != 3:
+        return False
+    cond = node.args[0]
+    return (
+        cond.op.name == op_name
+        and cond.args[0].digest == prob_digest
+        and _is_float_lit(cond.args[1], bound)
+    )
+
+
 def _is_acklam_norminv(node: Node) -> bool:
     """True for the closed Acklam rational quantile tree emitted by ``row.norminv``.
 
@@ -100,40 +134,11 @@ def _is_acklam_norminv(node: Node) -> bool:
     if node.op.name != "where" or len(node.args) != 3:
         return False
     cond, body, fallback = node.args
-    if (
-        cond.op.name != "and"
-        or len(cond.args) != 2
-        or cond.args[0].op.name != "gt"
-        or cond.args[1].op.name != "lt"
-        or not _is_float_lit(cond.args[0].args[1], 0.0)
-        or not _is_float_lit(cond.args[1].args[1], 1.0)
-        or cond.args[0].args[0].digest != cond.args[1].args[0].digest
-    ):
+    prob_digest = _acklam_open_unit_prob(cond)
+    if prob_digest is None or not _is_null_f64_cast(fallback):
         return False
-    if (
-        fallback.op.name != "cast"
-        or fallback.attr("data_type") != CDType("float64")
-        or len(fallback.args) != 1
-        or fallback.args[0].op.name != "literal"
-        or not isinstance(fallback.args[0].attr("value"), CNull)
-    ):
-        return False
-    prob_digest = cond.args[0].args[0].digest
-    if (
-        body.op.name != "where"
-        or len(body.args) != 3
-        or body.args[0].op.name != "lt"
-        or body.args[0].args[0].digest != prob_digest
-        or not _is_float_lit(body.args[0].args[1], 0.02425)
-    ):
-        return False
-    upper_body = body.args[2]
-    return (
-        upper_body.op.name == "where"
-        and len(upper_body.args) == 3
-        and upper_body.args[0].op.name == "gt"
-        and upper_body.args[0].args[0].digest == prob_digest
-        and _is_float_lit(upper_body.args[0].args[1], 0.97575)
+    return _is_acklam_branch(body, "lt", prob_digest, 0.02425) and _is_acklam_branch(
+        body.args[2], "gt", prob_digest, 0.97575
     )
 
 
@@ -172,6 +177,13 @@ def _subtree_counts(forest: list[tuple[tuple[str, ...], Node]], /) -> dict[str, 
     return counts
 
 
+def _mark_descendants(node: Node, contained: set[str]) -> None:
+    for argument in node.args:
+        if argument.digest not in contained:
+            contained.add(argument.digest)
+            _mark_descendants(argument, contained)
+
+
 def _maximal_candidates(
     forest: list[tuple[tuple[str, ...], Node]],
     counts: dict[str, int],
@@ -186,13 +198,6 @@ def _maximal_candidates(
     """
 
     contained: set[str] = set()
-
-    def mark_descendants(node: Node) -> None:
-        for argument in node.args:
-            if argument.digest not in contained:
-                contained.add(argument.digest)
-                mark_descendants(argument)
-
     chosen: list[tuple[str, Node]] = []
     seen: set[str] = set()
     walked: set[str] = set()
@@ -205,12 +210,11 @@ def _maximal_candidates(
             if node.digest not in seen:
                 seen.add(node.digest)
                 chosen.append((node.digest, node))
-                mark_descendants(node)
+                _mark_descendants(node, contained)
             return
-        if _is_acklam_norminv(node):
-            return
-        for argument in node.args:
-            walk(argument)
+        if not _is_acklam_norminv(node):
+            for argument in node.args:
+                walk(argument)
 
     for _, tree in forest:
         walk(tree)

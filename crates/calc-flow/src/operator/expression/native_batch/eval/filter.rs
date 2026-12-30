@@ -186,6 +186,41 @@ fn signed_rem_pow2(x: i64, d: i64) -> i64 {
     if x < 0 && r != 0 { r - d } else { r }
 }
 
+#[inline]
+fn fill_leaf_i64_mod(vals: &[i64], divisor: i64, expected: i64, op: CmpOp, out: &mut [u8]) {
+    if divisor > 0 && divisor.unsigned_abs().is_power_of_two() {
+        out.iter_mut().zip(vals).for_each(|(o, &v)| {
+            *o = u8::from(cmp_ord(op, signed_rem_pow2(v, divisor), expected));
+        });
+    } else {
+        out.iter_mut()
+            .zip(vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_ord(op, v % divisor, expected)));
+    }
+}
+
+#[inline]
+fn fill_leaf_mod_or_special(leaf: &LeafPred<'_>, out: &mut [u8]) {
+    match leaf {
+        LeafPred::U64MaskedEq(vals, mask, expected, op) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v & *mask, *expected))),
+        LeafPred::U64ModEq(vals, divisor, expected, op) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v % *divisor, *expected))),
+        LeafPred::I64ModLit(vals, divisor, expected, op) => {
+            fill_leaf_i64_mod(vals, *divisor, *expected, *op, out);
+        }
+        LeafPred::IsNotNull(nulls, range) => fill_is_not_null(*nulls, range, out),
+        LeafPred::Utf8In(arr, range, values, negated) => {
+            fill_utf8_in(arr, range, values, *negated, out);
+        }
+        _ => unreachable!("scalar leaf handled in fill_leaf_flags"),
+    }
+}
+
 fn fill_leaf_flags(leaf: &LeafPred<'_>, out: &mut [u8]) {
     match leaf {
         LeafPred::F64Lit(op, vals, lit) => out
@@ -208,29 +243,42 @@ fn fill_leaf_flags(leaf: &LeafPred<'_>, out: &mut [u8]) {
             .iter_mut()
             .zip(*vals)
             .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v, *lit))),
+        other => fill_leaf_mod_or_special(other, out),
+    }
+}
+
+#[inline]
+fn and_leaf_i64_mod(vals: &[i64], divisor: i64, expected: i64, op: CmpOp, out: &mut [u8]) {
+    if divisor > 0 && divisor.unsigned_abs().is_power_of_two() {
+        out.iter_mut().zip(vals).for_each(|(o, &v)| {
+            *o &= u8::from(cmp_ord(op, signed_rem_pow2(v, divisor), expected));
+        });
+    } else {
+        out.iter_mut()
+            .zip(vals)
+            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(op, v % divisor, expected)));
+    }
+}
+
+#[inline]
+fn and_leaf_mod_or_special(leaf: &LeafPred<'_>, out: &mut [u8]) {
+    match leaf {
         LeafPred::U64MaskedEq(vals, mask, expected, op) => out
             .iter_mut()
             .zip(*vals)
-            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v & *mask, *expected))),
+            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v & *mask, *expected))),
         LeafPred::U64ModEq(vals, divisor, expected, op) => out
             .iter_mut()
             .zip(*vals)
-            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v % *divisor, *expected))),
+            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v % *divisor, *expected))),
         LeafPred::I64ModLit(vals, divisor, expected, op) => {
-            if *divisor > 0 && divisor.unsigned_abs().is_power_of_two() {
-                out.iter_mut().zip(*vals).for_each(|(o, &v)| {
-                    *o = u8::from(cmp_ord(*op, signed_rem_pow2(v, *divisor), *expected));
-                });
-            } else {
-                out.iter_mut()
-                    .zip(*vals)
-                    .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v % *divisor, *expected)));
-            }
+            and_leaf_i64_mod(vals, *divisor, *expected, *op, out);
         }
-        LeafPred::IsNotNull(nulls, range) => fill_is_not_null(*nulls, range, out),
+        LeafPred::IsNotNull(nulls, range) => and_is_not_null(*nulls, range, out),
         LeafPred::Utf8In(arr, range, values, negated) => {
-            fill_utf8_in(arr, range, values, *negated, out);
+            and_utf8_in(arr, range, values, *negated, out);
         }
+        _ => unreachable!("scalar leaf handled in and_leaf_flags"),
     }
 }
 
@@ -256,29 +304,7 @@ fn and_leaf_flags(leaf: &LeafPred<'_>, out: &mut [u8]) {
             .iter_mut()
             .zip(*vals)
             .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v, *lit))),
-        LeafPred::U64MaskedEq(vals, mask, expected, op) => out
-            .iter_mut()
-            .zip(*vals)
-            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v & *mask, *expected))),
-        LeafPred::U64ModEq(vals, divisor, expected, op) => out
-            .iter_mut()
-            .zip(*vals)
-            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v % *divisor, *expected))),
-        LeafPred::I64ModLit(vals, divisor, expected, op) => {
-            if *divisor > 0 && divisor.unsigned_abs().is_power_of_two() {
-                out.iter_mut().zip(*vals).for_each(|(o, &v)| {
-                    *o &= u8::from(cmp_ord(*op, signed_rem_pow2(v, *divisor), *expected));
-                });
-            } else {
-                out.iter_mut()
-                    .zip(*vals)
-                    .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v % *divisor, *expected)));
-            }
-        }
-        LeafPred::IsNotNull(nulls, range) => and_is_not_null(*nulls, range, out),
-        LeafPred::Utf8In(arr, range, values, negated) => {
-            and_utf8_in(arr, range, values, *negated, out);
-        }
+        other => and_leaf_mod_or_special(other, out),
     }
 }
 
@@ -380,6 +406,44 @@ fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
+fn match_u64_bitand_leaf<'a>(
+    op: CmpOp,
+    lhs: &UIntExpr,
+    rhs: &UIntExpr,
+    lit: u64,
+    batch: &'a RecordBatch,
+    range: &Range<usize>,
+) -> Option<LeafPred<'a>> {
+    let (idx, mask) = match (lhs, rhs) {
+        (UIntExpr::Col(i), UIntExpr::Lit(m)) | (UIntExpr::Lit(m), UIntExpr::Col(i)) => (*i, *m),
+        _ => return None,
+    };
+    (batch.column(idx).null_count() == 0)
+        .then(|| LeafPred::U64MaskedEq(&u64_col(batch, idx).values()[range.clone()], mask, lit, op))
+}
+
+fn match_u64_rem_leaf<'a>(
+    op: CmpOp,
+    lhs: &UIntExpr,
+    rhs: &UIntExpr,
+    lit: u64,
+    batch: &'a RecordBatch,
+    range: &Range<usize>,
+) -> Option<LeafPred<'a>> {
+    let (UIntExpr::Col(idx), UIntExpr::Lit(div)) = (lhs, rhs) else {
+        return None;
+    };
+    if *div == 0 || batch.column(*idx).null_count() != 0 {
+        return None;
+    }
+    let vals = &u64_col(batch, *idx).values()[range.clone()];
+    if div.is_power_of_two() {
+        Some(LeafPred::U64MaskedEq(vals, div - 1, lit, op))
+    } else {
+        Some(LeafPred::U64ModEq(vals, *div, lit, op))
+    }
+}
+
 fn match_non_null_u64_cmp<'a>(
     op: CmpOp,
     left: &'a UIntExpr,
@@ -399,37 +463,29 @@ fn match_non_null_u64_cmp<'a>(
             op: UIntArith::BitAnd,
             left: lhs,
             right: rhs,
-        } => {
-            let (idx, mask) = match (lhs.as_ref(), rhs.as_ref()) {
-                (UIntExpr::Col(i), UIntExpr::Lit(m)) | (UIntExpr::Lit(m), UIntExpr::Col(i)) => {
-                    (*i, *m)
-                }
-                _ => return None,
-            };
-            (batch.column(idx).null_count() == 0).then(|| {
-                LeafPred::U64MaskedEq(&u64_col(batch, idx).values()[range.clone()], mask, lit, op)
-            })
-        }
+        } => match_u64_bitand_leaf(op, lhs, rhs, lit, batch, range),
         UIntExpr::Binary {
             op: UIntArith::Rem,
             left: lhs,
             right: rhs,
-        } => {
-            let (UIntExpr::Col(idx), UIntExpr::Lit(div)) = (lhs.as_ref(), rhs.as_ref()) else {
-                return None;
-            };
-            if *div == 0 || batch.column(*idx).null_count() != 0 {
-                return None;
-            }
-            let vals = &u64_col(batch, *idx).values()[range.clone()];
-            if div.is_power_of_two() {
-                Some(LeafPred::U64MaskedEq(vals, div - 1, lit, op))
-            } else {
-                Some(LeafPred::U64ModEq(vals, *div, lit, op))
-            }
-        }
+        } => match_u64_rem_leaf(op, lhs, rhs, lit, batch, range),
         _ => None,
     }
+}
+
+fn match_i64_rem_leaf<'a>(
+    op: CmpOp,
+    lhs: &IntExpr,
+    rhs: &IntExpr,
+    lit: i64,
+    batch: &'a RecordBatch,
+    range: &Range<usize>,
+) -> Option<LeafPred<'a>> {
+    let (IntExpr::Col(idx), IntExpr::Lit(div)) = (lhs, rhs) else {
+        return None;
+    };
+    (*div != 0 && *div != -1 && batch.column(*idx).null_count() == 0)
+        .then(|| LeafPred::I64ModLit(&i64_col(batch, *idx).values()[range.clone()], *div, lit, op))
 }
 
 fn match_non_null_i64_leaf<'a>(
@@ -460,14 +516,7 @@ fn match_non_null_i64_leaf<'a>(
             op: IntArith::Rem,
             left: lhs,
             right: rhs,
-        } => {
-            let (IntExpr::Col(idx), IntExpr::Lit(div)) = (lhs.as_ref(), rhs.as_ref()) else {
-                return None;
-            };
-            (*div != 0 && *div != -1 && batch.column(*idx).null_count() == 0).then(|| {
-                LeafPred::I64ModLit(&i64_col(batch, *idx).values()[range.clone()], *div, lit, op)
-            })
-        }
+        } => match_i64_rem_leaf(op, lhs, rhs, lit, batch, range),
         _ => None,
     }
 }
@@ -726,36 +775,66 @@ fn eval_bool_cmp_num_slice(
     }
 }
 
+fn eval_cmp_ord_pair<T: Copy + Ord>(
+    op: CmpOp,
+    lhs: &(Vec<T>, Option<NullBuffer>),
+    rhs: &(Vec<T>, Option<NullBuffer>),
+) -> Vec<u8> {
+    let nulls = union_nulls(lhs.1.as_ref(), rhs.1.as_ref());
+    cmp_slices(&lhs.0, &rhs.0, nulls.as_ref(), |a, b| cmp_ord(op, a, b))
+}
+
+fn eval_cmp_i64_slice(
+    op: CmpOp,
+    left: &IntExpr,
+    right: &IntExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_i64_array_slice(left, batch, range)?,
+        &eval_i64_array_slice(right, batch, range)?,
+    ))
+}
+
+fn eval_cmp_i32_slice(
+    op: CmpOp,
+    left: &Int32Expr,
+    right: &Int32Expr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_i32_array_slice(left, batch, range)?,
+        &eval_i32_array_slice(right, batch, range)?,
+    ))
+}
+
+fn eval_cmp_u64_slice(
+    op: CmpOp,
+    left: &UIntExpr,
+    right: &UIntExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_u64_array_slice(left, batch, range)?,
+        &eval_u64_array_slice(right, batch, range)?,
+    ))
+}
+
 fn eval_bool_cmp_int_slice(
     expr: &BoolExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<Vec<u8>, EvalFallback> {
     match expr {
-        BoolExpr::CmpInt { op, left, right } => {
-            let (lv, ln) = eval_i64_array_slice(left, batch, range)?;
-            let (rv, rn) = eval_i64_array_slice(right, batch, range)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
-        BoolExpr::CmpI32 { op, left, right } => {
-            let (lv, ln) = eval_i32_array_slice(left, batch, range)?;
-            let (rv, rn) = eval_i32_array_slice(right, batch, range)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
-        BoolExpr::CmpU64 { op, left, right } => {
-            let (lv, ln) = eval_u64_array_slice(left, batch, range)?;
-            let (rv, rn) = eval_u64_array_slice(right, batch, range)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
+        BoolExpr::CmpInt { op, left, right } => eval_cmp_i64_slice(*op, left, right, batch, range),
+        BoolExpr::CmpI32 { op, left, right } => eval_cmp_i32_slice(*op, left, right, batch, range),
+        BoolExpr::CmpU64 { op, left, right } => eval_cmp_u64_slice(*op, left, right, batch, range),
         _ => Err(EvalFallback),
     }
 }
@@ -1143,36 +1222,57 @@ fn eval_cmp_f64_sel(
     ))
 }
 
+fn eval_cmp_i64_sel(
+    op: CmpOp,
+    left: &IntExpr,
+    right: &IntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_i64_array_sel(left, batch, sel)?,
+        &eval_i64_array_sel(right, batch, sel)?,
+    ))
+}
+
+fn eval_cmp_i32_sel(
+    op: CmpOp,
+    left: &Int32Expr,
+    right: &Int32Expr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_i32_array_sel(left, batch, sel)?,
+        &eval_i32_array_sel(right, batch, sel)?,
+    ))
+}
+
+fn eval_cmp_u64_sel(
+    op: CmpOp,
+    left: &UIntExpr,
+    right: &UIntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    Ok(eval_cmp_ord_pair(
+        op,
+        &eval_u64_array_sel(left, batch, sel)?,
+        &eval_u64_array_sel(right, batch, sel)?,
+    ))
+}
+
 fn eval_bool_cmp_int_sel(
     expr: &BoolExpr,
     batch: &RecordBatch,
     sel: &[usize],
 ) -> Result<Vec<u8>, EvalFallback> {
     match expr {
-        BoolExpr::CmpInt { op, left, right } => {
-            let (lv, ln) = eval_i64_array_sel(left, batch, sel)?;
-            let (rv, rn) = eval_i64_array_sel(right, batch, sel)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
-        BoolExpr::CmpI32 { op, left, right } => {
-            let (lv, ln) = eval_i32_array_sel(left, batch, sel)?;
-            let (rv, rn) = eval_i32_array_sel(right, batch, sel)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
-        BoolExpr::CmpU64 { op, left, right } => {
-            let (lv, ln) = eval_u64_array_sel(left, batch, sel)?;
-            let (rv, rn) = eval_u64_array_sel(right, batch, sel)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
-                cmp_ord(*op, a, b)
-            }))
-        }
+        BoolExpr::CmpInt { op, left, right } => eval_cmp_i64_sel(*op, left, right, batch, sel),
+        BoolExpr::CmpI32 { op, left, right } => eval_cmp_i32_sel(*op, left, right, batch, sel),
+        BoolExpr::CmpU64 { op, left, right } => eval_cmp_u64_sel(*op, left, right, batch, sel),
         _ => Err(EvalFallback),
     }
 }
@@ -1503,6 +1603,31 @@ pub(crate) fn filter_pass_through(
 
 // ---------- Direct Zero-Index-Alloc Masked-U64 Pair Filter ----------
 
+fn extract_u64_mask_operand(expr: &UIntExpr) -> Option<(usize, u64)> {
+    match expr {
+        UIntExpr::Binary {
+            op: UIntArith::BitAnd,
+            left: lhs,
+            right: rhs,
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (UIntExpr::Col(idx), UIntExpr::Lit(mask))
+            | (UIntExpr::Lit(mask), UIntExpr::Col(idx)) => Some((*idx, *mask)),
+            _ => None,
+        },
+        UIntExpr::Binary {
+            op: UIntArith::Rem,
+            left: lhs,
+            right: rhs,
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (UIntExpr::Col(idx), UIntExpr::Lit(div)) if *div > 0 && div.is_power_of_two() => {
+                Some((*idx, div - 1))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn extract_u64_masked_eq(pred: &BoolExpr) -> Option<(usize, u64, u64)> {
     let BoolExpr::CmpU64 {
         op: CmpOp::Eq,
@@ -1516,28 +1641,8 @@ fn extract_u64_masked_eq(pred: &BoolExpr) -> Option<(usize, u64, u64)> {
         (e, UIntExpr::Lit(v)) | (UIntExpr::Lit(v), e) => (e, *v),
         _ => return None,
     };
-    match expr {
-        UIntExpr::Binary {
-            op: UIntArith::BitAnd,
-            left: lhs,
-            right: rhs,
-        } => match (lhs.as_ref(), rhs.as_ref()) {
-            (UIntExpr::Col(idx), UIntExpr::Lit(mask))
-            | (UIntExpr::Lit(mask), UIntExpr::Col(idx)) => Some((*idx, *mask, expected)),
-            _ => None,
-        },
-        UIntExpr::Binary {
-            op: UIntArith::Rem,
-            left: lhs,
-            right: rhs,
-        } => match (lhs.as_ref(), rhs.as_ref()) {
-            (UIntExpr::Col(idx), UIntExpr::Lit(div)) if *div > 0 && div.is_power_of_two() => {
-                Some((*idx, div - 1, expected))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
+    let (idx, mask) = extract_u64_mask_operand(expr)?;
+    Some((idx, mask, expected))
 }
 
 fn slice_u64_raw<'a>(col: &'a ArrayRef, range: &Range<usize>) -> Option<&'a [u64]> {
@@ -1583,37 +1688,45 @@ fn pack_masked_word(vals: &[u64], mask: u64, expected: u64) -> u64 {
     bits
 }
 
-fn detect_stride(vals: &[u64], mask: u64, expected: u64) -> Option<(usize, usize)> {
-    if vals.len() < 64 {
-        return None;
-    }
-    let (chunks, tail) = vals.as_chunks::<64>();
-    let first = pack_masked_word(&chunks[0], mask, expected);
-    let hits = first.count_ones();
-    if !hits.is_power_of_two() || hits == 64 {
-        return None;
-    }
-    let stride = (64 / hits) as usize;
-    if first.rotate_right(u32::try_from(stride).ok()?) != first {
-        return None;
-    }
-    let expected_last = if tail.is_empty() {
-        0
-    } else {
-        first & ((1_u64 << tail.len()) - 1)
-    };
-    let last = pack_masked_word(tail, mask, expected);
-    if last != expected_last {
-        return None;
-    }
+fn verify_repeating_chunks(chunks: &[[u64; 64]], first: u64, mask: u64, expected: u64) -> bool {
     for chunk in &chunks[1..] {
         let changed = chunks[0]
             .iter()
             .zip(chunk)
             .fold(0_u64, |acc, (&a, &b)| acc | (a ^ b));
         if (changed & mask) != 0 && pack_masked_word(chunk, mask, expected) != first {
-            return None;
+            return false;
         }
+    }
+    true
+}
+
+fn stride_from_word(first: u64) -> Option<usize> {
+    let hits = first.count_ones();
+    if !hits.is_power_of_two() || hits == 64 {
+        return None;
+    }
+    let stride = (64 / hits) as usize;
+    let rot = u32::try_from(stride).ok()?;
+    (first.rotate_right(rot) == first).then_some(stride)
+}
+
+fn detect_stride(vals: &[u64], mask: u64, expected: u64) -> Option<(usize, usize)> {
+    if vals.len() < 64 {
+        return None;
+    }
+    let (chunks, tail) = vals.as_chunks::<64>();
+    let first = pack_masked_word(&chunks[0], mask, expected);
+    let stride = stride_from_word(first)?;
+    let expected_last = if tail.is_empty() {
+        0
+    } else {
+        first & ((1_u64 << tail.len()) - 1)
+    };
+    if pack_masked_word(tail, mask, expected) != expected_last
+        || !verify_repeating_chunks(chunks, first, mask, expected)
+    {
+        return None;
     }
     Some((first.trailing_zeros() as usize, stride))
 }
@@ -1648,6 +1761,76 @@ pub(crate) enum FastMaskedFilter {
     Matched(Vec<ArrayRef>),
 }
 
+fn collect_fast_masked_group_dts<'a>(
+    pass_through_cols: &[usize],
+    pred_col: usize,
+    batches: &'a [RecordBatch],
+    slices: &[(usize, Range<usize>)],
+) -> Option<Vec<&'a DataType>> {
+    let schema = batches[slices[0].0].schema_ref();
+    let dts: Vec<&DataType> = pass_through_cols
+        .iter()
+        .map(|&c| schema.field(c).data_type())
+        .collect();
+    let supported = dts.iter().all(|dt| {
+        matches!(
+            dt,
+            DataType::UInt64 | DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _)
+        )
+    });
+    if !supported {
+        return None;
+    }
+    for &(bi, _) in slices {
+        let b = &batches[bi];
+        if b.column(pred_col).null_count() != 0
+            || pass_through_cols
+                .iter()
+                .any(|&c| b.column(c).null_count() != 0)
+        {
+            return None;
+        }
+    }
+    Some(dts)
+}
+
+#[inline]
+fn append_masked_u64_rows(
+    keys: &[u64],
+    mask: u64,
+    expected: u64,
+    srcs: &[&[u64]],
+    bufs: &mut [Vec<u64>],
+) {
+    if let Some((start, stride)) = detect_stride(keys, mask, expected) {
+        for (dst, &src) in bufs.iter_mut().zip(srcs) {
+            extend_strided_u64(dst, src, start, stride);
+        }
+        return;
+    }
+    for (i, &k) in keys.iter().enumerate() {
+        if (k & mask) == expected {
+            for (dst, &src) in bufs.iter_mut().zip(srcs) {
+                dst.push(src[i]);
+            }
+        }
+    }
+}
+
+fn finish_raw_64_filter(dts: &[&DataType], bufs: Vec<Vec<u64>>) -> FastMaskedFilter {
+    if bufs[0].is_empty() {
+        return FastMaskedFilter::Empty;
+    }
+    let mut arrays = Vec::with_capacity(dts.len());
+    for (&dt, words) in dts.iter().zip(bufs) {
+        let Some(arr) = make_raw_64_array(dt, words) else {
+            return FastMaskedFilter::Unsupported;
+        };
+        arrays.push(arr);
+    }
+    FastMaskedFilter::Matched(arrays)
+}
+
 /// Coalesces a whole lane of `(batch_index, range)` chunks into one output
 /// array per column when every pass-through column is non-null 64-bit primitive
 /// and the predicate is `col & mask == expected` (or `col % 2^k == expected`).
@@ -1663,29 +1846,10 @@ pub(crate) fn try_eval_fast_masked_filter_group(
     let Some((pred_col, mask, expected)) = extract_u64_masked_eq(pred) else {
         return FastMaskedFilter::Unsupported;
     };
-    let schema = batches[slices[0].0].schema_ref();
-    let dts: Vec<&DataType> = pass_through_cols
-        .iter()
-        .map(|&c| schema.field(c).data_type())
-        .collect();
-    if !dts.iter().all(|dt| {
-        matches!(
-            dt,
-            DataType::UInt64 | DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _)
-        )
-    }) {
+    let Some(dts) = collect_fast_masked_group_dts(pass_through_cols, pred_col, batches, slices)
+    else {
         return FastMaskedFilter::Unsupported;
-    }
-    for &(bi, _) in slices {
-        let b = &batches[bi];
-        if b.column(pred_col).null_count() != 0
-            || pass_through_cols
-                .iter()
-                .any(|&c| b.column(c).null_count() != 0)
-        {
-            return FastMaskedFilter::Unsupported;
-        }
-    }
+    };
     let total_in: usize = slices.iter().map(|(_, r)| r.len()).sum();
     let est = (total_in / 4).max(64);
     let mut bufs: Vec<Vec<u64>> = (0..pass_through_cols.len())
@@ -1694,32 +1858,30 @@ pub(crate) fn try_eval_fast_masked_filter_group(
     for &(bi, ref range) in slices {
         let batch = &batches[bi];
         let keys = &u64_col(batch, pred_col).values()[range.clone()];
-        let mut srcs = Vec::with_capacity(pass_through_cols.len());
-        for &c in pass_through_cols {
-            let Some(s) = slice_u64_raw(batch.column(c), range) else {
-                return FastMaskedFilter::Unsupported;
-            };
-            srcs.push(s);
-        }
-        if let Some((start, stride)) = detect_stride(keys, mask, expected) {
-            for (dst, src) in bufs.iter_mut().zip(&srcs) {
-                extend_strided_u64(dst, src, start, stride);
-            }
-        } else {
-            for (i, &k) in keys.iter().enumerate() {
-                if (k & mask) == expected {
-                    for (dst, src) in bufs.iter_mut().zip(&srcs) {
-                        dst.push(src[i]);
-                    }
-                }
-            }
-        }
+        let Some(srcs) = pass_through_cols
+            .iter()
+            .map(|&c| slice_u64_raw(batch.column(c), range))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return FastMaskedFilter::Unsupported;
+        };
+        append_masked_u64_rows(keys, mask, expected, &srcs, &mut bufs);
     }
-    if bufs[0].is_empty() {
-        return FastMaskedFilter::Empty;
-    }
+    finish_raw_64_filter(&dts, bufs)
+}
+
+fn finish_strided_64_filter(
+    dts: &[&DataType],
+    srcs: &[&[u64]],
+    start: usize,
+    stride: usize,
+) -> FastMaskedFilter {
     let mut arrays = Vec::with_capacity(dts.len());
-    for (dt, words) in dts.into_iter().zip(bufs) {
+    for (&dt, &src) in dts.iter().zip(srcs) {
+        let words = copy_strided_u64(src, start, stride);
+        if words.is_empty() {
+            return FastMaskedFilter::Empty;
+        }
         let Some(arr) = make_raw_64_array(dt, words) else {
             return FastMaskedFilter::Unsupported;
         };
@@ -1742,52 +1904,28 @@ pub(crate) fn try_eval_fast_masked_filter(
     let Some((pred_col, mask, expected)) = extract_u64_masked_eq(pred) else {
         return FastMaskedFilter::Unsupported;
     };
-    let key_arr = batch.column(pred_col);
-    if key_arr.null_count() != 0 {
+    if batch.column(pred_col).null_count() != 0 {
         return FastMaskedFilter::Unsupported;
     }
     let keys = &u64_col(batch, pred_col).values()[range.clone()];
-    let mut raw_cols = Vec::with_capacity(pass_through_cols.len());
-    for &c in pass_through_cols {
-        let Some(slice) = slice_u64_raw(batch.column(c), range) else {
-            return FastMaskedFilter::Unsupported;
-        };
-        raw_cols.push((batch.schema_ref().field(c).data_type(), slice));
-    }
+    let dts: Vec<&DataType> = pass_through_cols
+        .iter()
+        .map(|&c| batch.schema_ref().field(c).data_type())
+        .collect();
+    let Some(srcs) = pass_through_cols
+        .iter()
+        .map(|&c| slice_u64_raw(batch.column(c), range))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return FastMaskedFilter::Unsupported;
+    };
     if let Some((start, stride)) = detect_stride(keys, mask, expected) {
-        let mut arrays = Vec::with_capacity(raw_cols.len());
-        for (dt, src) in raw_cols {
-            let words = copy_strided_u64(src, start, stride);
-            if words.is_empty() {
-                return FastMaskedFilter::Empty;
-            }
-            let Some(arr) = make_raw_64_array(dt, words) else {
-                return FastMaskedFilter::Unsupported;
-            };
-            arrays.push(arr);
-        }
-        return FastMaskedFilter::Matched(arrays);
+        return finish_strided_64_filter(&dts, &srcs, start, stride);
     }
-    let mut bufs: Vec<Vec<u64>> = raw_cols
+    let mut bufs: Vec<Vec<u64>> = srcs
         .iter()
         .map(|_| Vec::with_capacity(keys.len() / 2))
         .collect();
-    for (i, &k) in keys.iter().enumerate() {
-        if (k & mask) == expected {
-            for (dst, &(_, src)) in bufs.iter_mut().zip(&raw_cols) {
-                dst.push(src[i]);
-            }
-        }
-    }
-    if bufs[0].is_empty() {
-        return FastMaskedFilter::Empty;
-    }
-    let mut arrays = Vec::with_capacity(raw_cols.len());
-    for ((dt, _), words) in raw_cols.into_iter().zip(bufs) {
-        let Some(arr) = make_raw_64_array(dt, words) else {
-            return FastMaskedFilter::Unsupported;
-        };
-        arrays.push(arr);
-    }
-    FastMaskedFilter::Matched(arrays)
+    append_masked_u64_rows(keys, mask, expected, &srcs, &mut bufs);
+    finish_raw_64_filter(&dts, bufs)
 }

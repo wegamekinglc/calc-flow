@@ -1519,6 +1519,21 @@ async fn branchless_int64_and_int32_overflow_falls_back_to_datafusion() {
 }
 
 fn make_p9_s32_test_batch(rows: usize) -> (RecordBatch, Batch) {
+    const PROB_PREFIX: &[Option<f64>] = &[
+        None,
+        Some(0.0),
+        Some(1.0),
+        Some(-0.1),
+        Some(1.2),
+        Some(f64::NAN),
+        Some(0.0001),
+        Some(0.02424),
+        Some(0.02425),
+        Some(0.5),
+        Some(0.97575),
+        Some(0.97576),
+        Some(0.9999),
+    ];
     let schema = Arc::new(Schema::new(vec![
         Field::new("seq", DataType::UInt64, false),
         Field::new("i64_v", DataType::Int64, true),
@@ -1530,21 +1545,10 @@ fn make_p9_s32_test_batch(rows: usize) -> (RecordBatch, Batch) {
         Field::new("sym", DataType::Utf8, true),
     ]));
     let probs: Vec<Option<f64>> = (0..rows)
-        .map(|i| match i {
-            0 => None,
-            1 => Some(0.0),
-            2 => Some(1.0),
-            3 => Some(-0.1),
-            4 => Some(1.2),
-            5 => Some(f64::NAN),
-            6 => Some(0.0001),
-            7 => Some(0.02424),
-            8 => Some(0.02425),
-            9 => Some(0.5),
-            10 => Some(0.97575),
-            11 => Some(0.97576),
-            12 => Some(0.9999),
-            _ => Some(0.001 + (f64::from(u32::try_from(i % 997).unwrap()) / 998.0) * 0.998),
+        .map(|i| {
+            PROB_PREFIX.get(i).copied().unwrap_or_else(|| {
+                Some(0.001 + (f64::from(u32::try_from(i % 997).unwrap()) / 998.0) * 0.998)
+            })
         })
         .collect();
     let rec = RecordBatch::try_new(

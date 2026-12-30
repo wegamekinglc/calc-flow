@@ -454,6 +454,20 @@ fn dispatch_i64_bin3(
     }
 }
 
+#[inline]
+fn eval_i64_bin2_slice(
+    op: IntArith,
+    sa: &[i64],
+    sb: &[i64],
+) -> Option<Result<Vec<i64>, EvalFallback>> {
+    match op {
+        IntArith::Add => Some(i64_bin2_loop::<OP_ADD>(sa, sb)),
+        IntArith::Sub => Some(i64_bin2_loop::<OP_SUB>(sa, sb)),
+        IntArith::Mul => Some(i64_bin2_loop::<OP_MUL>(sa, sb)),
+        IntArith::Rem => None,
+    }
+}
+
 /// Attempts a single-pass zero-memset branchless evaluation for non-null `IntExpr`.
 pub(super) fn try_fused_int_array(
     expr: &IntExpr,
@@ -467,16 +481,11 @@ pub(super) fn try_fused_int_array(
         return None;
     }
     let out = match (left.as_ref(), right.as_ref()) {
-        (IntExpr::Col(a), IntExpr::Col(b)) => {
-            let sa = &i64_col(batch, *a).values()[range.clone()];
-            let sb = &i64_col(batch, *b).values()[range.clone()];
-            match op {
-                IntArith::Add => i64_bin2_loop::<OP_ADD>(sa, sb),
-                IntArith::Sub => i64_bin2_loop::<OP_SUB>(sa, sb),
-                IntArith::Mul => i64_bin2_loop::<OP_MUL>(sa, sb),
-                IntArith::Rem => return None,
-            }
-        }
+        (IntExpr::Col(a), IntExpr::Col(b)) => eval_i64_bin2_slice(
+            *op,
+            &i64_col(batch, *a).values()[range.clone()],
+            &i64_col(batch, *b).values()[range.clone()],
+        )?,
         (
             IntExpr::Binary {
                 op: op1,

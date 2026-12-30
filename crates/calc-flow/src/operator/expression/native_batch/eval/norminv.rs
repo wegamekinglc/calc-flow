@@ -83,28 +83,37 @@ fn acklam_scalar(p: f64) -> Option<f64> {
     Some(val)
 }
 
+#[inline]
+fn eval_norminv_masked(probs: &[f64], mask: &NullBuffer) -> (Vec<f64>, Option<NullBuffer>) {
+    let n = probs.len();
+    let mut out = vec![0.0_f64; n];
+    let mut any_null = false;
+    let mut valid = BooleanBufferBuilder::new(n);
+    for i in 0..n {
+        if mask.is_valid(i)
+            && let Some(v) = acklam_scalar(probs[i])
+        {
+            out[i] = v;
+            valid.append(true);
+        } else {
+            any_null = true;
+            valid.append(false);
+        }
+    }
+    (out, any_null.then(|| NullBuffer::new(valid.finish())))
+}
+
+#[inline]
 fn eval_norminv_values(
     probs: &[f64],
     in_nulls: Option<&NullBuffer>,
 ) -> (Vec<f64>, Option<NullBuffer>) {
+    if let Some(mask) = in_nulls {
+        return eval_norminv_masked(probs, mask);
+    }
     let n = probs.len();
     let mut out = vec![0.0_f64; n];
     let mut any_null = false;
-    if let Some(mask) = in_nulls {
-        let mut valid = BooleanBufferBuilder::new(n);
-        for i in 0..n {
-            if mask.is_valid(i)
-                && let Some(v) = acklam_scalar(probs[i])
-            {
-                out[i] = v;
-                valid.append(true);
-            } else {
-                any_null = true;
-                valid.append(false);
-            }
-        }
-        return (out, any_null.then(|| NullBuffer::new(valid.finish())));
-    }
     for (dst, &p) in out.iter_mut().zip(probs) {
         if let Some(v) = acklam_scalar(p) {
             *dst = v;
@@ -283,6 +292,35 @@ fn match_neg_tail_ratio(expr: &FloatExpr, inner_arg: &FloatExpr) -> bool {
     }
 }
 
+fn match_mul_pair(expr: &FloatExpr) -> Option<(&FloatExpr, &FloatExpr)> {
+    let FloatExpr::Binary {
+        op: BinArith::Mul,
+        left,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    Some((left, right))
+}
+
+fn match_middle_den(den_add: &FloatExpr, r_expected: &FloatExpr) -> bool {
+    let FloatExpr::Binary {
+        op: BinArith::Add,
+        left: den_mul,
+        right: den_one,
+    } = den_add
+    else {
+        return false;
+    };
+    let Some((den_poly, r_node)) = match_mul_pair(den_mul) else {
+        return false;
+    };
+    f64_lit_eq(den_one, 1.0)
+        && float_leaf_eq(r_node, r_expected)
+        && match_horner(den_poly, r_expected, &MID_DEN)
+}
+
 fn match_middle_ratio(expr: &FloatExpr, prob: &FloatExpr) -> bool {
     let q_expected = FloatExpr::Binary {
         op: BinArith::Sub,
@@ -302,35 +340,12 @@ fn match_middle_ratio(expr: &FloatExpr, prob: &FloatExpr) -> bool {
     else {
         return false;
     };
-    let FloatExpr::Binary {
-        op: BinArith::Mul,
-        left: num_poly,
-        right: q_node,
-    } = num_mul.as_ref()
-    else {
+    let Some((num_poly, q_node)) = match_mul_pair(num_mul) else {
         return false;
     };
-    let FloatExpr::Binary {
-        op: BinArith::Add,
-        left: den_mul,
-        right: den_one,
-    } = den_add.as_ref()
-    else {
-        return false;
-    };
-    let FloatExpr::Binary {
-        op: BinArith::Mul,
-        left: den_poly,
-        right: r_node,
-    } = den_mul.as_ref()
-    else {
-        return false;
-    };
-    f64_lit_eq(den_one, 1.0)
-        && float_leaf_eq(q_node, &q_expected)
-        && float_leaf_eq(r_node, &r_expected)
+    float_leaf_eq(q_node, &q_expected)
         && match_horner(num_poly, &r_expected, &MID_NUM)
-        && match_horner(den_poly, &r_expected, &MID_DEN)
+        && match_middle_den(den_add, &r_expected)
 }
 
 fn match_cmp_lit(cond: &BoolExpr, op: CmpOp, prob: &FloatExpr, lit: f64) -> bool {
@@ -359,6 +374,34 @@ fn extract_open_unit_prob(cond: &BoolExpr) -> Option<&FloatExpr> {
     Some(p1)
 }
 
+fn extract_single_case(expr: &FloatExpr) -> Option<(&BoolExpr, &FloatExpr, &FloatExpr)> {
+    let FloatExpr::Case {
+        branches,
+        else_expr: Some(else_expr),
+    } = expr
+    else {
+        return None;
+    };
+    let [(cond, then_expr)] = branches.as_slice() else {
+        return None;
+    };
+    Some((cond, then_expr, else_expr))
+}
+
+fn match_upper_and_middle(expr: &FloatExpr, prob: &FloatExpr) -> bool {
+    let Some((hi_cond, hi_then, mid_expr)) = extract_single_case(expr) else {
+        return false;
+    };
+    let one_minus_p = FloatExpr::Binary {
+        op: BinArith::Sub,
+        left: Box::new(FloatExpr::Lit(1.0)),
+        right: Box::new(prob.clone()),
+    };
+    match_cmp_lit(hi_cond, CmpOp::Gt, prob, P_HIGH)
+        && match_neg_tail_ratio(hi_then, &one_minus_p)
+        && match_middle_ratio(mid_expr, prob)
+}
+
 /// Recognizes the exact Acklam rational quantile `CASE WHEN` tree lowered by
 /// `calc_flow.symbolic.row.norminv(x)` and collapses it to `FloatExpr::NormInv`.
 pub(in crate::operator::expression::native_batch) fn try_match_norminv(
@@ -372,37 +415,10 @@ pub(in crate::operator::expression::native_batch) fn try_match_norminv(
         return None;
     }
     let prob = extract_open_unit_prob(outer_cond)?;
-    let FloatExpr::Case {
-        branches: low_br,
-        else_expr: Some(low_else),
-    } = outer_then
-    else {
-        return None;
-    };
-    let [(low_cond, low_then)] = low_br.as_slice() else {
-        return None;
-    };
-    if !match_cmp_lit(low_cond, CmpOp::Lt, prob, P_LOW) || !match_tail_ratio(low_then, prob) {
-        return None;
-    }
-    let FloatExpr::Case {
-        branches: hi_br,
-        else_expr: Some(mid_expr),
-    } = low_else.as_ref()
-    else {
-        return None;
-    };
-    let [(hi_cond, hi_then)] = hi_br.as_slice() else {
-        return None;
-    };
-    let one_minus_p = FloatExpr::Binary {
-        op: BinArith::Sub,
-        left: Box::new(FloatExpr::Lit(1.0)),
-        right: Box::new(prob.clone()),
-    };
-    if !match_cmp_lit(hi_cond, CmpOp::Gt, prob, P_HIGH)
-        || !match_neg_tail_ratio(hi_then, &one_minus_p)
-        || !match_middle_ratio(mid_expr, prob)
+    let (low_cond, low_then, low_else) = extract_single_case(outer_then)?;
+    if !match_cmp_lit(low_cond, CmpOp::Lt, prob, P_LOW)
+        || !match_tail_ratio(low_then, prob)
+        || !match_upper_and_middle(low_else, prob)
     {
         return None;
     }

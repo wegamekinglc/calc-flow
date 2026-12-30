@@ -129,6 +129,26 @@ impl SyncExpressionOperator {
         self.inner.stream_runtime_initialized()
     }
 
+    #[inline]
+    fn evaluate_compiled_batch(
+        &mut self,
+        batch: &Batch,
+        context: &SyncContext<'_>,
+        missing_msg: &str,
+    ) -> Result<Batch> {
+        let Some(compiled) = &self.compiled else {
+            return Err(CalcFlowError::Internal {
+                message: missing_msg.into(),
+            });
+        };
+        compiled.evaluate_sync(
+            self.state.as_mut().expect("compiled expression state"),
+            batch,
+            context.operator_id(),
+            context,
+        )
+    }
+
     fn evaluate_batch(
         &mut self,
         batch: &Batch,
@@ -140,36 +160,20 @@ impl SyncExpressionOperator {
             let shell = (!projection.shares_input_schema(batch))
                 .then(|| out.take_table_shell())
                 .flatten();
-            projection.apply(batch, context.operator_id(), shell)
-        } else if let Some(native) = &self.native {
+            return projection.apply(batch, context.operator_id(), shell);
+        }
+        if let Some(native) = &self.native {
             self.inner.input_ports[0].validate_fast(batch, &self.input_endpoint)?;
             if let Some(output) = native.try_execute_sync(batch)? {
                 return Ok(output);
             }
-            if let Some(compiled) = &self.compiled {
-                compiled.evaluate_sync(
-                    self.state.as_mut().expect("compiled expression state"),
-                    batch,
-                    context.operator_id(),
-                    context,
-                )
-            } else {
-                Err(CalcFlowError::Internal {
-                    message: "prepared sync expression has no fallback program".into(),
-                })
-            }
-        } else if let Some(compiled) = &self.compiled {
-            compiled.evaluate_sync(
-                self.state.as_mut().expect("compiled expression state"),
+            return self.evaluate_compiled_batch(
                 batch,
-                context.operator_id(),
                 context,
-            )
-        } else {
-            Err(CalcFlowError::Internal {
-                message: "prepared sync expression has no program".into(),
-            })
+                "prepared sync expression has no fallback program",
+            );
         }
+        self.evaluate_compiled_batch(batch, context, "prepared sync expression has no program")
     }
 }
 
@@ -442,24 +446,11 @@ impl ExpressionOperator {
         self.stream_state.is_initialized()
     }
 
-    /// Compiles the stream program once, retaining the async operator when the
-    /// physical plan is not a supported row-local expression.
-    pub(crate) async fn prepare_sync(
+    async fn prepare_non_projection_sync(
         mut self,
+        input: SchemaRef,
         context: &PrepareContext<'_>,
     ) -> Result<PreparedExpression> {
-        context.check_cancelled()?;
-        if self.has_stream_udfs() {
-            return Ok(PreparedExpression::Async(self));
-        }
-        let input = self.input_ports[0].schema().cloned();
-        let projection = self.prepared_column_projection(input.as_ref());
-        if let Some(projection) = projection {
-            return prepare_sync_expression(self, Some(projection), None, None, context).await;
-        }
-        let Some(input) = input else {
-            return Ok(PreparedExpression::Async(self));
-        };
         let compiled = self
             .stream_state
             .runtime()?
@@ -474,19 +465,38 @@ impl ExpressionOperator {
                 .as_deref()
                 .and_then(|tpl| tpl.try_bind_sync(&input, expected))
                 .map(Arc::new);
-            prepare_sync_expression(self, None, Some(compiled), native, context).await
-        } else {
-            if let Some(expected) = self.output_ports[0].schema()
-                && let Some(native) = self
-                    .native_batch
-                    .as_deref()
-                    .and_then(|tpl| tpl.try_bind_sync(&input, Some(expected)))
-                    .map(Arc::new)
-            {
-                return prepare_sync_expression(self, None, None, Some(native), context).await;
-            }
-            Ok(PreparedExpression::Async(self))
+            return prepare_sync_expression(self, None, Some(compiled), native, context).await;
         }
+        if let Some(expected) = self.output_ports[0].schema()
+            && let Some(native) = self
+                .native_batch
+                .as_deref()
+                .and_then(|tpl| tpl.try_bind_sync(&input, Some(expected)))
+                .map(Arc::new)
+        {
+            return prepare_sync_expression(self, None, None, Some(native), context).await;
+        }
+        Ok(PreparedExpression::Async(self))
+    }
+
+    /// Compiles the stream program once, retaining the async operator when the
+    /// physical plan is not a supported row-local expression.
+    pub(crate) async fn prepare_sync(
+        self,
+        context: &PrepareContext<'_>,
+    ) -> Result<PreparedExpression> {
+        context.check_cancelled()?;
+        if self.has_stream_udfs() {
+            return Ok(PreparedExpression::Async(self));
+        }
+        let input = self.input_ports[0].schema().cloned();
+        if let Some(projection) = self.prepared_column_projection(input.as_ref()) {
+            return prepare_sync_expression(self, Some(projection), None, None, context).await;
+        }
+        let Some(input) = input else {
+            return Ok(PreparedExpression::Async(self));
+        };
+        Box::pin(self.prepare_non_projection_sync(input, context)).await
     }
 
     pub(crate) fn is_pure_column_projection(&self) -> bool {

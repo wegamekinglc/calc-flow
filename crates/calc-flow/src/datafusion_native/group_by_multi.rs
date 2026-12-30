@@ -146,24 +146,28 @@ fn resolve_through_inner<'a>(
     unwrapped
 }
 
-fn unwrap_ts_cast(mut expr: &Expr) -> &Expr {
-    loop {
-        expr = unwrap_alias(expr);
-        match expr {
-            Expr::Cast(cast) if matches!(cast.field.data_type(), DataType::Timestamp(..)) => {
-                expr = &cast.expr;
-            }
-            Expr::TryCast(cast) if matches!(cast.field.data_type(), DataType::Timestamp(..)) => {
-                expr = &cast.expr;
-            }
-            Expr::ScalarFunction(func)
-                if func.name().eq_ignore_ascii_case("arrow_cast") && func.args.len() == 2 =>
-            {
-                expr = &func.args[0];
-            }
-            _ => return expr,
+fn step_ts_cast(expr: &Expr) -> Option<&Expr> {
+    match unwrap_alias(expr) {
+        Expr::Cast(cast) if matches!(cast.field.data_type(), DataType::Timestamp(..)) => {
+            Some(&cast.expr)
         }
+        Expr::TryCast(cast) if matches!(cast.field.data_type(), DataType::Timestamp(..)) => {
+            Some(&cast.expr)
+        }
+        Expr::ScalarFunction(func)
+            if func.name().eq_ignore_ascii_case("arrow_cast") && func.args.len() == 2 =>
+        {
+            Some(&func.args[0])
+        }
+        _ => None,
     }
+}
+
+fn unwrap_ts_cast(mut expr: &Expr) -> &Expr {
+    while let Some(inner) = step_ts_cast(expr) {
+        expr = inner;
+    }
+    unwrap_alias(expr)
 }
 
 fn nanos_to_unit(nanos: i128, unit: TimeUnit) -> Option<i64> {
@@ -190,49 +194,55 @@ fn unwrap_any_cast(mut expr: &Expr) -> &Expr {
     }
 }
 
+fn days_and_nanos_stride(days: i32, nanos: i128, unit: TimeUnit) -> Option<i64> {
+    let total = i128::from(days)
+        .checked_mul(86_400_000_000_000)?
+        .checked_add(nanos)?;
+    nanos_to_unit(total, unit)
+}
+
 fn interval_stride(expr: &Expr, unit: TimeUnit) -> Option<i64> {
     match unwrap_any_cast(expr) {
         Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(iv)), _) if iv.months == 0 => {
-            let total_nanos = i128::from(iv.days)
-                .checked_mul(86_400_000_000_000)?
-                .checked_add(i128::from(iv.nanoseconds))?;
-            nanos_to_unit(total_nanos, unit)
+            days_and_nanos_stride(iv.days, i128::from(iv.nanoseconds), unit)
         }
         Expr::Literal(ScalarValue::IntervalDayTime(Some(iv)), _) => {
-            let total_nanos = i128::from(iv.days)
-                .checked_mul(86_400_000_000_000)?
-                .checked_add(i128::from(iv.milliseconds).checked_mul(1_000_000)?)?;
-            nanos_to_unit(total_nanos, unit)
+            let nanos = i128::from(iv.milliseconds).checked_mul(1_000_000)?;
+            days_and_nanos_stride(iv.days, nanos, unit)
         }
         _ => None,
     }
 }
 
+const fn time_unit_scale(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
+const fn extract_scalar_ts(val: &ScalarValue) -> Option<(i64, TimeUnit)> {
+    match *val {
+        ScalarValue::TimestampSecond(Some(v), _) => Some((v, TimeUnit::Second)),
+        ScalarValue::TimestampMillisecond(Some(v), _) => Some((v, TimeUnit::Millisecond)),
+        ScalarValue::TimestampMicrosecond(Some(v), _) => Some((v, TimeUnit::Microsecond)),
+        ScalarValue::TimestampNanosecond(Some(v), _) => Some((v, TimeUnit::Nanosecond)),
+        _ => None,
+    }
+}
+
 fn scalar_ts_in_unit(val: &ScalarValue, target: TimeUnit) -> Option<i64> {
-    let (raw, src_unit) = match *val {
-        ScalarValue::TimestampSecond(Some(v), _) => (v, TimeUnit::Second),
-        ScalarValue::TimestampMillisecond(Some(v), _) => (v, TimeUnit::Millisecond),
-        ScalarValue::TimestampMicrosecond(Some(v), _) => (v, TimeUnit::Microsecond),
-        ScalarValue::TimestampNanosecond(Some(v), _) => (v, TimeUnit::Nanosecond),
-        _ => return None,
-    };
+    let (raw, src_unit) = extract_scalar_ts(val)?;
     if src_unit == target {
         return Some(raw);
     }
-    let scale = |u: TimeUnit| -> i128 {
-        match u {
-            TimeUnit::Second => 1_000_000_000,
-            TimeUnit::Millisecond => 1_000_000,
-            TimeUnit::Microsecond => 1_000,
-            TimeUnit::Nanosecond => 1,
-        }
-    };
-    let nanos = i128::from(raw).checked_mul(scale(src_unit))?;
-    let div = scale(target);
-    if nanos % div != 0 {
-        return None;
-    }
-    i64::try_from(nanos / div).ok()
+    let nanos = i128::from(raw).checked_mul(time_unit_scale(src_unit))?;
+    let div = time_unit_scale(target);
+    (nanos % div == 0)
+        .then(|| i64::try_from(nanos / div).ok())
+        .flatten()
 }
 
 fn parse_origin(expr: &Expr, unit: TimeUnit) -> Option<i64> {
@@ -260,43 +270,67 @@ fn parse_origin(expr: &Expr, unit: TimeUnit) -> Option<i64> {
     None
 }
 
+fn resolve_date_bin_ts_col(
+    arg: &Expr,
+    scan_proj: Option<&[usize]>,
+    input_schema: &Schema,
+    out_unit: TimeUnit,
+) -> Option<usize> {
+    let Expr::Column(ts_col) = unwrap_ts_cast(arg) else {
+        return None;
+    };
+    let col = col_idx(ts_col.name(), scan_proj, input_schema)?;
+    matches!(input_schema.field(col).data_type(), DataType::Timestamp(u, _) if *u == out_unit)
+        .then_some(col)
+}
+
+fn unwrap_date_bin_func(expr: &Expr) -> Option<&datafusion::logical_expr::expr::ScalarFunction> {
+    let Expr::ScalarFunction(func) = unwrap_ts_cast(expr) else {
+        return None;
+    };
+    (func.name().eq_ignore_ascii_case("date_bin") && (2..=3).contains(&func.args.len()))
+        .then_some(func)
+}
+
 fn parse_date_bin(
     expr: &Expr,
     scan_proj: Option<&[usize]>,
     input_schema: &Schema,
     out_type: &DataType,
 ) -> Option<KeyExpr> {
-    let DataType::Timestamp(out_unit, _) = out_type else {
+    let DataType::Timestamp(out_unit, _) = *out_type else {
         return None;
     };
-    let Expr::ScalarFunction(func) = unwrap_ts_cast(expr) else {
-        return None;
-    };
-    if !func.name().eq_ignore_ascii_case("date_bin") || !(2..=3).contains(&func.args.len()) {
-        return None;
-    }
-    let Expr::Column(ts_col) = unwrap_ts_cast(&func.args[1]) else {
-        return None;
-    };
-    let col = col_idx(ts_col.name(), scan_proj, input_schema)?;
-    let DataType::Timestamp(in_unit, _) = input_schema.field(col).data_type() else {
-        return None;
-    };
-    if in_unit != out_unit {
-        return None;
-    }
-    let stride = interval_stride(&func.args[0], *in_unit)?;
+    let func = unwrap_date_bin_func(expr)?;
+    let col = resolve_date_bin_ts_col(&func.args[1], scan_proj, input_schema, out_unit)?;
+    let stride = interval_stride(&func.args[0], out_unit)?;
     let origin = match func.args.get(2) {
         None => 0,
-        Some(orig_expr) => parse_origin(orig_expr, *in_unit)?,
+        Some(orig_expr) => parse_origin(orig_expr, out_unit)?,
     };
     Some(KeyExpr::DateBin {
         col,
-        unit: *in_unit,
+        unit: out_unit,
         stride,
         origin,
         out_type: out_type.clone(),
     })
+}
+
+fn parse_column_key(col: usize, dt: &DataType, agg_field_type: &DataType) -> Option<KeyExpr> {
+    match dt {
+        DataType::Utf8 => Some(KeyExpr::Utf8(col)),
+        DataType::Int64 => Some(KeyExpr::Int64(col)),
+        DataType::UInt64 => Some(KeyExpr::UInt64(col)),
+        DataType::Timestamp(unit, _) if matches!(agg_field_type, DataType::Timestamp(u, _) if u == unit) => {
+            Some(KeyExpr::Timestamp {
+                col,
+                unit: *unit,
+                out_type: agg_field_type.clone(),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_key_expr(
@@ -307,19 +341,7 @@ fn parse_key_expr(
 ) -> Option<KeyExpr> {
     if let Expr::Column(c) = unwrap_alias(expr) {
         let col = col_idx(c.name(), scan_proj, input_schema)?;
-        return match input_schema.field(col).data_type() {
-            DataType::Utf8 => Some(KeyExpr::Utf8(col)),
-            DataType::Int64 => Some(KeyExpr::Int64(col)),
-            DataType::UInt64 => Some(KeyExpr::UInt64(col)),
-            DataType::Timestamp(unit, _) if matches!(agg_field_type, DataType::Timestamp(u, _) if u == unit) => {
-                Some(KeyExpr::Timestamp {
-                    col,
-                    unit: *unit,
-                    out_type: agg_field_type.clone(),
-                })
-            }
-            _ => None,
-        };
+        return parse_column_key(col, input_schema.field(col).data_type(), agg_field_type);
     }
     parse_date_bin(expr, scan_proj, input_schema, agg_field_type)
 }
@@ -366,6 +388,26 @@ fn match_outer_proj_source(
     None
 }
 
+fn validate_multi_output_field(
+    src: MultiOutputSource,
+    field_dt: &DataType,
+    keys: &mut [KeyExpr],
+    aggs: &[AggOp],
+) -> bool {
+    match src {
+        MultiOutputSource::Key(i) => {
+            if let KeyExpr::DateBin { unit, out_type, .. } = &mut keys[i]
+                && let DataType::Timestamp(out_u, _) = field_dt
+                && out_u == unit
+            {
+                *out_type = field_dt.clone();
+            }
+            field_dt == &keys[i].output_type()
+        }
+        MultiOutputSource::Agg(i) => field_dt == &aggs[i].output_type(),
+    }
+}
+
 fn resolve_multi_outputs(
     outer_proj: Option<&[Expr]>,
     agg: &Aggregate,
@@ -388,33 +430,65 @@ fn resolve_multi_outputs(
         return None;
     }
     for (&src, field) in sources.iter().zip(out_schema.fields()) {
-        match src {
-            MultiOutputSource::Key(i) => {
-                if let KeyExpr::DateBin { unit, out_type, .. } = &mut keys[i]
-                    && let DataType::Timestamp(out_u, _) = field.data_type()
-                    && out_u == unit
-                {
-                    *out_type = field.data_type().clone();
-                }
-                if field.data_type() != &keys[i].output_type() {
-                    return None;
-                }
-            }
-            MultiOutputSource::Agg(i) => {
-                if field.data_type() != &aggs[i].output_type() {
-                    return None;
-                }
-            }
+        if !validate_multi_output_field(src, field.data_type(), keys, aggs) {
+            return None;
         }
     }
     Some(sources)
 }
 
-pub(super) fn match_multi_spec<'a>(
-    logical: &LogicalPlan,
-    tables: &'a std::collections::BTreeMap<String, Batch>,
+fn effective_key_field_type<'a>(field_dt: &'a DataType, out_schema: &'a Schema) -> &'a DataType {
+    if !matches!(field_dt, DataType::Timestamp(..)) {
+        return field_dt;
+    }
+    out_schema
+        .fields()
+        .iter()
+        .find(|f| matches!(f.data_type(), DataType::Timestamp(..)))
+        .map_or(field_dt, |f| f.data_type())
+}
+
+fn parse_multi_keys(
+    matched: &MatchedAggPlan<'_>,
+    scan_proj: Option<&[usize]>,
+    input_schema: &Schema,
     out_schema: &Schema,
-) -> Option<(MultiGroupBySpec, &'a Batch)> {
+) -> Option<Vec<KeyExpr>> {
+    let mut keys = Vec::with_capacity(matched.agg.group_expr.len());
+    for (i, gexpr) in matched.agg.group_expr.iter().enumerate() {
+        let resolved = resolve_through_inner(gexpr, matched.inner_proj);
+        let field_dt = matched.agg.schema.field(i).data_type();
+        let effective_dt = effective_key_field_type(field_dt, out_schema);
+        keys.push(parse_key_expr(
+            resolved,
+            scan_proj,
+            input_schema,
+            effective_dt,
+        )?);
+    }
+    Some(keys)
+}
+
+fn parse_multi_aggs(
+    matched: &MatchedAggPlan<'_>,
+    scan_proj: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<Vec<AggOp>> {
+    matched
+        .agg
+        .aggr_expr
+        .iter()
+        .map(|aexpr| {
+            let resolved = resolve_agg_through_inner(aexpr, matched.inner_proj);
+            parse_agg_expr(&resolved, scan_proj, input_schema)
+        })
+        .collect()
+}
+
+fn match_multi_input<'a, 'b>(
+    logical: &'a LogicalPlan,
+    tables: &'b std::collections::BTreeMap<String, Batch>,
+) -> Option<(MatchedAggPlan<'a>, &'b Batch, &'b Schema)> {
     if tables.len() != 1 {
         return None;
     }
@@ -423,39 +497,22 @@ pub(super) fn match_multi_spec<'a>(
         .get(matched.scan.table_name.table())
         .filter(|t| t.num_rows() > 0)?;
     let input_schema = table.table_payload().ok()?.schema();
-    let scan_proj = matched.scan.projection.as_deref();
-    if matched.agg.group_expr.is_empty()
-        || matched.agg.group_expr.len() > 2
-        || matched.agg.aggr_expr.is_empty()
-    {
+    if !(1..=2).contains(&matched.agg.group_expr.len()) || matched.agg.aggr_expr.is_empty() {
         return None;
     }
+    Some((matched, table, input_schema))
+}
+
+pub(super) fn match_multi_spec<'a>(
+    logical: &LogicalPlan,
+    tables: &'a std::collections::BTreeMap<String, Batch>,
+    out_schema: &Schema,
+) -> Option<(MultiGroupBySpec, &'a Batch)> {
+    let (matched, table, input_schema) = match_multi_input(logical, tables)?;
+    let scan_proj = matched.scan.projection.as_deref();
     let filter = parse_filters(&matched.filters, scan_proj, input_schema).ok()?;
-    let mut keys = Vec::with_capacity(matched.agg.group_expr.len());
-    for (i, gexpr) in matched.agg.group_expr.iter().enumerate() {
-        let resolved = resolve_through_inner(gexpr, matched.inner_proj);
-        let field_dt = matched.agg.schema.field(i).data_type();
-        let effective_dt = if matches!(field_dt, DataType::Timestamp(..)) {
-            out_schema
-                .fields()
-                .iter()
-                .find(|f| matches!(f.data_type(), DataType::Timestamp(..)))
-                .map_or(field_dt, |f| f.data_type())
-        } else {
-            field_dt
-        };
-        keys.push(parse_key_expr(
-            resolved,
-            scan_proj,
-            input_schema,
-            effective_dt,
-        )?);
-    }
-    let mut aggs = Vec::with_capacity(matched.agg.aggr_expr.len());
-    for aexpr in &matched.agg.aggr_expr {
-        let resolved = resolve_agg_through_inner(aexpr, matched.inner_proj);
-        aggs.push(parse_agg_expr(&resolved, scan_proj, input_schema)?);
-    }
+    let mut keys = parse_multi_keys(&matched, scan_proj, input_schema, out_schema)?;
+    let aggs = parse_multi_aggs(&matched, scan_proj, input_schema)?;
     let outputs = resolve_multi_outputs(
         matched.outer_proj,
         matched.agg,
@@ -564,68 +621,166 @@ struct MonotonicDateBin<'a> {
     bin_out_type: &'a DataType,
 }
 
-fn detect_monotonic_utf8_date_bin<'a>(
-    spec: &'a MultiGroupBySpec,
-    batches: &[RecordBatch],
-) -> Option<MonotonicDateBin<'a>> {
+fn extract_monotonic_utf8_date_bin(spec: &MultiGroupBySpec) -> Option<MonotonicDateBin<'_>> {
     if spec.filter.is_some() || spec.keys.len() != 2 {
         return None;
     }
-    let (entity_key_idx, entity_col, ts_col, unit, stride, origin, bin_out_type) =
-        match (&spec.keys[0], &spec.keys[1]) {
-            (
-                KeyExpr::Utf8(ec),
-                KeyExpr::DateBin {
-                    col,
-                    unit,
-                    stride,
-                    origin,
-                    out_type,
-                },
-            ) => (0, *ec, *col, *unit, *stride, *origin, out_type),
-            (
-                KeyExpr::DateBin {
-                    col,
-                    unit,
-                    stride,
-                    origin,
-                    out_type,
-                },
-                KeyExpr::Utf8(ec),
-            ) => (1, *ec, *col, *unit, *stride, *origin, out_type),
-            _ => return None,
-        };
-    // Verify non-null entity and non-null monotonic timestamps across all batches.
+    match (&spec.keys[0], &spec.keys[1]) {
+        (
+            KeyExpr::Utf8(entity_col),
+            KeyExpr::DateBin {
+                col: ts_col,
+                unit,
+                stride,
+                origin,
+                out_type: bin_out_type,
+            },
+        ) => Some(MonotonicDateBin {
+            entity_key_idx: 0,
+            entity_col: *entity_col,
+            ts_col: *ts_col,
+            unit: *unit,
+            stride: *stride,
+            origin: *origin,
+            bin_out_type,
+        }),
+        (
+            KeyExpr::DateBin {
+                col: ts_col,
+                unit,
+                stride,
+                origin,
+                out_type: bin_out_type,
+            },
+            KeyExpr::Utf8(entity_col),
+        ) => Some(MonotonicDateBin {
+            entity_key_idx: 1,
+            entity_col: *entity_col,
+            ts_col: *ts_col,
+            unit: *unit,
+            stride: *stride,
+            origin: *origin,
+            bin_out_type,
+        }),
+        _ => None,
+    }
+}
+
+fn check_monotonic_batch(
+    batch: &RecordBatch,
+    cfg: &MonotonicDateBin<'_>,
+    prev_last: i64,
+) -> Option<(i64, i64)> {
+    if batch.column(cfg.entity_col).null_count() != 0 || batch.column(cfg.ts_col).null_count() != 0
+    {
+        return None;
+    }
+    let ts = ts_slice(batch, cfg.ts_col, cfg.unit)?;
+    if ts[0] < prev_last || !ts.is_sorted() {
+        return None;
+    }
+    Some((ts[0], *ts.last()?))
+}
+
+fn verify_monotonic_range(
+    batches: &[RecordBatch],
+    cfg: &MonotonicDateBin<'_>,
+) -> Option<(i64, i64)> {
+    let mut first_ts = None;
     let mut prev_last = i64::MIN;
     for b in batches {
         if b.num_rows() == 0 {
             continue;
         }
-        if b.column(entity_col).null_count() != 0 || b.column(ts_col).null_count() != 0 {
-            return None;
-        }
-        let ts = ts_slice(b, ts_col, unit)?;
-        if ts[0] < prev_last || !ts.is_sorted() {
-            return None;
-        }
-        prev_last = *ts.last()?;
+        let (first, last) = check_monotonic_batch(b, cfg, prev_last)?;
+        first_ts.get_or_insert(first);
+        prev_last = last;
     }
-    // Ensure origin/stride arithmetic cannot overflow on [min_ts, max_ts].
-    let first_ts = batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .and_then(|b| ts_slice(b, ts_col, unit)?.first().copied())?;
-    date_bin_value(first_ts, stride, origin)?;
-    date_bin_value(prev_last, stride, origin)?.checked_add(stride)?;
-    Some(MonotonicDateBin {
-        entity_key_idx,
-        entity_col,
-        ts_col,
-        unit,
-        stride,
-        origin,
-        bin_out_type,
-    })
+    Some((first_ts?, prev_last))
+}
+
+fn detect_monotonic_utf8_date_bin<'a>(
+    spec: &'a MultiGroupBySpec,
+    batches: &[RecordBatch],
+) -> Option<MonotonicDateBin<'a>> {
+    let cfg = extract_monotonic_utf8_date_bin(spec)?;
+    let (first_ts, last_ts) = verify_monotonic_range(batches, &cfg)?;
+    date_bin_value(first_ts, cfg.stride, cfg.origin)?;
+    date_bin_value(last_ts, cfg.stride, cfg.origin)?.checked_add(cfg.stride)?;
+    Some(cfg)
+}
+
+fn bin_at_global_row(
+    batches: &[RecordBatch],
+    prefix: &[usize],
+    cfg: &MonotonicDateBin<'_>,
+    global_row: usize,
+) -> i64 {
+    let bi = prefix.partition_point(|&p| p <= global_row) - 1;
+    let local = global_row - prefix[bi];
+    let ts = ts_slice(&batches[bi], cfg.ts_col, cfg.unit).unwrap()[local];
+    date_bin_value(ts, cfg.stride, cfg.origin).unwrap()
+}
+
+fn next_bin_boundary(
+    batches: &[RecordBatch],
+    prefix: &[usize],
+    cfg: &MonotonicDateBin<'_>,
+    target: usize,
+    total_rows: usize,
+) -> usize {
+    let start_bin = bin_at_global_row(batches, prefix, cfg, target);
+    let mut lo = target;
+    let mut hi = total_rows;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if bin_at_global_row(batches, prefix, cfg, mid) == start_bin {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn compute_bin_cuts(
+    batches: &[RecordBatch],
+    prefix: &[usize],
+    cfg: &MonotonicDateBin<'_>,
+    lanes: usize,
+    total_rows: usize,
+) -> Vec<usize> {
+    let mut cuts = vec![0_usize];
+    for lane in 1..lanes {
+        let target = (lane * total_rows) / lanes;
+        let prev = *cuts.last().unwrap();
+        if target <= prev || target >= total_rows {
+            continue;
+        }
+        let next = next_bin_boundary(batches, prefix, cfg, target, total_rows);
+        if next > prev && next < total_rows {
+            cuts.push(next);
+        }
+    }
+    cuts.push(total_rows);
+    cuts
+}
+
+fn slice_parts_for_cut(
+    prefix: &[usize],
+    start_g: usize,
+    end_g: usize,
+) -> Vec<(usize, Range<usize>)> {
+    let mut parts = Vec::new();
+    for bi in 0..(prefix.len() - 1) {
+        let b_start = prefix[bi];
+        let lo = start_g.max(b_start);
+        let hi = end_g.min(prefix[bi + 1]);
+        if lo < hi {
+            parts.push((bi, (lo - b_start)..(hi - b_start)));
+        }
+    }
+    parts
 }
 
 /// Computes `(batch_idx, row_in_batch)` slice boundaries aligned to `date_bin`
@@ -651,56 +806,11 @@ fn plan_bin_disjoint_slices(
     for b in batches {
         prefix.push(prefix.last().unwrap() + b.num_rows());
     }
-    let bin_at = |global_row: usize| -> i64 {
-        let bi = prefix.partition_point(|&p| p <= global_row) - 1;
-        let local = global_row - prefix[bi];
-        let ts = ts_slice(&batches[bi], cfg.ts_col, cfg.unit).unwrap()[local];
-        date_bin_value(ts, cfg.stride, cfg.origin).unwrap()
-    };
-
-    let mut cuts = vec![0_usize];
-    for lane in 1..lanes {
-        let target = (lane * total_rows) / lanes;
-        let prev = *cuts.last().unwrap();
-        if target <= prev || target >= total_rows {
-            continue;
-        }
-        let start_bin = bin_at(target);
-        // Binary search to the first row strictly after `start_bin`.
-        let mut lo = target;
-        let mut hi = total_rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if bin_at(mid) == start_bin {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo > prev && lo < total_rows {
-            cuts.push(lo);
-        }
-    }
-    cuts.push(total_rows);
-
-    let mut lane_chunks = Vec::with_capacity(cuts.len() - 1);
-    for win in cuts.windows(2) {
-        let (start_g, end_g) = (win[0], win[1]);
-        let mut parts = Vec::new();
-        for (bi, _) in batches.iter().enumerate() {
-            let b_start = prefix[bi];
-            let b_end = prefix[bi + 1];
-            let lo = start_g.max(b_start);
-            let hi = end_g.min(b_end);
-            if lo < hi {
-                parts.push((bi, (lo - b_start)..(hi - b_start)));
-            }
-        }
-        if !parts.is_empty() {
-            lane_chunks.push(parts);
-        }
-    }
-    lane_chunks
+    let cuts = compute_bin_cuts(batches, &prefix, cfg, lanes, total_rows);
+    cuts.windows(2)
+        .map(|win| slice_parts_for_cut(&prefix, win[0], win[1]))
+        .filter(|parts| !parts.is_empty())
+        .collect()
 }
 
 struct WindowAggScratch {
@@ -737,39 +847,46 @@ impl WindowAggScratch {
         }
     }
 
-    fn push_entity(&mut self) {
-        for (i, &op) in self.ops.iter().enumerate() {
-            match op {
-                AggOp::SumF64(_) => {
-                    self.f64_sums[i].push(0.0);
-                    self.seen[i].push(0);
-                }
-                AggOp::AvgF64(_) | AggOp::AvgI64(_) => {
-                    self.f64_sums[i].push(0.0);
-                    self.counts[i].push(0);
-                }
-                AggOp::SumI64(_) => {
-                    self.i64_sums[i].push(0);
-                    self.seen[i].push(0);
-                }
-                AggOp::CountAll | AggOp::CountCol(_) => self.counts[i].push(0),
-                AggOp::MinF64(_) => {
-                    self.f64_exts[i].push(u64::MAX);
-                    self.seen[i].push(0);
-                }
-                AggOp::MaxF64(_) => {
-                    self.f64_exts[i].push(0);
-                    self.seen[i].push(0);
-                }
-                AggOp::MinI64(_) => {
-                    self.i64_exts[i].push(i64::MAX);
-                    self.seen[i].push(0);
-                }
-                AggOp::MaxI64(_) => {
-                    self.i64_exts[i].push(i64::MIN);
-                    self.seen[i].push(0);
-                }
+    fn push_entity_op(&mut self, i: usize, op: AggOp) {
+        match op {
+            AggOp::SumF64(_) => {
+                self.f64_sums[i].push(0.0);
+                self.seen[i].push(0);
             }
+            AggOp::AvgF64(_) | AggOp::AvgI64(_) => {
+                self.f64_sums[i].push(0.0);
+                self.counts[i].push(0);
+            }
+            AggOp::SumI64(_) => {
+                self.i64_sums[i].push(0);
+                self.seen[i].push(0);
+            }
+            AggOp::CountAll | AggOp::CountCol(_) => self.counts[i].push(0),
+            AggOp::MinF64(_) | AggOp::MaxF64(_) => {
+                let init = if matches!(op, AggOp::MaxF64(_)) {
+                    0
+                } else {
+                    u64::MAX
+                };
+                self.f64_exts[i].push(init);
+                self.seen[i].push(0);
+            }
+            AggOp::MinI64(_) | AggOp::MaxI64(_) => {
+                let init = if matches!(op, AggOp::MaxI64(_)) {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                };
+                self.i64_exts[i].push(init);
+                self.seen[i].push(0);
+            }
+        }
+    }
+
+    fn push_entity(&mut self) {
+        for i in 0..self.ops.len() {
+            let op = self.ops[i];
+            self.push_entity_op(i, op);
         }
     }
 
@@ -782,10 +899,25 @@ impl WindowAggScratch {
     }
 
     #[inline]
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "DataFusion AVG casts Int64 to f64"
-    )]
+    fn update_f64_col(&mut self, i: usize, op: AggOp, eid: usize, col: &ArrayRef, row: usize) {
+        let arr = col
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("Float64");
+        if arr.null_count() == 0 || arr.is_valid(row) {
+            self.update_f64_op(i, op, eid, arr.value(row));
+        }
+    }
+
+    #[inline]
+    fn update_i64_col(&mut self, i: usize, op: AggOp, eid: usize, col: &ArrayRef, row: usize) {
+        let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
+        if arr.null_count() == 0 || arr.is_valid(row) {
+            self.update_i64_op(i, op, eid, arr.value(row));
+        }
+    }
+
+    #[inline]
     fn update_op(&mut self, i: usize, op: AggOp, eid: usize, batch: &RecordBatch, row: usize) {
         match op {
             AggOp::CountAll => self.counts[i][eid] += 1,
@@ -795,24 +927,10 @@ impl WindowAggScratch {
                 }
             }
             AggOp::SumF64(c) | AggOp::MinF64(c) | AggOp::MaxF64(c) | AggOp::AvgF64(c) => {
-                let arr = batch
-                    .column(c)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .expect("Float64");
-                if arr.null_count() == 0 || arr.is_valid(row) {
-                    self.update_f64_op(i, op, eid, arr.value(row));
-                }
+                self.update_f64_col(i, op, eid, batch.column(c), row);
             }
             AggOp::SumI64(c) | AggOp::MinI64(c) | AggOp::MaxI64(c) | AggOp::AvgI64(c) => {
-                let arr = batch
-                    .column(c)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("Int64");
-                if arr.null_count() == 0 || arr.is_valid(row) {
-                    self.update_i64_op(i, op, eid, arr.value(row));
-                }
+                self.update_i64_col(i, op, eid, batch.column(c), row);
             }
         }
     }
@@ -867,69 +985,76 @@ impl WindowAggScratch {
         }
     }
 
+    #[inline]
+    fn flush_ext_f64(&mut self, i: usize, e: usize, is_max: bool) {
+        let ok = self.seen[i][e] != 0;
+        self.push_null_flag(i, ok);
+        self.out_f64[i].push(f64_from_total_key(self.f64_exts[i][e]));
+        self.f64_exts[i][e] = if is_max { 0 } else { u64::MAX };
+        self.seen[i][e] = 0;
+    }
+
+    #[inline]
+    fn flush_ext_i64(&mut self, i: usize, e: usize, is_max: bool) {
+        let ok = self.seen[i][e] != 0;
+        self.push_null_flag(i, ok);
+        self.out_i64[i].push(self.i64_exts[i][e]);
+        self.i64_exts[i][e] = if is_max { i64::MIN } else { i64::MAX };
+        self.seen[i][e] = 0;
+    }
+
+    #[inline]
     #[allow(
         clippy::cast_precision_loss,
         reason = "DataFusion AVG divides sum by i64 count as f64"
     )]
+    fn flush_avg(&mut self, i: usize, e: usize) {
+        let c = self.counts[i][e];
+        let ok = c != 0;
+        self.push_null_flag(i, ok);
+        self.out_f64[i].push(if ok {
+            self.f64_sums[i][e] / (c as f64)
+        } else {
+            0.0
+        });
+        self.f64_sums[i][e] = 0.0;
+        self.counts[i][e] = 0;
+    }
+
+    #[inline]
+    fn flush_entity_op(&mut self, i: usize, e: usize) {
+        match self.ops[i] {
+            AggOp::CountAll | AggOp::CountCol(_) => {
+                self.out_i64[i].push(self.counts[i][e]);
+                self.counts[i][e] = 0;
+            }
+            AggOp::SumF64(_) => {
+                let ok = self.seen[i][e] != 0;
+                self.push_null_flag(i, ok);
+                self.out_f64[i].push(self.f64_sums[i][e]);
+                self.f64_sums[i][e] = 0.0;
+                self.seen[i][e] = 0;
+            }
+            AggOp::SumI64(_) => {
+                let ok = self.seen[i][e] != 0;
+                self.push_null_flag(i, ok);
+                self.out_i64[i].push(self.i64_sums[i][e]);
+                self.i64_sums[i][e] = 0;
+                self.seen[i][e] = 0;
+            }
+            AggOp::MinF64(_) => self.flush_ext_f64(i, e, false),
+            AggOp::MaxF64(_) => self.flush_ext_f64(i, e, true),
+            AggOp::MinI64(_) => self.flush_ext_i64(i, e, false),
+            AggOp::MaxI64(_) => self.flush_ext_i64(i, e, true),
+            AggOp::AvgF64(_) | AggOp::AvgI64(_) => self.flush_avg(i, e),
+        }
+    }
+
     fn flush_active(&mut self, active: &[u16]) {
         for &eid in active {
             let e = usize::from(eid);
             for i in 0..self.ops.len() {
-                let op = self.ops[i];
-                match op {
-                    AggOp::CountAll | AggOp::CountCol(_) => {
-                        self.out_i64[i].push(self.counts[i][e]);
-                        self.counts[i][e] = 0;
-                    }
-                    AggOp::SumF64(_) => {
-                        let ok = self.seen[i][e] != 0;
-                        self.push_null_flag(i, ok);
-                        self.out_f64[i].push(self.f64_sums[i][e]);
-                        self.f64_sums[i][e] = 0.0;
-                        self.seen[i][e] = 0;
-                    }
-                    AggOp::SumI64(_) => {
-                        let ok = self.seen[i][e] != 0;
-                        self.push_null_flag(i, ok);
-                        self.out_i64[i].push(self.i64_sums[i][e]);
-                        self.i64_sums[i][e] = 0;
-                        self.seen[i][e] = 0;
-                    }
-                    AggOp::MinF64(_) | AggOp::MaxF64(_) => {
-                        let ok = self.seen[i][e] != 0;
-                        self.push_null_flag(i, ok);
-                        self.out_f64[i].push(f64_from_total_key(self.f64_exts[i][e]));
-                        self.f64_exts[i][e] = if matches!(op, AggOp::MaxF64(_)) {
-                            0
-                        } else {
-                            u64::MAX
-                        };
-                        self.seen[i][e] = 0;
-                    }
-                    AggOp::MinI64(_) | AggOp::MaxI64(_) => {
-                        let ok = self.seen[i][e] != 0;
-                        self.push_null_flag(i, ok);
-                        self.out_i64[i].push(self.i64_exts[i][e]);
-                        self.i64_exts[i][e] = if matches!(op, AggOp::MaxI64(_)) {
-                            i64::MIN
-                        } else {
-                            i64::MAX
-                        };
-                        self.seen[i][e] = 0;
-                    }
-                    AggOp::AvgF64(_) | AggOp::AvgI64(_) => {
-                        let c = self.counts[i][e];
-                        let ok = c != 0;
-                        self.push_null_flag(i, ok);
-                        self.out_f64[i].push(if ok {
-                            self.f64_sums[i][e] / (c as f64)
-                        } else {
-                            0.0
-                        });
-                        self.f64_sums[i][e] = 0.0;
-                        self.counts[i][e] = 0;
-                    }
-                }
+                self.flush_entity_op(i, e);
             }
             self.out_len += 1;
         }
@@ -1003,34 +1128,180 @@ impl MonotonicEntityDict {
     }
 
     #[inline]
-    fn intern(&mut self, data: &[u8], start: usize, end: usize) -> Option<(u16, bool)> {
-        if let Some(packed) = pack_short_bytes_at(data, start, end) {
-            if let Some(hit) = self.short.get(packed) {
-                return Some((hit, false));
-            }
-            if self.dict.len() >= MAX_MONOTONIC_ENTITIES {
-                return None;
-            }
-            let id = u16::try_from(self.dict.len()).ok()?;
-            self.short.insert(packed, id);
-            self.dict
-                .push(std::str::from_utf8(&data[start..end]).ok()?.to_owned());
-            self.marks.push(0);
-            return Some((id, true));
-        }
-        let slice = &data[start..end];
-        if let Some(&hit) = self.long.get(slice) {
-            return Some((hit, false));
-        }
+    fn allocate_entity(&mut self, slice: &[u8]) -> Option<u16> {
         if self.dict.len() >= MAX_MONOTONIC_ENTITIES {
             return None;
         }
         let id = u16::try_from(self.dict.len()).ok()?;
         let text = std::str::from_utf8(slice).ok()?;
-        self.long.insert(slice.into(), id);
         self.dict.push(text.to_owned());
         self.marks.push(0);
+        Some(id)
+    }
+
+    #[inline]
+    fn intern_short(&mut self, packed: u64, slice: &[u8]) -> Option<(u16, bool)> {
+        if let Some(hit) = self.short.get(packed) {
+            return Some((hit, false));
+        }
+        let id = self.allocate_entity(slice)?;
+        self.short.insert(packed, id);
         Some((id, true))
+    }
+
+    #[inline]
+    fn intern_long(&mut self, slice: &[u8]) -> Option<(u16, bool)> {
+        if let Some(&hit) = self.long.get(slice) {
+            return Some((hit, false));
+        }
+        let id = self.allocate_entity(slice)?;
+        self.long.insert(slice.into(), id);
+        Some((id, true))
+    }
+
+    #[inline]
+    fn intern(&mut self, data: &[u8], start: usize, end: usize) -> Option<(u16, bool)> {
+        let slice = &data[start..end];
+        if let Some(packed) = pack_short_bytes_at(data, start, end) {
+            return self.intern_short(packed, slice);
+        }
+        self.intern_long(slice)
+    }
+}
+
+struct MonotonicSingleSumState {
+    entities: MonotonicEntityDict,
+    sums: Vec<f64>,
+    active: Vec<u16>,
+    epoch: u32,
+    out_sym_ids: Vec<u16>,
+    out_bins: Vec<i64>,
+    out_vals: Vec<f64>,
+    cur_bin: i64,
+    next_bin: i64,
+    has_bin: bool,
+}
+
+impl MonotonicSingleSumState {
+    fn new() -> Self {
+        Self {
+            entities: MonotonicEntityDict::new(),
+            sums: Vec::new(),
+            active: Vec::new(),
+            epoch: 1,
+            out_sym_ids: Vec::new(),
+            out_bins: Vec::new(),
+            out_vals: Vec::new(),
+            cur_bin: i64::MIN,
+            next_bin: i64::MIN,
+            has_bin: false,
+        }
+    }
+
+    #[inline]
+    fn flush_current_bin(&mut self) {
+        for &eid in &self.active {
+            let e = usize::from(eid);
+            self.out_sym_ids.push(eid);
+            self.out_bins.push(self.cur_bin);
+            self.out_vals.push(self.sums[e]);
+            self.sums[e] = 0.0;
+        }
+        self.active.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entities.marks.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn advance_bin(&mut self, t: i64, cfg: &MonotonicDateBin<'_>) -> Option<()> {
+        if self.has_bin {
+            self.flush_current_bin();
+        }
+        self.cur_bin = date_bin_value(t, cfg.stride, cfg.origin)?;
+        self.next_bin = self.cur_bin.checked_add(cfg.stride)?;
+        self.has_bin = true;
+        Some(())
+    }
+
+    #[inline]
+    fn push_row(
+        &mut self,
+        t: i64,
+        data: &[u8],
+        start: usize,
+        end: usize,
+        val: f64,
+        cfg: &MonotonicDateBin<'_>,
+    ) -> Option<()> {
+        if !self.has_bin || t >= self.next_bin {
+            self.advance_bin(t, cfg)?;
+        }
+        let (eid, inserted) = self.entities.intern(data, start, end)?;
+        if inserted {
+            self.sums.push(0.0);
+        }
+        let idx = usize::from(eid);
+        if self.entities.marks[idx] != self.epoch {
+            self.entities.marks[idx] = self.epoch;
+            self.active.push(eid);
+        }
+        self.sums[idx] += val;
+        Some(())
+    }
+
+    #[inline]
+    fn process_batch_range(
+        &mut self,
+        batch: &RecordBatch,
+        range: Range<usize>,
+        cfg: &MonotonicDateBin<'_>,
+        val_col: usize,
+    ) -> Option<()> {
+        let ts = ts_slice(batch, cfg.ts_col, cfg.unit)?;
+        let symbols = batch
+            .column(cfg.entity_col)
+            .as_any()
+            .downcast_ref::<StringArray>()?;
+        let vals = batch
+            .column(val_col)
+            .as_any()
+            .downcast_ref::<Float64Array>()?
+            .values();
+        let offsets = symbols.value_offsets();
+        let data = symbols.value_data();
+        for r in range {
+            self.push_row(
+                ts[r],
+                data,
+                offsets[r].as_usize(),
+                offsets[r + 1].as_usize(),
+                vals[r],
+                cfg,
+            )?;
+        }
+        Some(())
+    }
+
+    fn finish(mut self, cfg: &MonotonicDateBin<'_>, outputs: &[MultiOutputSource]) -> LaneOutput {
+        if self.has_bin {
+            self.flush_current_bin();
+        }
+        let count = self.out_sym_ids.len();
+        let sym_arr = build_utf8_from_ids(&self.out_sym_ids, &self.entities.dict);
+        let bin_arr = build_ts_array(self.out_bins, None, cfg.bin_out_type);
+        let agg_arr: ArrayRef = Arc::new(Float64Array::from(self.out_vals));
+        let cols: Vec<ArrayRef> = outputs
+            .iter()
+            .map(|&src| match src {
+                MultiOutputSource::Key(k) if k == cfg.entity_key_idx => Arc::clone(&sym_arr),
+                MultiOutputSource::Key(_) => Arc::clone(&bin_arr),
+                MultiOutputSource::Agg(_) => Arc::clone(&agg_arr),
+            })
+            .collect();
+        (cols.into(), count)
     }
 }
 
@@ -1044,91 +1315,135 @@ fn run_monotonic_lane_single_sum_f64(
     outputs: &[MultiOutputSource],
     stop: &CancellationToken,
 ) -> Option<LaneOutput> {
-    let mut entities = MonotonicEntityDict::new();
-    let mut sums = Vec::<f64>::new();
-    let mut active = Vec::<u16>::new();
-    let mut epoch = 1_u32;
-
-    let mut out_sym_ids = Vec::<u16>::new();
-    let mut out_bins = Vec::<i64>::new();
-    let mut out_vals = Vec::<f64>::new();
-    let mut cur_bin = i64::MIN;
-    let mut next_bin = i64::MIN;
-    let mut has_bin = false;
-
+    let mut state = MonotonicSingleSumState::new();
     for (bi, range) in parts {
         if stop.is_cancelled() {
             return None;
         }
-        let batch = &batches[*bi];
+        state.process_batch_range(&batches[*bi], range.clone(), cfg, val_col)?;
+    }
+    Some(state.finish(cfg, outputs))
+}
+
+struct MonotonicGeneralState {
+    entities: MonotonicEntityDict,
+    active: Vec<u16>,
+    epoch: u32,
+    scratch: WindowAggScratch,
+    out_sym_ids: Vec<u16>,
+    out_bins: Vec<i64>,
+    cur_bin: i64,
+    next_bin: i64,
+    has_bin: bool,
+}
+
+impl MonotonicGeneralState {
+    fn new(aggs: &[AggOp]) -> Self {
+        Self {
+            entities: MonotonicEntityDict::new(),
+            active: Vec::new(),
+            epoch: 1,
+            scratch: WindowAggScratch::new(aggs),
+            out_sym_ids: Vec::new(),
+            out_bins: Vec::new(),
+            cur_bin: i64::MIN,
+            next_bin: i64::MIN,
+            has_bin: false,
+        }
+    }
+
+    #[inline]
+    fn flush_current_bin(&mut self) {
+        for &eid in &self.active {
+            self.out_sym_ids.push(eid);
+            self.out_bins.push(self.cur_bin);
+        }
+        self.scratch.flush_active(&self.active);
+        self.active.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entities.marks.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn advance_bin(&mut self, t: i64, cfg: &MonotonicDateBin<'_>) -> Option<()> {
+        if self.has_bin {
+            self.flush_current_bin();
+        }
+        self.cur_bin = date_bin_value(t, cfg.stride, cfg.origin)?;
+        self.next_bin = self.cur_bin.checked_add(cfg.stride)?;
+        self.has_bin = true;
+        Some(())
+    }
+
+    #[inline]
+    fn push_row(
+        &mut self,
+        t: i64,
+        batch: &RecordBatch,
+        row: usize,
+        symbols: &StringArray,
+        cfg: &MonotonicDateBin<'_>,
+    ) -> Option<()> {
+        if !self.has_bin || t >= self.next_bin {
+            self.advance_bin(t, cfg)?;
+        }
+        let offsets = symbols.value_offsets();
+        let (eid, inserted) = self.entities.intern(
+            symbols.value_data(),
+            offsets[row].as_usize(),
+            offsets[row + 1].as_usize(),
+        )?;
+        if inserted {
+            self.scratch.push_entity();
+        }
+        let idx = usize::from(eid);
+        if self.entities.marks[idx] != self.epoch {
+            self.entities.marks[idx] = self.epoch;
+            self.active.push(eid);
+        }
+        self.scratch.update_row(idx, batch, row);
+        Some(())
+    }
+
+    #[inline]
+    fn process_batch_range(
+        &mut self,
+        batch: &RecordBatch,
+        range: Range<usize>,
+        cfg: &MonotonicDateBin<'_>,
+    ) -> Option<()> {
         let ts = ts_slice(batch, cfg.ts_col, cfg.unit)?;
         let symbols = batch
             .column(cfg.entity_col)
             .as_any()
             .downcast_ref::<StringArray>()?;
-        let vals = batch
-            .column(val_col)
-            .as_any()
-            .downcast_ref::<Float64Array>()?
-            .values();
-        let offsets = symbols.value_offsets();
-        let data = symbols.value_data();
+        for r in range {
+            self.push_row(ts[r], batch, r, symbols, cfg)?;
+        }
+        Some(())
+    }
 
-        for r in range.clone() {
-            let t = ts[r];
-            if !has_bin || t >= next_bin {
-                if has_bin {
-                    for &eid in &active {
-                        let e = usize::from(eid);
-                        out_sym_ids.push(eid);
-                        out_bins.push(cur_bin);
-                        out_vals.push(sums[e]);
-                        sums[e] = 0.0;
-                    }
-                    active.clear();
-                    epoch = epoch.wrapping_add(1);
-                    if epoch == 0 {
-                        entities.marks.fill(0);
-                        epoch = 1;
-                    }
-                }
-                cur_bin = date_bin_value(t, cfg.stride, cfg.origin)?;
-                next_bin = cur_bin.checked_add(cfg.stride)?;
-                has_bin = true;
-            }
-            let (eid, inserted) =
-                entities.intern(data, offsets[r].as_usize(), offsets[r + 1].as_usize())?;
-            if inserted {
-                sums.push(0.0);
-            }
-            let idx = usize::from(eid);
-            if entities.marks[idx] != epoch {
-                entities.marks[idx] = epoch;
-                active.push(eid);
-            }
-            sums[idx] += vals[r];
+    fn finish(mut self, cfg: &MonotonicDateBin<'_>, outputs: &[MultiOutputSource]) -> LaneOutput {
+        if self.has_bin {
+            self.flush_current_bin();
         }
+        let count = self.out_sym_ids.len();
+        let sym_arr = build_utf8_from_ids(&self.out_sym_ids, &self.entities.dict);
+        let bin_arr = build_ts_array(self.out_bins, None, cfg.bin_out_type);
+        let agg_arrs = self.scratch.finish();
+        let cols: Vec<ArrayRef> = outputs
+            .iter()
+            .map(|&src| match src {
+                MultiOutputSource::Key(k) if k == cfg.entity_key_idx => Arc::clone(&sym_arr),
+                MultiOutputSource::Key(_) => Arc::clone(&bin_arr),
+                MultiOutputSource::Agg(a) => Arc::clone(&agg_arrs[a]),
+            })
+            .collect();
+        (cols.into(), count)
     }
-    if has_bin {
-        for &eid in &active {
-            out_sym_ids.push(eid);
-            out_bins.push(cur_bin);
-            out_vals.push(sums[usize::from(eid)]);
-        }
-    }
-    let count = out_sym_ids.len();
-    let sym_arr = build_utf8_from_ids(&out_sym_ids, &entities.dict);
-    let bin_arr = build_ts_array(out_bins, None, cfg.bin_out_type);
-    let agg_arr: ArrayRef = Arc::new(Float64Array::from(out_vals));
-    let cols: Vec<ArrayRef> = outputs
-        .iter()
-        .map(|&src| match src {
-            MultiOutputSource::Key(k) if k == cfg.entity_key_idx => Arc::clone(&sym_arr),
-            MultiOutputSource::Key(_) => Arc::clone(&bin_arr),
-            MultiOutputSource::Agg(_) => Arc::clone(&agg_arr),
-        })
-        .collect();
-    Some((cols.into(), count))
 }
 
 fn run_monotonic_lane_general(
@@ -1138,83 +1453,14 @@ fn run_monotonic_lane_general(
     spec: &MultiGroupBySpec,
     stop: &CancellationToken,
 ) -> Option<LaneOutput> {
-    let mut entities = MonotonicEntityDict::new();
-    let mut active = Vec::<u16>::new();
-    let mut epoch = 1_u32;
-    let mut scratch = WindowAggScratch::new(&spec.aggs);
-
-    let mut out_sym_ids = Vec::<u16>::new();
-    let mut out_bins = Vec::<i64>::new();
-    let mut cur_bin = i64::MIN;
-    let mut next_bin = i64::MIN;
-    let mut has_bin = false;
-
+    let mut state = MonotonicGeneralState::new(&spec.aggs);
     for (bi, range) in parts {
         if stop.is_cancelled() {
             return None;
         }
-        let batch = &batches[*bi];
-        let ts = ts_slice(batch, cfg.ts_col, cfg.unit)?;
-        let symbols = batch
-            .column(cfg.entity_col)
-            .as_any()
-            .downcast_ref::<StringArray>()?;
-        let offsets = symbols.value_offsets();
-        let data = symbols.value_data();
-        for r in range.clone() {
-            let t = ts[r];
-            if !has_bin || t >= next_bin {
-                if has_bin {
-                    for &eid in &active {
-                        out_sym_ids.push(eid);
-                        out_bins.push(cur_bin);
-                    }
-                    scratch.flush_active(&active);
-                    active.clear();
-                    epoch = epoch.wrapping_add(1);
-                    if epoch == 0 {
-                        entities.marks.fill(0);
-                        epoch = 1;
-                    }
-                }
-                cur_bin = date_bin_value(t, cfg.stride, cfg.origin)?;
-                next_bin = cur_bin.checked_add(cfg.stride)?;
-                has_bin = true;
-            }
-            let (eid, inserted) =
-                entities.intern(data, offsets[r].as_usize(), offsets[r + 1].as_usize())?;
-            if inserted {
-                scratch.push_entity();
-            }
-            let idx = usize::from(eid);
-            if entities.marks[idx] != epoch {
-                entities.marks[idx] = epoch;
-                active.push(eid);
-            }
-            scratch.update_row(idx, batch, r);
-        }
+        state.process_batch_range(&batches[*bi], range.clone(), cfg)?;
     }
-    if has_bin {
-        for &eid in &active {
-            out_sym_ids.push(eid);
-            out_bins.push(cur_bin);
-        }
-        scratch.flush_active(&active);
-    }
-    let count = out_sym_ids.len();
-    let sym_arr = build_utf8_from_ids(&out_sym_ids, &entities.dict);
-    let bin_arr = build_ts_array(out_bins, None, cfg.bin_out_type);
-    let agg_arrs = scratch.finish();
-    let cols: Vec<ArrayRef> = spec
-        .outputs
-        .iter()
-        .map(|&src| match src {
-            MultiOutputSource::Key(k) if k == cfg.entity_key_idx => Arc::clone(&sym_arr),
-            MultiOutputSource::Key(_) => Arc::clone(&bin_arr),
-            MultiOutputSource::Agg(a) => Arc::clone(&agg_arrs[a]),
-        })
-        .collect();
-    Some((cols.into(), count))
+    Some(state.finish(cfg, &spec.outputs))
 }
 
 fn try_run_monotonic_date_bin(
@@ -1391,6 +1637,21 @@ impl WideAgg {
         }
     }
 
+    #[inline]
+    fn update_count_col(c: &mut [i64], arr: &ArrayRef, rows: &[usize], ids: &[u32]) {
+        if arr.null_count() == 0 {
+            for &g in ids {
+                c[g as usize] += 1;
+            }
+            return;
+        }
+        for (&r, &g) in rows.iter().zip(ids) {
+            if arr.is_valid(r) {
+                c[g as usize] += 1;
+            }
+        }
+    }
+
     fn update_rows(&mut self, op: AggOp, batch: &RecordBatch, rows: &[usize], ids: &[u32]) {
         match op {
             AggOp::CountAll => {
@@ -1405,18 +1666,7 @@ impl WideAgg {
                 let Self::Count(c) = self else {
                     unreachable!("matched WideAgg op");
                 };
-                let arr = batch.column(col);
-                if arr.null_count() == 0 {
-                    for &g in ids {
-                        c[g as usize] += 1;
-                    }
-                } else {
-                    for (&r, &g) in rows.iter().zip(ids) {
-                        if arr.is_valid(r) {
-                            c[g as usize] += 1;
-                        }
-                    }
-                }
+                Self::update_count_col(c, batch.column(col), rows, ids);
             }
             AggOp::SumF64(col) | AggOp::MinF64(col) | AggOp::MaxF64(col) | AggOp::AvgF64(col) => {
                 self.update_f64_rows(batch, col, rows, ids);
@@ -1427,100 +1677,221 @@ impl WideAgg {
         }
     }
 
+    #[inline]
+    fn update_f64_sum(
+        sums: &mut [f64],
+        seen: &mut [u8],
+        arr: &Float64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                sums[idx] += vals[r];
+                seen[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn update_f64_ext(
+        keys: &mut [u64],
+        seen: &mut [u8],
+        is_max: bool,
+        arr: &Float64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                let k = f64_total_key(vals[r]);
+                keys[idx] = if is_max {
+                    keys[idx].max(k)
+                } else {
+                    keys[idx].min(k)
+                };
+                seen[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn update_f64_avg(
+        sums: &mut [f64],
+        counts: &mut [u64],
+        arr: &Float64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                sums[idx] += vals[r];
+                counts[idx] += 1;
+            }
+        }
+    }
+
     fn update_f64_rows(&mut self, batch: &RecordBatch, col: usize, rows: &[usize], ids: &[u32]) {
         let arr = batch
             .column(col)
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("Float64");
-        let vals = arr.values();
-        let has_null = arr.null_count() != 0;
         match self {
-            Self::SumF64 { sums, seen } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        sums[idx] += vals[r];
-                        seen[idx] = 1;
-                    }
-                }
-            }
+            Self::SumF64 { sums, seen } => Self::update_f64_sum(sums, seen, arr, rows, ids),
             Self::ExtF64 { keys, seen, is_max } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        let k = f64_total_key(vals[r]);
-                        keys[idx] = if *is_max {
-                            keys[idx].max(k)
-                        } else {
-                            keys[idx].min(k)
-                        };
-                        seen[idx] = 1;
-                    }
-                }
+                Self::update_f64_ext(keys, seen, *is_max, arr, rows, ids);
             }
-            Self::Avg { sums, counts } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        sums[idx] += vals[r];
-                        counts[idx] += 1;
-                    }
-                }
-            }
+            Self::Avg { sums, counts } => Self::update_f64_avg(sums, counts, arr, rows, ids),
             _ => unreachable!("f64 WideAgg"),
         }
     }
 
+    #[inline]
+    fn update_i64_sum(
+        sums: &mut [i64],
+        seen: &mut [u8],
+        arr: &Int64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                sums[idx] = sums[idx].wrapping_add(vals[r]);
+                seen[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn update_i64_ext(
+        dst: &mut [i64],
+        seen: &mut [u8],
+        is_max: bool,
+        arr: &Int64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                dst[idx] = if is_max {
+                    dst[idx].max(vals[r])
+                } else {
+                    dst[idx].min(vals[r])
+                };
+                seen[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
     #[allow(
         clippy::cast_precision_loss,
         reason = "DataFusion AVG casts Int64 to f64"
     )]
+    fn update_i64_avg(
+        sums: &mut [f64],
+        counts: &mut [u64],
+        arr: &Int64Array,
+        rows: &[usize],
+        ids: &[u32],
+    ) {
+        let vals = arr.values();
+        let has_null = arr.null_count() != 0;
+        for (&r, &g) in rows.iter().zip(ids) {
+            if !has_null || arr.is_valid(r) {
+                let idx = g as usize;
+                sums[idx] += vals[r] as f64;
+                counts[idx] += 1;
+            }
+        }
+    }
+
     fn update_i64_rows(&mut self, batch: &RecordBatch, col: usize, rows: &[usize], ids: &[u32]) {
         let arr = batch
             .column(col)
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("Int64");
-        let vals = arr.values();
-        let has_null = arr.null_count() != 0;
         match self {
-            Self::SumI64 { sums, seen } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        sums[idx] = sums[idx].wrapping_add(vals[r]);
-                        seen[idx] = 1;
-                    }
-                }
+            Self::SumI64 { sums, seen } => Self::update_i64_sum(sums, seen, arr, rows, ids),
+            Self::ExtI64 { vals, seen, is_max } => {
+                Self::update_i64_ext(vals, seen, *is_max, arr, rows, ids);
             }
-            Self::ExtI64 {
-                vals: dst,
-                seen,
-                is_max,
-            } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        dst[idx] = if *is_max {
-                            dst[idx].max(vals[r])
-                        } else {
-                            dst[idx].min(vals[r])
-                        };
-                        seen[idx] = 1;
-                    }
-                }
-            }
-            Self::Avg { sums, counts } => {
-                for (&r, &g) in rows.iter().zip(ids) {
-                    if !has_null || arr.is_valid(r) {
-                        let idx = g as usize;
-                        sums[idx] += vals[r] as f64;
-                        counts[idx] += 1;
-                    }
-                }
-            }
+            Self::Avg { sums, counts } => Self::update_i64_avg(sums, counts, arr, rows, ids),
             _ => unreachable!("i64 WideAgg"),
+        }
+    }
+
+    #[inline]
+    fn merge_sum_f64(ds: &mut [f64], df: &mut [u8], ss: &[f64], sf: &[u8], remap: &[u32]) {
+        for (l, &g) in remap.iter().enumerate() {
+            if sf[l] != 0 {
+                let idx = g as usize;
+                ds[idx] += ss[l];
+                df[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_sum_i64(ds: &mut [i64], df: &mut [u8], ss: &[i64], sf: &[u8], remap: &[u32]) {
+        for (l, &g) in remap.iter().enumerate() {
+            if sf[l] != 0 {
+                let idx = g as usize;
+                ds[idx] = ds[idx].wrapping_add(ss[l]);
+                df[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_ext<T: Copy + Ord>(
+        dst: &mut [T],
+        df: &mut [u8],
+        is_max: bool,
+        src: &[T],
+        sf: &[u8],
+        remap: &[u32],
+    ) {
+        for (l, &g) in remap.iter().enumerate() {
+            if sf[l] != 0 {
+                let idx = g as usize;
+                dst[idx] = if df[idx] == 0 {
+                    src[l]
+                } else if is_max {
+                    dst[idx].max(src[l])
+                } else {
+                    dst[idx].min(src[l])
+                };
+                df[idx] = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_avg(ds: &mut [f64], dc: &mut [u64], ss: &[f64], sc: &[u64], remap: &[u32]) {
+        for (l, &g) in remap.iter().enumerate() {
+            if sc[l] != 0 {
+                let idx = g as usize;
+                ds[idx] += ss[l];
+                dc[idx] += sc[l];
+            }
         }
     }
 
@@ -1532,22 +1903,10 @@ impl WideAgg {
                 }
             }
             (Self::SumF64 { sums: ds, seen: df }, Self::SumF64 { sums: ss, seen: sf }) => {
-                for (l, &g) in remap.iter().enumerate() {
-                    if sf[l] != 0 {
-                        let idx = g as usize;
-                        ds[idx] += ss[l];
-                        df[idx] = 1;
-                    }
-                }
+                Self::merge_sum_f64(ds, df, ss, sf, remap);
             }
             (Self::SumI64 { sums: ds, seen: df }, Self::SumI64 { sums: ss, seen: sf }) => {
-                for (l, &g) in remap.iter().enumerate() {
-                    if sf[l] != 0 {
-                        let idx = g as usize;
-                        ds[idx] = ds[idx].wrapping_add(ss[l]);
-                        df[idx] = 1;
-                    }
-                }
+                Self::merge_sum_i64(ds, df, ss, sf, remap);
             }
             (
                 Self::ExtF64 {
@@ -1558,21 +1917,7 @@ impl WideAgg {
                 Self::ExtF64 {
                     keys: sk, seen: sf, ..
                 },
-            ) => {
-                for (l, &g) in remap.iter().enumerate() {
-                    if sf[l] != 0 {
-                        let idx = g as usize;
-                        dk[idx] = if df[idx] == 0 {
-                            sk[l]
-                        } else if *is_max {
-                            dk[idx].max(sk[l])
-                        } else {
-                            dk[idx].min(sk[l])
-                        };
-                        df[idx] = 1;
-                    }
-                }
-            }
+            ) => Self::merge_ext(dk, df, *is_max, sk, sf, remap),
             (
                 Self::ExtI64 {
                     vals: dv,
@@ -1582,21 +1927,7 @@ impl WideAgg {
                 Self::ExtI64 {
                     vals: sv, seen: sf, ..
                 },
-            ) => {
-                for (l, &g) in remap.iter().enumerate() {
-                    if sf[l] != 0 {
-                        let idx = g as usize;
-                        dv[idx] = if df[idx] == 0 {
-                            sv[l]
-                        } else if *is_max {
-                            dv[idx].max(sv[l])
-                        } else {
-                            dv[idx].min(sv[l])
-                        };
-                        df[idx] = 1;
-                    }
-                }
-            }
+            ) => Self::merge_ext(dv, df, *is_max, sv, sf, remap),
             (
                 Self::Avg {
                     sums: ds,
@@ -1606,15 +1937,7 @@ impl WideAgg {
                     sums: ss,
                     counts: sc,
                 },
-            ) => {
-                for (l, &g) in remap.iter().enumerate() {
-                    if sc[l] != 0 {
-                        let idx = g as usize;
-                        ds[idx] += ss[l];
-                        dc[idx] += sc[l];
-                    }
-                }
-            }
+            ) => Self::merge_avg(ds, dc, ss, sc, remap),
             _ => unreachable!("matched WideAgg merge"),
         }
     }
@@ -1660,24 +1983,8 @@ impl WideAgg {
     }
 }
 
-fn read_scalar_key(key: &KeyExpr, batch: &RecordBatch, row: usize) -> Option<ScalarKey> {
-    let col = batch.column(key.source_col());
-    if col.is_null(row) {
-        return Some(ScalarKey::Null);
-    }
+fn read_temporal_key(key: &KeyExpr, batch: &RecordBatch, row: usize) -> Option<ScalarKey> {
     match key {
-        KeyExpr::Utf8(_) => {
-            let s = col.as_any().downcast_ref::<StringArray>()?.value(row);
-            Some(ScalarKey::Utf8(s.into()))
-        }
-        KeyExpr::Int64(_) => {
-            let v = col.as_any().downcast_ref::<Int64Array>()?.value(row);
-            Some(ScalarKey::I64(v))
-        }
-        KeyExpr::UInt64(_) => {
-            let v = col.as_any().downcast_ref::<UInt64Array>()?.value(row);
-            Some(ScalarKey::U64(v))
-        }
         KeyExpr::Timestamp { col: c, unit, .. } => {
             Some(ScalarKey::I64(ts_slice(batch, *c, *unit)?[row]))
         }
@@ -1691,6 +1998,128 @@ fn read_scalar_key(key: &KeyExpr, batch: &RecordBatch, row: usize) -> Option<Sca
             let t = ts_slice(batch, *c, *unit)?[row];
             Some(ScalarKey::I64(date_bin_value(t, *stride, *origin)?))
         }
+        _ => None,
+    }
+}
+
+fn read_non_null_key(
+    key: &KeyExpr,
+    col: &ArrayRef,
+    batch: &RecordBatch,
+    row: usize,
+) -> Option<ScalarKey> {
+    match key {
+        KeyExpr::Utf8(_) => Some(ScalarKey::Utf8(
+            col.as_any()
+                .downcast_ref::<StringArray>()?
+                .value(row)
+                .into(),
+        )),
+        KeyExpr::Int64(_) => Some(ScalarKey::I64(
+            col.as_any().downcast_ref::<Int64Array>()?.value(row),
+        )),
+        KeyExpr::UInt64(_) => Some(ScalarKey::U64(
+            col.as_any().downcast_ref::<UInt64Array>()?.value(row),
+        )),
+        other => read_temporal_key(other, batch, row),
+    }
+}
+
+fn read_scalar_key(key: &KeyExpr, batch: &RecordBatch, row: usize) -> Option<ScalarKey> {
+    let col = batch.column(key.source_col());
+    if col.is_null(row) {
+        return Some(ScalarKey::Null);
+    }
+    read_non_null_key(key, col, batch, row)
+}
+
+fn read_composite_key(keys: &[KeyExpr], batch: &RecordBatch, row: usize) -> Option<CompositeKey> {
+    if keys.len() == 1 {
+        return Some(CompositeKey::One(read_scalar_key(&keys[0], batch, row)?));
+    }
+    Some(CompositeKey::Two(
+        read_scalar_key(&keys[0], batch, row)?,
+        read_scalar_key(&keys[1], batch, row)?,
+    ))
+}
+
+fn collect_wide_rows(
+    batch: &RecordBatch,
+    filter: Option<&BoolExpr>,
+    rows_buf: &mut Vec<usize>,
+) -> Option<bool> {
+    rows_buf.clear();
+    let n = batch.num_rows();
+    if n == 0 {
+        return Some(false);
+    }
+    if let Some(pred) = filter {
+        let sel = eval_filter_selection(pred, batch, &(0..n)).ok()?;
+        if sel.is_empty() {
+            return Some(false);
+        }
+        rows_buf.extend_from_slice(&sel.indices);
+    } else {
+        rows_buf.extend(0..n);
+    }
+    Some(true)
+}
+
+fn intern_wide_key(
+    map: &mut HashMap<CompositeKey, u32, RandomState>,
+    keys: &mut Vec<CompositeKey>,
+    aggs: &mut [WideAgg],
+    ck: CompositeKey,
+) -> Option<u32> {
+    if let Some(&existing) = map.get(&ck) {
+        return Some(existing);
+    }
+    if keys.len() >= MAX_WIDE_GROUPS {
+        return None;
+    }
+    let next = u32::try_from(keys.len()).ok()?;
+    map.insert(ck.clone(), next);
+    keys.push(ck);
+    for a in aggs {
+        a.push_group();
+    }
+    Some(next)
+}
+
+struct WideLaneState {
+    map: HashMap<CompositeKey, u32, RandomState>,
+    keys: Vec<CompositeKey>,
+    aggs: Vec<WideAgg>,
+    rows_buf: Vec<usize>,
+    ids_buf: Vec<u32>,
+}
+
+impl WideLaneState {
+    fn new(ops: &[AggOp]) -> Self {
+        Self {
+            map: HashMap::with_hasher(RandomState::new()),
+            keys: Vec::new(),
+            aggs: ops.iter().map(|&op| WideAgg::new(op)).collect(),
+            rows_buf: Vec::new(),
+            ids_buf: Vec::new(),
+        }
+    }
+
+    fn process_batch(&mut self, batch: &RecordBatch, spec: &MultiGroupBySpec) -> Option<()> {
+        if !collect_wide_rows(batch, spec.filter.as_ref(), &mut self.rows_buf)? {
+            return Some(());
+        }
+        self.ids_buf.clear();
+        self.ids_buf.reserve(self.rows_buf.len());
+        for &r in &self.rows_buf {
+            let ck = read_composite_key(&spec.keys, batch, r)?;
+            let gid = intern_wide_key(&mut self.map, &mut self.keys, &mut self.aggs, ck)?;
+            self.ids_buf.push(gid);
+        }
+        for (a, &op) in self.aggs.iter_mut().zip(&spec.aggs) {
+            a.update_rows(op, batch, &self.rows_buf, &self.ids_buf);
+        }
+        Some(())
     }
 }
 
@@ -1699,62 +2128,34 @@ fn eval_wide_lane(
     spec: &MultiGroupBySpec,
     stop: &CancellationToken,
 ) -> Option<(Vec<CompositeKey>, Vec<WideAgg>)> {
-    let mut map: HashMap<CompositeKey, u32, RandomState> = HashMap::with_hasher(RandomState::new());
-    let mut keys = Vec::<CompositeKey>::new();
-    let mut aggs: Vec<WideAgg> = spec.aggs.iter().map(|&op| WideAgg::new(op)).collect();
-    let mut rows_buf = Vec::<usize>::new();
-    let mut ids_buf = Vec::<u32>::new();
-
+    let mut state = WideLaneState::new(&spec.aggs);
     for batch in batches {
         if stop.is_cancelled() {
             return None;
         }
-        let n = batch.num_rows();
-        if n == 0 {
-            continue;
-        }
-        rows_buf.clear();
-        if let Some(pred) = &spec.filter {
-            let sel = eval_filter_selection(pred, batch, &(0..n)).ok()?;
-            if sel.is_empty() {
-                continue;
-            }
-            rows_buf.extend_from_slice(&sel.indices);
+        state.process_batch(batch, spec)?;
+    }
+    Some((state.keys, state.aggs))
+}
+
+fn build_ts_key_array<'a>(
+    vals: impl Iterator<Item = &'a ScalarKey>,
+    out_type: &DataType,
+) -> ArrayRef {
+    let mut raw = Vec::new();
+    let mut valid = Vec::new();
+    let mut any_null = false;
+    for k in vals {
+        if let ScalarKey::I64(v) = k {
+            raw.push(*v);
+            valid.push(true);
         } else {
-            rows_buf.extend(0..n);
-        }
-        ids_buf.clear();
-        ids_buf.reserve(rows_buf.len());
-        for &r in &rows_buf {
-            let ck = if spec.keys.len() == 1 {
-                CompositeKey::One(read_scalar_key(&spec.keys[0], batch, r)?)
-            } else {
-                CompositeKey::Two(
-                    read_scalar_key(&spec.keys[0], batch, r)?,
-                    read_scalar_key(&spec.keys[1], batch, r)?,
-                )
-            };
-            let gid = if let Some(&existing) = map.get(&ck) {
-                existing
-            } else {
-                if keys.len() >= MAX_WIDE_GROUPS {
-                    return None;
-                }
-                let next = u32::try_from(keys.len()).ok()?;
-                map.insert(ck.clone(), next);
-                keys.push(ck);
-                for a in &mut aggs {
-                    a.push_group();
-                }
-                next
-            };
-            ids_buf.push(gid);
-        }
-        for (a, &op) in aggs.iter_mut().zip(&spec.aggs) {
-            a.update_rows(op, batch, &rows_buf, &ids_buf);
+            raw.push(0);
+            valid.push(false);
+            any_null = true;
         }
     }
-    Some((keys, aggs))
+    build_ts_array(raw, any_null.then_some(valid), out_type)
 }
 
 fn build_key_array<'a>(spec_key: &KeyExpr, vals: impl Iterator<Item = &'a ScalarKey>) -> ArrayRef {
@@ -1787,20 +2188,7 @@ fn build_key_array<'a>(spec_key: &KeyExpr, vals: impl Iterator<Item = &'a Scalar
             Arc::new(arr)
         }
         KeyExpr::Timestamp { out_type, .. } | KeyExpr::DateBin { out_type, .. } => {
-            let mut raw = Vec::new();
-            let mut valid = Vec::new();
-            let mut any_null = false;
-            for k in vals {
-                if let ScalarKey::I64(v) = k {
-                    raw.push(*v);
-                    valid.push(true);
-                } else {
-                    raw.push(0);
-                    valid.push(false);
-                    any_null = true;
-                }
-            }
-            build_ts_array(raw, any_null.then_some(valid), out_type)
+            build_ts_key_array(vals, out_type)
         }
     }
 }
@@ -1846,68 +2234,76 @@ fn finalize_wide(
     (cols.into(), global_keys.len())
 }
 
-pub(super) fn execute_multi_group_by(
-    spec: &MultiGroupBySpec,
-    input: &Batch,
-    partitions: usize,
-    stop: &CancellationToken,
-) -> Option<MultiGroupByOutput> {
-    let raw_batches = input.table_payload().ok()?.batches();
-    if let Some(fast) = try_run_monotonic_date_bin(spec, raw_batches, partitions, stop) {
-        return Some(fast);
-    }
-    let batches = crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
+fn wide_lane_count(batches: &[RecordBatch], partitions: usize) -> usize {
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let lanes = if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2 {
+    if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2 {
         partitions.clamp(1, MAX_LANES).min(batches.len())
     } else {
         1
-    };
+    }
+}
+
+fn run_wide_lanes(
+    batches: &[RecordBatch],
+    spec: &MultiGroupBySpec,
+    lanes: usize,
+    stop: &CancellationToken,
+) -> Option<Vec<(Vec<CompositeKey>, Vec<WideAgg>)>> {
     let ranges = crate::datafusion_rolling::ordered_keys::split_ranges(batches.len(), lanes);
-    let mut parts = if ranges.len() <= 1 {
-        ranges
+    if ranges.len() <= 1 {
+        return ranges
             .into_iter()
             .map(|r| eval_wide_lane(&batches[r], spec, stop))
-            .collect::<Option<Vec<_>>>()?
-    } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ranges
-                .into_iter()
-                .map(|r| {
-                    let slice = &batches[r];
-                    scope.spawn(move || eval_wide_lane(slice, spec, stop))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().ok().flatten())
-                .collect::<Option<Vec<_>>>()
-        })?
-    };
-    if parts.len() == 1 {
-        let (keys, aggs) = parts.pop()?;
-        return Some((vec![finalize_wide(spec, &keys, aggs)], 1));
+            .collect();
     }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|r| {
+                let slice = &batches[r];
+                scope.spawn(move || eval_wide_lane(slice, spec, stop))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}
+
+fn remap_wide_keys(
+    local_keys: Vec<CompositeKey>,
+    global_map: &mut HashMap<CompositeKey, u32, RandomState>,
+    global_keys: &mut Vec<CompositeKey>,
+) -> Option<Vec<u32>> {
+    let mut remap = Vec::with_capacity(local_keys.len());
+    for ck in local_keys {
+        let gid = if let Some(&existing) = global_map.get(&ck) {
+            existing
+        } else {
+            if global_keys.len() >= MAX_WIDE_GROUPS {
+                return None;
+            }
+            let next = u32::try_from(global_keys.len()).ok()?;
+            global_map.insert(ck.clone(), next);
+            global_keys.push(ck);
+            next
+        };
+        remap.push(gid);
+    }
+    Some(remap)
+}
+
+fn merge_wide_parts(
+    parts: Vec<(Vec<CompositeKey>, Vec<WideAgg>)>,
+    spec: &MultiGroupBySpec,
+) -> Option<(Vec<CompositeKey>, Vec<WideAgg>)> {
     let mut global_map: HashMap<CompositeKey, u32, RandomState> =
         HashMap::with_hasher(RandomState::new());
     let mut global_keys = Vec::<CompositeKey>::new();
     let mut remapped = Vec::with_capacity(parts.len());
     for (local_keys, local_aggs) in parts {
-        let mut remap = Vec::with_capacity(local_keys.len());
-        for ck in local_keys {
-            let gid = if let Some(&existing) = global_map.get(&ck) {
-                existing
-            } else {
-                if global_keys.len() >= MAX_WIDE_GROUPS {
-                    return None;
-                }
-                let next = u32::try_from(global_keys.len()).ok()?;
-                global_map.insert(ck.clone(), next);
-                global_keys.push(ck);
-                next
-            };
-            remap.push(gid);
-        }
+        let remap = remap_wide_keys(local_keys, &mut global_map, &mut global_keys)?;
         remapped.push((remap, local_aggs));
     }
     let mut merged: Vec<WideAgg> = spec
@@ -1920,5 +2316,26 @@ pub(super) fn execute_multi_group_by(
             dst.merge_from(src, remap);
         }
     }
+    Some((global_keys, merged))
+}
+
+pub(super) fn execute_multi_group_by(
+    spec: &MultiGroupBySpec,
+    input: &Batch,
+    partitions: usize,
+    stop: &CancellationToken,
+) -> Option<MultiGroupByOutput> {
+    let raw_batches = input.table_payload().ok()?.batches();
+    if let Some(fast) = try_run_monotonic_date_bin(spec, raw_batches, partitions, stop) {
+        return Some(fast);
+    }
+    let batches = crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
+    let lanes = wide_lane_count(&batches, partitions);
+    let mut parts = run_wide_lanes(&batches, spec, lanes, stop)?;
+    if parts.len() == 1 {
+        let (keys, aggs) = parts.pop()?;
+        return Some((vec![finalize_wide(spec, &keys, aggs)], 1));
+    }
+    let (global_keys, merged) = merge_wide_parts(parts, spec)?;
     Some((vec![finalize_wide(spec, &global_keys, merged)], lanes))
 }

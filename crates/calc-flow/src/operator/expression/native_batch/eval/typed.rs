@@ -642,31 +642,27 @@ fn apply_u64_overflowing(op: UIntArith, a: u64, b: u64) -> (u64, bool) {
     }
 }
 
-fn apply_bin_u64_scalar(
+#[inline]
+fn apply_u64_rem_pos(dst: &mut [u64], lit: u64) {
+    if lit.is_power_of_two() {
+        let mask = lit - 1;
+        for d in dst {
+            *d &= mask;
+        }
+    } else {
+        for d in dst {
+            *d %= lit;
+        }
+    }
+}
+
+#[inline]
+fn apply_bin_u64_scalar_checked(
     op: UIntArith,
     dst: &mut [u64],
     lit: u64,
     nulls: Option<&NullBuffer>,
 ) -> Result<(), EvalFallback> {
-    if matches!(op, UIntArith::BitAnd) {
-        for d in dst {
-            *d &= lit;
-        }
-        return Ok(());
-    }
-    if matches!(op, UIntArith::Rem) && lit > 0 {
-        if lit.is_power_of_two() {
-            let mask = lit - 1;
-            for d in dst {
-                *d &= mask;
-            }
-        } else {
-            for d in dst {
-                *d %= lit;
-            }
-        }
-        return Ok(());
-    }
     if let Some(mask) = nulls {
         for (i, d) in dst.iter_mut().enumerate() {
             if mask.is_valid(i) {
@@ -682,6 +678,25 @@ fn apply_bin_u64_scalar(
         overflow |= ov;
     }
     if overflow { Err(EvalFallback) } else { Ok(()) }
+}
+
+fn apply_bin_u64_scalar(
+    op: UIntArith,
+    dst: &mut [u64],
+    lit: u64,
+    nulls: Option<&NullBuffer>,
+) -> Result<(), EvalFallback> {
+    if matches!(op, UIntArith::BitAnd) {
+        for d in dst {
+            *d &= lit;
+        }
+        return Ok(());
+    }
+    if matches!(op, UIntArith::Rem) && lit > 0 {
+        apply_u64_rem_pos(dst, lit);
+        return Ok(());
+    }
+    apply_bin_u64_scalar_checked(op, dst, lit, nulls)
 }
 
 fn apply_bin_u64_slice(
@@ -711,6 +726,24 @@ fn apply_bin_u64_slice(
     if overflow { Err(EvalFallback) } else { Ok(()) }
 }
 
+fn eval_u64_binary_slice(
+    op: UIntArith,
+    left: &UIntExpr,
+    right: &UIntExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<u64>, Option<NullBuffer>), EvalFallback> {
+    let (mut lv, ln) = eval_u64_array_slice(left, batch, range)?;
+    if let UIntExpr::Lit(lit) = right {
+        apply_bin_u64_scalar(op, &mut lv, *lit, ln.as_ref())?;
+        return Ok((lv, ln));
+    }
+    let (rv, rn) = eval_u64_array_slice(right, batch, range)?;
+    let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+    apply_bin_u64_slice(op, &mut lv, &rv, nulls.as_ref())?;
+    Ok((lv, nulls))
+}
+
 pub(super) fn eval_u64_array_slice(
     expr: &UIntExpr,
     batch: &RecordBatch,
@@ -724,17 +757,27 @@ pub(super) fn eval_u64_array_slice(
         UIntExpr::Lit(v) => Ok((vec![*v; range.len()], None)),
         UIntExpr::Null => Ok((vec![0_u64; range.len()], all_null_buffer(range.len()))),
         UIntExpr::Binary { op, left, right } => {
-            let (mut lv, ln) = eval_u64_array_slice(left, batch, range)?;
-            if let UIntExpr::Lit(lit) = right.as_ref() {
-                apply_bin_u64_scalar(*op, &mut lv, *lit, ln.as_ref())?;
-                return Ok((lv, ln));
-            }
-            let (rv, rn) = eval_u64_array_slice(right, batch, range)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            apply_bin_u64_slice(*op, &mut lv, &rv, nulls.as_ref())?;
-            Ok((lv, nulls))
+            eval_u64_binary_slice(*op, left, right, batch, range)
         }
     }
+}
+
+fn eval_u64_binary_sel(
+    op: UIntArith,
+    left: &UIntExpr,
+    right: &UIntExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<u64>, Option<NullBuffer>), EvalFallback> {
+    let (mut lv, ln) = eval_u64_array_sel(left, batch, sel)?;
+    if let UIntExpr::Lit(lit) = right {
+        apply_bin_u64_scalar(op, &mut lv, *lit, ln.as_ref())?;
+        return Ok((lv, ln));
+    }
+    let (rv, rn) = eval_u64_array_sel(right, batch, sel)?;
+    let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+    apply_bin_u64_slice(op, &mut lv, &rv, nulls.as_ref())?;
+    Ok((lv, nulls))
 }
 
 pub(super) fn eval_u64_array_sel(
@@ -752,17 +795,7 @@ pub(super) fn eval_u64_array_sel(
         }
         UIntExpr::Lit(v) => Ok((vec![*v; sel.len()], None)),
         UIntExpr::Null => Ok((vec![0_u64; sel.len()], all_null_buffer(sel.len()))),
-        UIntExpr::Binary { op, left, right } => {
-            let (mut lv, ln) = eval_u64_array_sel(left, batch, sel)?;
-            if let UIntExpr::Lit(lit) = right.as_ref() {
-                apply_bin_u64_scalar(*op, &mut lv, *lit, ln.as_ref())?;
-                return Ok((lv, ln));
-            }
-            let (rv, rn) = eval_u64_array_sel(right, batch, sel)?;
-            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
-            apply_bin_u64_slice(*op, &mut lv, &rv, nulls.as_ref())?;
-            Ok((lv, nulls))
-        }
+        UIntExpr::Binary { op, left, right } => eval_u64_binary_sel(*op, left, right, batch, sel),
     }
 }
 

@@ -292,26 +292,25 @@ fn eval_filtered_col(
     }
 }
 
+fn collect_pass_through_cols(cols: &[OutputCol]) -> Option<Vec<usize>> {
+    if cols.len() > 4 {
+        return None;
+    }
+    cols.iter()
+        .map(|c| match c {
+            OutputCol::PassThrough(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect()
+}
+
 fn eval_filtered_chunk(
     bound: &BoundNativeExpr,
     pred: &BoolExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> std::result::Result<Option<RecordBatch>, EvalFallback> {
-    if bound.cols.len() <= 4
-        && bound
-            .cols
-            .iter()
-            .all(|c| matches!(c, OutputCol::PassThrough(_)))
-    {
-        let pass_cols: Vec<usize> = bound
-            .cols
-            .iter()
-            .map(|c| match c {
-                OutputCol::PassThrough(idx) => *idx,
-                _ => unreachable!(),
-            })
-            .collect();
+    if let Some(pass_cols) = collect_pass_through_cols(&bound.cols) {
         match try_eval_fast_masked_filter(pred, &pass_cols, batch, range) {
             FastMaskedFilter::Empty => return Ok(None),
             FastMaskedFilter::Matched(arrays) => {
