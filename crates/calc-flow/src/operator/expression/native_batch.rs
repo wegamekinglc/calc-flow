@@ -23,6 +23,8 @@ pub(crate) mod multi_output;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_stage32;
 
 use bind::{bind_template, parse_select_item};
 use eval::{
