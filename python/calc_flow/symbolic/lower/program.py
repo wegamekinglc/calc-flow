@@ -44,6 +44,7 @@ from calc_flow.symbolic.lower.planners import (
     _LoweringProgram,
     _plan_cross_section,
     _share_cross_section_plans,
+    _unique_shared_node_id,
 )
 from calc_flow.symbolic.lower.segments import (
     _TABLE_OUTPUT_PRIMITIVES,
@@ -96,6 +97,18 @@ def _wire_upstream(
 ) -> None:
     if upstream_id is not None:
         edges.append(_edge(upstream_id, target_node))
+
+
+def _cse_stage_ids(output_name: str, tiers: int, reserved: set[str], /) -> list[str]:
+    ids = [f"{output_name}__cf_cse_{index}" for index in range(1, tiers + 1)]
+    if not reserved.isdisjoint(ids):
+        # A bounded suffix can replace a tier number. Keep later tiers' IDs free.
+        occupied = reserved.union(ids)
+        ids = [
+            _unique_shared_node_id(name, occupied) if name in reserved else name
+            for name in ids
+        ]
+    return [*ids, output_name]
 
 
 # The lowerer keeps per-output segment staging in one deterministic pass:
@@ -197,6 +210,10 @@ def _lower_program(
             shared_plan_counts[plan.node_id] = (
                 shared_plan_counts.get(plan.node_id, 0) + 1
             )
+    output_ids = frozenset(name for name, _ in segments)
+    # Sources yield to physical stages later, so input names stay available here.
+    reserved_cse_ids = set(output_ids)
+
     nodes: list[dict[str, object]] = []
     output_edges: list[tuple[str, str, list[dict[str, object]]]] = []
     for output_name, segment in segments:
@@ -299,9 +316,8 @@ def _lower_program(
             for _, tree in tier:
                 needed |= expression_refs(tree)
         tier_items.reverse()
-        stage_ids = [
-            f"{output_name}__cf_cse_{index}" for index in range(1, len(fused.tiers) + 1)
-        ] + [output_name]
+        stage_ids = _cse_stage_ids(output_name, len(fused.tiers), reserved_cse_ids)
+        reserved_cse_ids.update(stage_ids)
         stage_selects = [
             *tier_items,
             [_select_item(field, tree) for field, tree in fused.selects],
@@ -380,11 +396,7 @@ def _lower_program(
         )
     ]
     nodes, edges = _deduplicate_node_ids(nodes, edges)
-    nodes, edges = _deduplicate_pure_expression_nodes(
-        nodes,
-        edges,
-        frozenset(output_name for output_name, _ in program.outputs),
-    )
+    nodes, edges = _deduplicate_pure_expression_nodes(nodes, edges, output_ids)
     document = _project_document(program.name, mode, nodes, edges)
     if bindings is not None:
         for output_name, segment in segments:
