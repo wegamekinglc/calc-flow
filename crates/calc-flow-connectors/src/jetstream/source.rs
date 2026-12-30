@@ -150,38 +150,41 @@ impl Acknowledger {
     }
 }
 
+impl Acknowledger {
+    async fn take_ack_batch(&self, cursor: &Cursor) -> Result<Option<(u64, Vec<Pending>)>> {
+        let mut guard = self.state.lock().await;
+        let state = guard
+            .as_mut()
+            .ok_or_else(|| fail("ack", "JetStream source is closed"))?;
+        let sequence = state.identity.sequence(cursor)?;
+        if sequence <= state.durable {
+            return Ok(None);
+        }
+        let count = state
+            .pending
+            .iter()
+            .take_while(|pending| pending.sequence <= sequence)
+            .count();
+        let last_seq = count
+            .checked_sub(1)
+            .and_then(|idx| state.pending.get(idx))
+            .map(|last| last.sequence);
+        if last_seq != Some(sequence) {
+            return Err(fail(
+                "ack",
+                "durable cursor does not match the pending JetStream message",
+            ));
+        }
+        Ok(Some((sequence, state.pending.drain(..count).collect())))
+    }
+}
+
 #[async_trait]
 impl DurableCursorAcknowledger for Acknowledger {
     async fn acknowledge(&self, cursor: &Cursor) -> Result<()> {
-        let to_ack = {
-            let mut guard = self.state.lock().await;
-            let state = guard
-                .as_mut()
-                .ok_or_else(|| fail("ack", "JetStream source is closed"))?;
-            let sequence = state.identity.sequence(cursor)?;
-            if sequence <= state.durable {
-                return Ok(());
-            }
-            let count = state
-                .pending
-                .iter()
-                .take_while(|pending| pending.sequence <= sequence)
-                .count();
-            if count == 0
-                || state
-                    .pending
-                    .get(count - 1)
-                    .is_none_or(|last| last.sequence != sequence)
-            {
-                return Err(fail(
-                    "ack",
-                    "durable cursor does not match the pending JetStream message",
-                ));
-            }
-            let drained: Vec<Pending> = state.pending.drain(..count).collect();
-            (sequence, drained)
+        let Some((sequence, drained)) = self.take_ack_batch(cursor).await? else {
+            return Ok(());
         };
-        let (sequence, drained) = to_ack;
         futures_util::stream::iter(drained.into_iter().map(|pending| async move {
             tokio::time::timeout(IO_TIMEOUT, pending.acker.double_ack())
                 .await
@@ -305,30 +308,45 @@ impl Source {
         let mut expected = next_sequence(floor)?;
         let mut held = Vec::with_capacity(missing);
         while held.len() < missing {
-            let remaining = missing - held.len();
-            let pulled = pull_batch(consumer, remaining, self.settings.bytes, RECOVER_WAIT).await?;
-            if pulled.is_empty() {
-                return Err(fail(
-                    "open",
-                    "durable JetStream message could not be redelivered",
-                ));
-            }
-            for message in pulled {
-                let seq = identity.message_sequence(&message)?;
-                if seq != expected {
-                    return Err(fail(
-                        "open",
-                        "JetStream redelivery differs from the durable cursor",
-                    ));
-                }
-                let (_, acker) = message.split();
-                held.push((seq, acker));
-                expected = next_sequence(seq)?;
-            }
+            let pulled = pull_batch(
+                consumer,
+                missing - held.len(),
+                self.settings.bytes,
+                RECOVER_WAIT,
+            )
+            .await?;
+            collect_recovery_messages(pulled, identity, &mut expected, &mut held)?;
         }
         self.ack.hold_batch(held).await?;
         self.ack.acknowledge(cursor).await
     }
+}
+
+fn collect_recovery_messages(
+    pulled: Vec<Message>,
+    identity: &Identity,
+    expected: &mut u64,
+    held: &mut Vec<(u64, Acker)>,
+) -> Result<()> {
+    if pulled.is_empty() {
+        return Err(fail(
+            "open",
+            "durable JetStream message could not be redelivered",
+        ));
+    }
+    for message in pulled {
+        let seq = identity.message_sequence(&message)?;
+        if seq != *expected {
+            return Err(fail(
+                "open",
+                "JetStream redelivery differs from the durable cursor",
+            ));
+        }
+        let (_, acker) = message.split();
+        held.push((seq, acker));
+        *expected = next_sequence(seq)?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -411,14 +429,12 @@ impl Active {
             .await
     }
 
-    async fn admit_batch(
-        &mut self,
+    fn filter_fresh_messages(
+        &self,
         messages: Vec<Message>,
-        schema: &SchemaRef,
-        settings: &Settings,
-        ack: &Acknowledger,
+        max_bytes: usize,
         mut expected: u64,
-    ) -> Result<SourceEvent> {
+    ) -> Result<Vec<(u64, Message)>> {
         let mut fresh = Vec::with_capacity(messages.len());
         for message in messages {
             let sequence = self.identity.message_sequence(&message)?;
@@ -431,7 +447,7 @@ impl Active {
                     "expected JetStream stream sequence was lost or skipped",
                 ));
             }
-            if message.payload.len() > settings.bytes {
+            if message.payload.len() > max_bytes {
                 return Err(fail(
                     "decode",
                     "JetStream payload exceeds the configured byte limit",
@@ -440,6 +456,18 @@ impl Active {
             fresh.push((sequence, message));
             expected = next_sequence(sequence)?;
         }
+        Ok(fresh)
+    }
+
+    async fn admit_batch(
+        &mut self,
+        messages: Vec<Message>,
+        schema: &SchemaRef,
+        settings: &Settings,
+        ack: &Acknowledger,
+        expected: u64,
+    ) -> Result<SourceEvent> {
+        let fresh = self.filter_fresh_messages(messages, settings.bytes, expected)?;
         let Some(&(last_sequence, _)) = fresh.last() else {
             return Ok(SourceEvent::Idle);
         };
@@ -502,6 +530,59 @@ async fn pull_batch(
     Ok(out)
 }
 
+fn try_decode_grouped(
+    group_decoder: &std::sync::Mutex<Option<FixedGroupDecoder>>,
+    messages: &[(u64, Message)],
+    schema: &SchemaRef,
+    settings: &Settings,
+) -> Result<Option<Batch>> {
+    let Ok(mut guard) = group_decoder.lock() else {
+        return Ok(None);
+    };
+    let Some(decoder) = guard.as_mut() else {
+        return Ok(None);
+    };
+    let mut total_rows = 0_usize;
+    for (_, msg) in messages {
+        let Some(n) = decoder.push_payload(
+            &msg.payload,
+            schema,
+            settings.rows.saturating_sub(total_rows),
+        ) else {
+            *guard = FixedGroupDecoder::new(schema, settings.rows);
+            return Ok(None);
+        };
+        total_rows += n;
+    }
+    if let Some(record) = decoder.flush()
+        && record.get_array_memory_size() <= settings.bytes
+    {
+        return Batch::table(vec![record], BatchMetadata::default()).map(Some);
+    }
+    Ok(None)
+}
+
+fn decode_records_fallback(
+    messages: &[(u64, Message)],
+    schema: &SchemaRef,
+    settings: &Settings,
+) -> Result<Batch> {
+    let mut records = Vec::with_capacity(messages.len());
+    let mut total_rows = 0_usize;
+    let mut total_bytes = 0_usize;
+    for (_, msg) in messages {
+        let record = crate::fixed_json::decode(&msg.payload, schema, settings.rows, settings.bytes)
+            .map_err(|reason| fail("decode", reason))?;
+        total_rows = total_rows.saturating_add(record.num_rows());
+        total_bytes = total_bytes.saturating_add(record.get_array_memory_size());
+        if total_rows > settings.rows || total_bytes > settings.bytes {
+            return Err(fail("decode", "JetStream batch exceeds configured limits"));
+        }
+        records.push(record);
+    }
+    Batch::table(records, BatchMetadata::default())
+}
+
 fn decode_batch(
     group_decoder: &std::sync::Mutex<Option<FixedGroupDecoder>>,
     messages: &[(u64, Message)],
@@ -518,48 +599,10 @@ fn decode_batch(
         .map_err(|reason| fail("decode", reason))?;
         return Batch::table(vec![record], BatchMetadata::default());
     }
-    if let Ok(mut guard) = group_decoder.lock()
-        && let Some(decoder) = guard.as_mut()
-    {
-        let mut total_rows = 0_usize;
-        let mut all_ok = true;
-        for (_, msg) in messages {
-            if let Some(n) = decoder.push_payload(
-                &msg.payload,
-                schema,
-                settings.rows.saturating_sub(total_rows),
-            ) {
-                total_rows += n;
-            } else {
-                all_ok = false;
-                break;
-            }
-        }
-        if all_ok {
-            if let Some(record) = decoder.flush()
-                && record.get_array_memory_size() <= settings.bytes
-            {
-                return Batch::table(vec![record], BatchMetadata::default());
-            }
-        } else {
-            // Reinitialize clean decoder on fallback so no partial rows remain.
-            *guard = FixedGroupDecoder::new(schema, settings.rows);
-        }
+    if let Some(batch) = try_decode_grouped(group_decoder, messages, schema, settings)? {
+        return Ok(batch);
     }
-    let mut records = Vec::with_capacity(messages.len());
-    let mut total_rows = 0_usize;
-    let mut total_bytes = 0_usize;
-    for (_, msg) in messages {
-        let record = crate::fixed_json::decode(&msg.payload, schema, settings.rows, settings.bytes)
-            .map_err(|reason| fail("decode", reason))?;
-        total_rows = total_rows.saturating_add(record.num_rows());
-        total_bytes = total_bytes.saturating_add(record.get_array_memory_size());
-        if total_rows > settings.rows || total_bytes > settings.bytes {
-            return Err(fail("decode", "JetStream batch exceeds configured limits"));
-        }
-        records.push(record);
-    }
-    Batch::table(records, BatchMetadata::default())
+    decode_records_fallback(messages, schema, settings)
 }
 
 fn validate_stream(info: &stream::Info, bytes: usize) -> Result<()> {

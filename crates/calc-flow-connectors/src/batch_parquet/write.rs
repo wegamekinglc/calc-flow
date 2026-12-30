@@ -379,6 +379,39 @@ impl WriteRequest {
             .map_err(|error| failure("open", error))
     }
 
+    fn write_bounded_slices(
+        &self,
+        writer: &mut ArrowWriter<BufWriter<File>>,
+        batch: &RecordBatch,
+        max_groups: usize,
+    ) -> Result<()> {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            // Reserve room for the currently buffered group as well. Each
+            // `row_group_rows` span can flush at most one row group.
+            let free = max_groups.saturating_sub(writer.flushed_row_groups().len() + 1);
+            if free == 0 {
+                return Err(failure(
+                    "write",
+                    "Parquet output exceeds the row-group metadata budget",
+                ));
+            }
+            let max_rows = free.saturating_mul(self.options.row_group_rows).max(free);
+            let rows = (batch.num_rows() - offset).min(max_rows);
+            let slice = if offset == 0 && rows == batch.num_rows() {
+                None
+            } else {
+                Some(batch.slice(offset, rows))
+            };
+            let target = slice.as_ref().unwrap_or(batch);
+            writer
+                .write(target)
+                .map_err(|error| failure("write", error))?;
+            offset += rows;
+        }
+        Ok(())
+    }
+
     fn write_batch_pipelined(
         &self,
         writer: &mut ArrowWriter<BufWriter<File>>,
@@ -399,31 +432,7 @@ impl WriteRequest {
         if hash_tx.send(batch.clone()).is_err() {
             return Err(failure("write", "Parquet digest worker stopped early"));
         }
-        let mut offset = 0;
-        while offset < batch.num_rows() {
-            // Reserve room for the currently buffered group as well. Each
-            // `row_group_rows` span can flush at most one row group.
-            let free = max_groups.saturating_sub(writer.flushed_row_groups().len() + 1);
-            if free == 0 {
-                return Err(failure(
-                    "write",
-                    "Parquet output exceeds the row-group metadata budget",
-                ));
-            }
-            let max_rows = free.saturating_mul(self.options.row_group_rows).max(free);
-            let rows = (batch.num_rows() - offset).min(max_rows);
-            if offset == 0 && rows == batch.num_rows() {
-                writer
-                    .write(batch)
-                    .map_err(|error| failure("write", error))?;
-            } else {
-                writer
-                    .write(&batch.slice(offset, rows))
-                    .map_err(|error| failure("write", error))?;
-            }
-            offset += rows;
-        }
-        Ok(())
+        self.write_bounded_slices(writer, batch, max_groups)
     }
 
     fn check_cancelled(&self) -> Result<()> {

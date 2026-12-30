@@ -23,7 +23,7 @@ use futures_util::stream::try_unfold;
 use serde_json::{Value, json};
 
 use super::{
-    ChReadFormat, ClickHouseSource, ClickHouseSourceConfig, clickhouse_connector_descriptor, fail,
+    ClickHouseSource, ClickHouseSourceConfig, clickhouse_connector_descriptor, fail,
     resolve_clickhouse_url,
 };
 
@@ -319,28 +319,11 @@ impl SnapshotTable {
                 "finite ClickHouse requires an exact source schema",
             ));
         };
-        let schema = Arc::clone(schema);
-        if source.config.validate_arrow_schema(&schema).is_ok()
-            && source.cursor_type.as_deref().is_some_and(is_ch_integer)
-            && source
-                .tie_breaker_type
-                .as_deref()
-                .is_some_and(is_ch_integer)
-        {
-            source.read_format = ChReadFormat::ArrowStream;
-        }
         Ok(Self {
-            schema,
+            schema: Arc::clone(schema),
             source: Arc::new(source),
         })
     }
-}
-
-fn is_ch_integer(data_type: &str) -> bool {
-    matches!(
-        data_type,
-        "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
-    )
 }
 
 impl ClickHouseSource {

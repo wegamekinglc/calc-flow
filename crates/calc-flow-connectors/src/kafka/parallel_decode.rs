@@ -474,7 +474,7 @@ impl DecodePool {
         let _guard = self
             .shared
             .done_ready
-            .wait_while(guard, |_| {
+            .wait_while(guard, |()| {
                 self.shared.remaining.load(Ordering::Acquire) != 0
             })
             .expect("decode pool done condvar");
