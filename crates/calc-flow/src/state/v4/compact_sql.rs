@@ -8,8 +8,10 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+use crate::StateSegment;
 use crate::{
-    EventTime, JsonMap, OperatorStateSnapshot, Result, StateSegment, canonical_json,
+    EventTime, JsonMap, OperatorStateSnapshot, Result, canonical_json,
     state::{
         manifest::OperatorIngressManifestEntry,
         table::v4::{LogicalRange, MAX_INDEX_BYTES, PageEntry, PartitionIndex, V4PageId},
@@ -625,17 +627,12 @@ fn validate_page_path(root: &V4Handle, entry: &PageEntry) -> Result<()> {
         .relative_path
         .split_once('/')
         .ok_or_else(invalid_inventory)?;
-    let handle = &entry.handle;
-    let path = format!(
-        "{lineage}/epochs/{}/{}/{}/{}/{}/{}.cfst4",
-        handle.epoch,
-        handle.owner,
-        ObjectKind::Page.directory(),
-        handle.object_id,
+    if !super::object::matches_typed_object_path(
+        lineage,
+        &entry.handle,
+        ObjectKind::Page,
         entry.page_id.generation,
-        handle.sha256,
-    );
-    if handle.relative_path != path {
+    ) {
         return Err(mismatch(
             "compact SQL page path differs from its identity".into(),
         ));
@@ -684,14 +681,14 @@ fn load_segments_parallel(
     let inline_metadata = load_metadata_owned(store, &metadata, fingerprint)?;
     let entries: Vec<PageEntry> = pages.collect();
     let loaded = super::store::run_parallel_map(&entries, max_workers, |entry| {
-        let bytes = store.read_typed_object_owned(
+        let segment = store.read_typed_segment_owned(
             &entry.handle,
             ObjectKind::Page,
             entry.page_id.generation,
         )?;
         Ok((
             entry.column.clone(),
-            StateSegment::new(bytes).with_owner(Arc::clone(reservation)),
+            segment.with_owner(Arc::clone(reservation)),
         ))
     })?;
     Ok(OperatorStateSnapshot {

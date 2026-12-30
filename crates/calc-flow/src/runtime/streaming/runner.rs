@@ -2839,6 +2839,91 @@ fn validate_manifest_operator_capabilities(
     Ok(())
 }
 
+fn validate_terminal_v4_frontier(
+    id: &str,
+    required: bool,
+    entry: &crate::state::v4::OperatorV4,
+    snapshot: &mut crate::state::PreloadedSnapshot,
+) -> crate::Result<()> {
+    let metadata_frontier = if required {
+        snapshot
+            .inline_metadata
+            .get(crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1)
+            .cloned()
+    } else {
+        snapshot
+            .snapshot_mut()
+            .inline_metadata
+            .remove(crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1)
+    };
+    if required {
+        let expected = entry
+            .output_frontier()
+            .map_or(serde_json::Value::Null, |value| {
+                serde_json::Value::from(value.as_micros())
+            });
+        if metadata_frontier != Some(expected) {
+            return Err(CalcFlowError::CheckpointMismatch {
+                message: format!("terminal v4 operator {id:?} frontier metadata differs"),
+            });
+        }
+    } else if metadata_frontier.is_some() || entry.output_frontier().is_some() {
+        return Err(CalcFlowError::CheckpointMismatch {
+            message: format!("terminal v4 operator {id:?} unexpectedly has a frontier"),
+        });
+    }
+    Ok(())
+}
+
+fn finalize_terminal_v4_progress(
+    operator: &crate::pipeline::CompiledStreamOperator,
+    entry: &crate::state::v4::OperatorV4,
+) -> crate::Result<OperatorProgress> {
+    if let crate::pipeline::CompiledStreamOperator::StreamJoin(join) = operator {
+        join.validate_terminal_recovery_state()?;
+    }
+    let progress = OperatorProgress::default();
+    if let Some(mut status) = operator.stream_asof_join_status() {
+        status.output_watermark_micros = entry.output_frontier();
+        progress.observe_stream_asof_join(status);
+    }
+    if let Some(status) = operator.stream_join_status() {
+        progress.observe_stream_join(status);
+    }
+    progress.mark_ended();
+    Ok(progress)
+}
+
+async fn restore_one_v4_terminal_operator(
+    node: &mut RuntimeStreamNode,
+    checkpoint: &OpenedCheckpointRuntime,
+    manifest: &Arc<crate::state::v4::V4Manifest>,
+    context: &super::StreamJobContext,
+) -> crate::Result<OperatorProgress> {
+    let id = node.operator_id.as_str();
+    let entry = &manifest.operators[id];
+    let snapshot = checkpoint_v4::load_operator_snapshot(checkpoint, manifest, node).await?;
+    let mut snapshot = admit_v4_snapshot(node, entry, snapshot)?
+        .map(|snapshot| node.checkpoint_capability.decode_snapshot(id, snapshot))?;
+    validate_terminal_v4_frontier(
+        id,
+        node.operator.requires_output_frontier_state(),
+        entry,
+        &mut snapshot,
+    )?;
+    super::operator_task::validate_sql_restore_progress(
+        node.ingress_edges.keys(),
+        entry.progress(),
+    )?;
+    restore_v4_terminal_snapshot(
+        &mut node.operator,
+        &snapshot,
+        &crate::StreamOperatorContext::new(context, id, None),
+    )
+    .await?;
+    finalize_terminal_v4_progress(&node.operator, entry)
+}
+
 async fn restore_v4_terminal_operators(
     plan: &mut StreamRuntimePlanParts,
     checkpoint: &OpenedCheckpointRuntime,
@@ -2850,83 +2935,17 @@ async fn restore_v4_terminal_operators(
         .as_ref()
         .expect("terminal v4 restore requires a selected manifest");
     checkpoint_v4_metadata::prepare_join_preloads(plan, &selected.manifest)?;
-    let nodes = plan
-        .nodes
-        .iter()
-        .filter(|node| !statuses.contains_key(&node.node_id));
-    let mut snapshots =
-        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, nodes).await?;
     for node in &mut plan.nodes {
         if statuses.contains_key(&node.node_id) {
             continue;
         }
         let id = node.operator_id.clone();
-        let entry = &selected.manifest.operators[id.as_str()];
-        let progress = async {
-            let snapshot =
-                snapshots
-                    .remove(id.as_str())
-                    .ok_or_else(|| CalcFlowError::CheckpointMismatch {
-                        message: format!("terminal v4 operator {id:?} has no snapshot"),
-                    })?;
-            let mut snapshot = admit_v4_snapshot(node, entry, snapshot)?.map(|snapshot| {
-                node.checkpoint_capability
-                    .decode_snapshot(id.as_str(), snapshot)
-            })?;
-            let required = node.operator.requires_output_frontier_state();
-            let metadata_frontier = if required {
-                snapshot
-                    .inline_metadata
-                    .get(crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1)
-                    .cloned()
-            } else {
-                snapshot
-                    .snapshot_mut()
-                    .inline_metadata
-                    .remove(crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1)
-            };
-            if required {
-                let expected = entry
-                    .output_frontier()
-                    .map_or(serde_json::Value::Null, |value| {
-                        serde_json::Value::from(value.as_micros())
-                    });
-                if metadata_frontier != Some(expected) {
-                    return Err(CalcFlowError::CheckpointMismatch {
-                        message: format!("terminal v4 operator {id:?} frontier metadata differs"),
-                    });
-                }
-            } else if metadata_frontier.is_some() || entry.output_frontier().is_some() {
-                return Err(CalcFlowError::CheckpointMismatch {
-                    message: format!("terminal v4 operator {id:?} unexpectedly has a frontier"),
-                });
-            }
-            super::operator_task::validate_sql_restore_progress(
-                node.ingress_edges.keys(),
-                entry.progress(),
-            )?;
-            restore_v4_terminal_snapshot(
-                &mut node.operator,
-                &snapshot,
-                &crate::StreamOperatorContext::new(context, id.as_str(), None),
-            )
-            .await?;
-            if let crate::pipeline::CompiledStreamOperator::StreamJoin(operator) = &node.operator {
-                operator.validate_terminal_recovery_state()?;
-            }
-            let progress = OperatorProgress::default();
-            if let Some(mut status) = node.operator.stream_asof_join_status() {
-                status.output_watermark_micros = entry.output_frontier();
-                progress.observe_stream_asof_join(status);
-            }
-            if let Some(status) = node.operator.stream_join_status() {
-                progress.observe_stream_join(status);
-            }
-            progress.mark_ended();
-            Ok(progress)
-        }
-        .await
-        .map_err(|error| native_sequences::recovery_error(checkpoint, id.as_str(), error))?;
+        let progress =
+            restore_one_v4_terminal_operator(node, checkpoint, &selected.manifest, context)
+                .await
+                .map_err(|error| {
+                    native_sequences::recovery_error(checkpoint, id.as_str(), error)
+                })?;
         statuses.insert(node.node_id.clone(), progress);
     }
     Ok(statuses)

@@ -350,6 +350,7 @@ pub(in crate::operator::asof) struct ColumnarState {
     // Older runs may share a single IPC allocation across all payload columns.
     pub(super) first_fresh_run: u64,
     finite_parallel_workers: usize,
+    pub(super) checkpoint_cache: parking_lot::Mutex<super::checkpoint::CheckpointSegmentCache>,
 }
 
 fn repeats_string_morsel(keys: &StringArray, start: usize, len: usize) -> bool {
@@ -484,6 +485,9 @@ impl ColumnarState {
             next_run: 0,
             first_fresh_run: 0,
             finite_parallel_workers: 1,
+            checkpoint_cache: parking_lot::Mutex::new(
+                super::checkpoint::CheckpointSegmentCache::default(),
+            ),
         })
     }
 

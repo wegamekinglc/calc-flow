@@ -132,19 +132,56 @@ pub(crate) struct OpaqueObject {
     pub(crate) sha256: String,
 }
 
+pub(crate) fn escape_object_id(object_id: &str) -> String {
+    object_id.replace('_', "_u").replace('/', "_s")
+}
+
+pub(crate) fn matches_typed_object_path(
+    lineage: &str,
+    handle: &V4Handle,
+    kind: ObjectKind,
+    generation: u64,
+) -> bool {
+    let flat = format!(
+        "{lineage}/epochs/{}/{}/{}__id__{}__{generation}__{}.cfst4",
+        handle.epoch,
+        handle.owner,
+        kind.directory(),
+        escape_object_id(&handle.object_id),
+        handle.sha256,
+    );
+    if handle.relative_path == flat {
+        return true;
+    }
+    let legacy = format!(
+        "{lineage}/epochs/{}/{}/{}/{}/{generation}/{}.cfst4",
+        handle.epoch,
+        handle.owner,
+        kind.directory(),
+        handle.object_id,
+        handle.sha256,
+    );
+    handle.relative_path == legacy
+}
+
 pub(crate) fn encode_opaque(
     object: &OpaqueObject,
     root: &Path,
     epoch: u64,
 ) -> Result<EncodedObject> {
     validate_sha256(&object.sha256)?;
+    validate_object_id(&object.object_id)?;
     let lineage = root
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format_error("checkpoint-v4 lineage name is absent".into()))?;
+    validate_portable_identifier("checkpoint-v4 lineage", lineage)?;
     let relative_path = format!(
-        "{lineage}/epochs/{epoch}/{}/opaque/{}/{}/{}.cfst4",
-        object.owner, object.object_id, object.generation, object.sha256
+        "{lineage}/epochs/{epoch}/{}/opaque__id__{}__{}__{}.cfst4",
+        object.owner,
+        escape_object_id(&object.object_id),
+        object.generation,
+        object.sha256
     );
     let handle = V4Handle {
         owner: object.owner.clone(),
@@ -232,6 +269,39 @@ pub(crate) fn decode_object_owned(handle: &V4Handle, mut bytes: Vec<u8>) -> Resu
     bytes.copy_within(HEADER_BYTES.., 0);
     bytes.truncate(body_len);
     Ok(DecodedObject { kind, body: bytes })
+}
+
+/// Validates envelope checksum and header while computing the body SHA-256 in
+/// one L1-cache-resident pass, eliminating a second full-buffer SHA-256 scan
+/// when constructing `StateSegment::from_validated`.
+pub(crate) fn decode_object_owned_with_body_sha(
+    handle: &V4Handle,
+    mut bytes: Vec<u8>,
+) -> Result<(ObjectKind, Vec<u8>, String)> {
+    handle.validate(u64::MAX)?;
+    if bytes.len() as u64 != handle.byte_len {
+        return Err(mismatch(
+            "checkpoint-v4 object length differs from its handle".into(),
+        ));
+    }
+    let kind = decode_object_header(&bytes, handle.byte_len)?;
+    let mut envelope_hasher = Sha256::new();
+    let mut body_hasher = Sha256::new();
+    envelope_hasher.update(&bytes[..HEADER_BYTES]);
+    for chunk in bytes[HEADER_BYTES..].chunks(64 << 10) {
+        envelope_hasher.update(chunk);
+        body_hasher.update(chunk);
+    }
+    if hex::encode(envelope_hasher.finalize()) != handle.sha256 {
+        return Err(mismatch(
+            "checkpoint-v4 object checksum differs from its handle".into(),
+        ));
+    }
+    let body_sha = hex::encode(body_hasher.finalize());
+    let body_len = bytes.len() - HEADER_BYTES;
+    bytes.copy_within(HEADER_BYTES.., 0);
+    bytes.truncate(body_len);
+    Ok((kind, bytes, body_sha))
 }
 
 fn validate_object_bytes(handle: &V4Handle, bytes: &[u8]) -> Result<ObjectKind> {
@@ -331,10 +401,10 @@ fn object_path(root: &Path, object: &NewObject, epoch: u64, sha256: &str) -> Res
         .ok_or_else(|| format_error("checkpoint-v4 lineage name is absent".into()))?;
     validate_portable_identifier("checkpoint-v4 lineage", lineage)?;
     Ok(format!(
-        "{lineage}/epochs/{epoch}/{}/{}/{}/{}/{sha256}.cfst4",
+        "{lineage}/epochs/{epoch}/{}/{}__id__{}__{}__{sha256}.cfst4",
         object.owner,
         object.kind.directory(),
-        object.object_id,
+        escape_object_id(&object.object_id),
         object.generation,
     ))
 }
@@ -404,7 +474,22 @@ mod tests {
             encoded
                 .handle
                 .relative_path
-                .contains("epochs/7/rolling/pages/0/0/3/")
+                .starts_with("lineage/epochs/7/rolling/pages__id__0_s0__3__")
+        );
+        assert!(super::matches_typed_object_path(
+            "lineage",
+            &encoded.handle,
+            ObjectKind::Page,
+            3
+        ));
+        let (kind, body, body_sha) =
+            super::decode_object_owned_with_body_sha(&encoded.handle, encoded.bytes.to_vec())
+                .unwrap();
+        assert_eq!(kind, ObjectKind::Page);
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert_eq!(
+            body_sha,
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body))
         );
         let mut damaged = encoded.bytes.to_vec();
         *damaged.last_mut().unwrap() ^= 1;

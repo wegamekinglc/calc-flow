@@ -12,8 +12,9 @@ use std::{
 use super::{
     EncodedObject, NewObject, ObjectPayload, OpaqueObject, Result, V4Handle, V4Manifest,
     decode_object_owned, decode_opaque_owned, encode_object, encode_opaque, format_error, mismatch,
+    object::{decode_object_owned_with_body_sha, matches_typed_object_path},
 };
-use crate::CalcFlowError;
+use crate::{CalcFlowError, StateSegment};
 
 pub(crate) const MAX_WORKERS: usize = 8;
 
@@ -204,6 +205,25 @@ impl V4Store {
         self.persist_encoded(encoded).await
     }
 
+    pub(crate) fn persist_epoch_batch_sync(
+        &mut self,
+        mut encoded: Vec<EncodedObject>,
+        content_hashes: u64,
+        opaque_blocks: u64,
+    ) -> Result<Vec<EncodedObject>> {
+        sort_encoded(&mut encoded);
+        self.stats.content_hashes += content_hashes;
+        self.stats.opaque_blocks += opaque_blocks;
+        if encoded.is_empty() {
+            return Ok(encoded);
+        }
+        self.prepare_directories(&encoded)?;
+        self.write_encoded_files_sync(&encoded)?;
+        self.sync_staging_directories(&encoded)?;
+        self.install_encoded_files(&encoded)?;
+        Ok(encoded)
+    }
+
     pub(crate) async fn persist_epoch_batch(
         &mut self,
         mut encoded: Vec<EncodedObject>,
@@ -349,6 +369,13 @@ impl V4Store {
         ))
     }
 
+    pub(crate) fn read_object_segment_owned(&self, handle: &V4Handle) -> Result<StateSegment> {
+        let path = self.absolute(handle);
+        let bytes = std::fs::read(&path).map_err(|source| io_error(&path, source))?;
+        let (_, body, body_sha) = decode_object_owned_with_body_sha(handle, bytes)?;
+        Ok(StateSegment::from_validated(body, body_sha))
+    }
+
     pub(crate) fn read_typed_object(
         &mut self,
         handle: &V4Handle,
@@ -382,6 +409,29 @@ impl V4Store {
         Ok(decoded.body)
     }
 
+    pub(crate) fn read_typed_segment_owned(
+        &self,
+        handle: &V4Handle,
+        kind: super::ObjectKind,
+        generation: u64,
+    ) -> Result<StateSegment> {
+        let path = self.typed_object_path(handle, kind, generation)?;
+        let limit = handle
+            .byte_len
+            .checked_add(1)
+            .ok_or_else(|| mismatch("checkpoint-v4 typed object length overflowed".into()))?;
+        let file = open_typed_object(&path, handle.byte_len)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(handle.byte_len).unwrap_or(0));
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| io_error(&path, source))?;
+        let (decoded_kind, body, body_sha) = decode_object_owned_with_body_sha(handle, bytes)?;
+        if decoded_kind != kind {
+            return Err(mismatch("checkpoint-v4 typed object kind differs".into()));
+        }
+        Ok(StateSegment::from_validated(body, body_sha))
+    }
+
     fn typed_object_path(
         &self,
         handle: &V4Handle,
@@ -393,15 +443,7 @@ impl V4Store {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| mismatch("checkpoint-v4 lineage name is absent".into()))?;
-        let expected = format!(
-            "{lineage}/epochs/{}/{}/{}/{}/{generation}/{}.cfst4",
-            handle.epoch,
-            handle.owner,
-            kind.directory(),
-            handle.object_id,
-            handle.sha256
-        );
-        if handle.relative_path != expected {
+        if !matches_typed_object_path(lineage, handle, kind, generation) {
             return Err(mismatch(
                 "checkpoint-v4 typed object path differs from its identity".into(),
             ));
@@ -467,6 +509,32 @@ impl V4Store {
             }
         }
         Ok(parents.into_iter().collect())
+    }
+
+    fn write_encoded_files_sync(&mut self, objects: &[EncodedObject]) -> Result<()> {
+        let object_bytes_written =
+            objects
+                .iter()
+                .try_fold(self.stats.object_bytes_written, |total, object| {
+                    total.checked_add(object.handle.byte_len).ok_or_else(|| {
+                        format_error("checkpoint-v4 object byte count overflow".into())
+                    })
+                })?;
+        let jobs: Vec<(PathBuf, &Vec<u8>)> = objects
+            .iter()
+            .map(|object| {
+                (
+                    staging_path(&self.absolute(&object.handle)),
+                    object.bytes.as_ref(),
+                )
+            })
+            .collect();
+        run_parallel_each(&jobs, MAX_WORKERS, |(path, bytes)| {
+            write_and_sync(path, bytes)
+        })?;
+        self.stats.file_syncs += objects.len() as u64;
+        self.stats.object_bytes_written = object_bytes_written;
+        Ok(())
     }
 
     async fn write_encoded_files(&mut self, objects: &[EncodedObject]) -> Result<()> {
@@ -572,23 +640,35 @@ fn run_worker_each<T: Sync>(
     }
 }
 
+pub(crate) fn effective_v4_workers(max_workers: usize) -> usize {
+    let requested = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| count >= 1);
+    let available = requested
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    available.clamp(1, max_workers.max(1))
+}
+
 pub(crate) fn run_parallel_each<T: Sync>(
     items: &[T],
     max_workers: usize,
     f: impl Fn(&T) -> Result<()> + Sync,
 ) -> Result<()> {
-    if items.len() <= 1 || max_workers <= 1 {
+    let capped = effective_v4_workers(max_workers);
+    if items.len() <= 1 || capped <= 1 {
         return items.iter().try_for_each(f);
     }
-    let workers = items.len().min(max_workers);
+    let workers = items.len().min(capped);
     let cursor = AtomicUsize::new(0);
     let work = || run_worker_each(items, &cursor, &f);
     std::thread::scope(|scope| {
         run_scoped_workers(
-            workers,
+            workers - 1,
             || std::thread::Builder::new().spawn_scoped(scope, work),
             work,
         )
+        .and_then(|()| work())
     })
 }
 
@@ -635,23 +715,29 @@ fn join_v4_worker<R>(handle: std::thread::ScopedJoinHandle<'_, Result<R>>) -> Re
         .unwrap_or_else(|_| Err(format_error("checkpoint-v4 worker panicked".into())))
 }
 
+type WorkerChunk<R> = Result<Vec<(usize, R)>>;
+
 pub(crate) fn run_parallel_map<T: Sync, R: Send>(
     items: &[T],
     max_workers: usize,
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
-    if items.len() <= 1 || max_workers <= 1 {
+    let capped = effective_v4_workers(max_workers);
+    if items.len() <= 1 || capped <= 1 {
         return items.iter().map(f).collect();
     }
-    let workers = items.len().min(max_workers);
+    let workers = items.len().min(capped);
     let cursor = AtomicUsize::new(0);
-    let per_worker: Vec<Result<Vec<(usize, R)>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
+    let (local, per_worker): (WorkerChunk<R>, Vec<WorkerChunk<R>>) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers - 1)
             .map(|_| scope.spawn(|| run_worker_map(items, &cursor, &f)))
             .collect();
-        handles.into_iter().map(join_v4_worker).collect()
+        let local = run_worker_map(items, &cursor, &f);
+        let bg = handles.into_iter().map(join_v4_worker).collect();
+        (local, bg)
     });
     let mut pairs = Vec::with_capacity(items.len());
+    pairs.extend(local?);
     for chunk in per_worker {
         pairs.extend(chunk?);
     }
@@ -1121,8 +1207,8 @@ mod tests {
             .persist_epoch_batch(vec![native, opaque], 1, 1)
             .await
             .unwrap();
-        // Four shared parents through the epoch directory, then three per owner.
-        assert_eq!(store.stats().directory_creation_syncs, 10);
+        // Flat owner directories share the four parents through the epoch directory.
+        assert_eq!(store.stats().directory_creation_syncs, 4);
         assert_eq!(store.stats().content_hashes, 1);
         assert_eq!(store.stats().opaque_blocks, 1);
         assert_eq!(store.stats().file_syncs, 2);
@@ -1135,5 +1221,25 @@ mod tests {
             store.read_opaque_owned(&opaque_handle).unwrap(),
             opaque_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn p9_s33_flat_layout_uses_constant_directory_fsyncs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        let objects = (0..32)
+            .map(|idx| object(&format!("0/{idx}/1")))
+            .collect::<Vec<_>>();
+        let encoded = store.write_objects(1, objects).await.unwrap();
+        assert_eq!(encoded.len(), 32);
+        assert_eq!(store.stats().directory_creation_syncs, 4);
+        assert_eq!(store.stats().staging_directory_syncs, 1);
+        assert_eq!(store.stats().committed_directory_syncs, 1);
+        let seg = store
+            .read_typed_segment_owned(&encoded[0].handle, ObjectKind::Page, 1)
+            .unwrap();
+        assert_eq!(seg.bytes(), b"0/0/1");
+        assert_eq!(seg.sha256(), hex::encode(Sha256::digest(b"0/0/1")));
     }
 }
