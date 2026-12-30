@@ -539,6 +539,27 @@ def test_relational_source_id_avoids_generated_stage_collision() -> None:
     assert "right_events.input" in source_ids
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_join_side_cse_tier_avoids_declared_output_id(ordered: bool) -> None:
+    left = _input("left_events", "left_value")
+    shared = left["left_value"] + 1.0
+    joined = _join(
+        left.with_columns(a=shared, b=shared),
+        _input("right_events", "right_value"),
+        left_prefix="left",
+        right_prefix="right",
+        ordered_output=ordered,
+    )
+    name = f"cf_stream_join_{joined.digest[:16]}__left__cf_cse_1"
+    program = Program(
+        "p", mode="stream", outputs={name: joined.select("left__a", "left__b")}
+    )
+
+    graph = lower_program_document(program, Runtime(), "stream")["graph"]
+    assert name not in {edge["source_node"] for edge in graph["edges"]}
+    assert program.compile_stream(Runtime()).sink_binding_ids == ("output",)
+
+
 def test_relational_source_id_avoids_join_side_stage_collision() -> None:
     left = _input("left_events", "left_value")
     right = _input("right_events", "right_value")
