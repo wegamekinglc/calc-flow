@@ -161,6 +161,49 @@ impl OrderedStreamBuffer {
     }
 }
 
+fn on_time_bounds(allowed_lateness_micros: u64, watermark: i64) -> Option<(i64, i64)> {
+    let lateness = i128::from(allowed_lateness_micros);
+    let max_time = i128::from(i64::MAX) - lateness;
+    let min_excl = i128::from(watermark) - lateness;
+    if max_time < i128::from(i64::MIN) || min_excl >= i128::from(i64::MAX) {
+        return None;
+    }
+    let hi = i64::try_from(max_time).expect("upper bound fits i64");
+    let lo = i64::try_from(min_excl + 1).unwrap_or(i64::MIN);
+    (lo <= hi).then_some((lo, hi))
+}
+
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless chunk checks enable SIMD vectorization across timestamps"
+)]
+fn timestamps_wholly_on_time(times: &[i64], allowed_lateness_micros: u64, watermark: i64) -> bool {
+    if times.is_empty() {
+        return true;
+    }
+    let Some((lo, hi)) = on_time_bounds(allowed_lateness_micros, watermark) else {
+        return false;
+    };
+    let span = hi.abs_diff(lo);
+    let lo_bits = lo.cast_unsigned();
+    let (chunks, tail) = times.as_chunks::<8>();
+    for chunk in chunks {
+        let ok = (chunk[0].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[1].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[2].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[3].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[4].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[5].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[6].cast_unsigned().wrapping_sub(lo_bits) <= span)
+            & (chunk[7].cast_unsigned().wrapping_sub(lo_bits) <= span);
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter()
+        .all(|&time| time.cast_unsigned().wrapping_sub(lo_bits) <= span)
+}
+
 fn timestamps<'a>(
     record: &'a RecordBatch,
     compiled: &CompiledRollingSpec,
@@ -213,10 +256,11 @@ impl RollingOperator {
         };
         let times = timestamps(record, &self.compiled)?;
         // Lateness precedes duplicate rejection, including duplicate late rows under Drop.
-        Ok(times.values().iter().all(|&time| {
-            let closing = i128::from(time) + i128::from(self.spec.allowed_lateness_micros);
-            closing <= i128::from(i64::MAX) && closing > i128::from(watermark.as_micros())
-        }))
+        Ok(timestamps_wholly_on_time(
+            times.values(),
+            self.spec.allowed_lateness_micros,
+            watermark.as_micros(),
+        ))
     }
 
     pub(super) fn buffered_order_bounds(
@@ -2331,5 +2375,33 @@ mod tests {
         ));
         assert!(failures.iter().all(|failure| failure.task_id == task_id));
         assert_eq!(owner.active_bytes(), 0);
+    }
+
+    #[test]
+    fn wholly_on_time_matches_i128_across_extreme_bounds() {
+        let samples: &[&[i64]] = &[
+            &[],
+            &[i64::MIN],
+            &[i64::MAX],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[-10, -1, 0, 1, 10, 100, 1_000, 10_000, i64::MAX - 5],
+        ];
+        let latenesses = [0_u64, 1, 5, i64::MAX as u64, u64::MAX];
+        let watermarks = [i64::MIN, -10, 0, 5, i64::MAX - 1, i64::MAX];
+        for &times in samples {
+            for lateness in latenesses {
+                for wm in watermarks {
+                    let expected = times.iter().all(|&time| {
+                        let closing = i128::from(time) + i128::from(lateness);
+                        closing <= i128::from(i64::MAX) && closing > i128::from(wm)
+                    });
+                    assert_eq!(
+                        super::timestamps_wholly_on_time(times, lateness, wm),
+                        expected,
+                        "times={times:?} lateness={lateness} wm={wm}"
+                    );
+                }
+            }
+        }
     }
 }

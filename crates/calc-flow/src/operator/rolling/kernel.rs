@@ -2120,6 +2120,9 @@ impl RollingKernelPlan {
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<(Vec<ArrayRef>, u64, u64)> {
+        if let Some(direct) = self.try_fill_direct_scan(inputs, states, observer) {
+            return Ok(direct);
+        }
         let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
         let mut builders = self
             .outputs
@@ -2141,6 +2144,20 @@ impl RollingKernelPlan {
             .map(DerivedBuilder::finish)
             .collect::<Result<Vec<_>>>()?;
         Ok((columns, kernel_ns, nanos(output_start.elapsed())))
+    }
+
+    fn try_fill_direct_scan(
+        &self,
+        inputs: TypedRowInputs<'_>,
+        states: &mut [Arc<TypedEntityState>],
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Option<(Vec<ArrayRef>, u64, u64)> {
+        let kernel_start = Instant::now();
+        let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
+        let column = extrema_rows::try_fill_direct(self, inputs, states, observer)?;
+        let kernel_ns = nanos(kernel_start.elapsed());
+        drop(numeric_stage);
+        Some((vec![column], kernel_ns, 0))
     }
 
     fn validate_required_values(&self, input: &RecordBatch, node_id: &str) -> Result<()> {
@@ -4925,19 +4942,20 @@ impl TypedWindowState {
             Self::Extrema(state) => state.values.len(),
             Self::ValueExtrema(state) => state.values.len(),
             Self::Pair(state) => state.samples.len(),
+            _ => self.retained_scan_or_lag_rows(),
+        }
+    }
+
+    fn retained_scan_or_lag_rows(&self) -> usize {
+        match self {
             Self::Lag(state) => state.history.len(),
             Self::FloatRowsExtrema(state) => state.retained_rows,
-            Self::FloatRowsUnique(state) => state.recent.len(),
+            Self::FloatRowsUnique(state) => state.retained_len(),
             Self::Scan(state) => state.recent.len(),
             Self::ValueScan(state) => state.values.len(),
             Self::Utf8Lag(state) => state.history.len(),
             Self::ValueLag(state) => state.history.len(),
-            Self::Cumulative(_)
-            | Self::Ewma(_)
-            | Self::Decay(_)
-            | Self::Macd(_)
-            | Self::Rsi(_)
-            | Self::Atr(_) => 0,
+            _ => 0,
         }
     }
 }

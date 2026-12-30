@@ -4562,6 +4562,41 @@ impl FloatRowsExtrema {
             .map(|(position, _)| self.position - position)
     }
 
+    #[inline]
+    fn advance_dense(&mut self, value: f64, window_u64: u64) -> u64 {
+        let index = self.position + 1;
+        self.position = index;
+        if self.retained_rows == self.window {
+            let leaving = index - window_u64;
+            if self
+                .candidates
+                .front()
+                .is_some_and(|&(position, _)| position == leaving)
+            {
+                self.candidates.pop_front();
+            }
+        } else {
+            self.retained_rows += 1;
+        }
+        let descending = self.descending;
+        while self.candidates.back().is_some_and(|&(_, previous)| {
+            if descending {
+                previous < value
+            } else {
+                previous > value
+            }
+        }) {
+            self.candidates.pop_back();
+        }
+        self.candidates.push_back((index, value));
+        index
+            - self
+                .candidates
+                .front()
+                .expect("dense sample leaves a candidate")
+                .0
+    }
+
     fn valid_count(&self) -> u64 {
         u64::try_from(self.retained_rows - self.missing.len()).expect("allocated rows fit u64")
     }
@@ -4578,45 +4613,147 @@ impl FloatRowsExtrema {
     }
 }
 
-/// A fixed row window needs only one key per observation. NaNs never
-/// participate in distinct counts, so one NaN pattern can mark a missing row.
-#[derive(Clone, Debug)]
-struct FloatRowsUnique {
-    window: usize,
-    recent: VecDeque<u64>,
-    counts: hashbrown::HashMap<u64, usize, std::hash::RandomState>,
-    valid_count: u64,
+const SMALL_UNIQUE_WINDOW: usize = 64;
+
+#[inline]
+fn has_adjacent_u64(active: &[u64], idx: usize, key: u64) -> bool {
+    (idx > 0 && active[idx - 1] == key) || (idx + 1 < active.len() && active[idx + 1] == key)
 }
 
-impl FloatRowsUnique {
-    const MISSING: u64 = f64::NAN.to_bits();
+#[derive(Clone, Debug)]
+struct SmallFloatUnique {
+    ring: [u64; SMALL_UNIQUE_WINDOW],
+    sorted: [u64; SMALL_UNIQUE_WINDOW],
+    head: usize,
+    len: usize,
+    valid_len: usize,
+    distinct: u64,
+}
 
-    fn new(window: usize) -> Self {
+impl SmallFloatUnique {
+    const fn new() -> Self {
         Self {
-            window,
-            recent: VecDeque::new(),
-            counts: hashbrown::HashMap::default(),
-            valid_count: 0,
+            ring: [0; SMALL_UNIQUE_WINDOW],
+            sorted: [0; SMALL_UNIQUE_WINDOW],
+            head: 0,
+            len: 0,
+            valid_len: 0,
+            distinct: 0,
         }
     }
 
-    fn advance(&mut self, sample: Option<f64>) {
-        let key = match sample {
-            Some(0.0) => 0, // The two zero signs compare equal.
-            Some(value) if !value.is_nan() => value.to_bits(),
-            _ => Self::MISSING,
-        };
-        let leaving = if self.recent.len() == self.window {
+    #[inline]
+    fn push_ring(&mut self, window: usize, key: u64) -> Option<u64> {
+        if self.len == window {
+            let old = self.ring[self.head];
+            self.ring[self.head] = key;
+            let next = self.head + 1;
+            self.head = if next == window { 0 } else { next };
+            Some(old)
+        } else {
+            self.ring[self.len] = key;
+            self.len += 1;
+            None
+        }
+    }
+
+    #[inline]
+    fn replace_valid(&mut self, leaving: u64, entering: u64) {
+        let n = self.valid_len;
+        let active = &self.sorted[..n];
+        let removed = active.partition_point(|&x| x < leaving);
+        if !has_adjacent_u64(active, removed, leaving) {
+            self.distinct -= 1;
+        }
+        let mut ins = active.partition_point(|&x| x < entering);
+        if ins >= n || active[ins] != entering {
+            self.distinct += 1;
+        }
+        if removed < ins {
+            self.sorted.copy_within(removed + 1..ins, removed);
+            ins -= 1;
+        } else {
+            self.sorted.copy_within(ins..removed, ins + 1);
+        }
+        self.sorted[ins] = entering;
+    }
+
+    #[inline]
+    fn remove_valid(&mut self, leaving: u64) {
+        let n = self.valid_len;
+        let active = &self.sorted[..n];
+        let removed = active.partition_point(|&x| x < leaving);
+        if !has_adjacent_u64(active, removed, leaving) {
+            self.distinct -= 1;
+        }
+        self.sorted.copy_within(removed + 1..n, removed);
+        self.valid_len = n - 1;
+    }
+
+    #[inline]
+    fn insert_valid(&mut self, entering: u64) {
+        let n = self.valid_len;
+        let active = &self.sorted[..n];
+        let ins = active.partition_point(|&x| x < entering);
+        if ins >= n || active[ins] != entering {
+            self.distinct += 1;
+        }
+        self.sorted.copy_within(ins..n, ins + 1);
+        self.sorted[ins] = entering;
+        self.valid_len = n + 1;
+    }
+
+    #[inline]
+    fn advance_key(&mut self, window: usize, key: u64) -> u64 {
+        let leaving = self.push_ring(window, key);
+        if leaving == Some(key) {
+            return self.distinct;
+        }
+        match (leaving, key) {
+            (Some(old), entering)
+                if old != FloatRowsUnique::MISSING && entering != FloatRowsUnique::MISSING =>
+            {
+                self.replace_valid(old, entering);
+            }
+            (old, entering) => {
+                if let Some(prev) = old.filter(|&bits| bits != FloatRowsUnique::MISSING) {
+                    self.remove_valid(prev);
+                }
+                if entering != FloatRowsUnique::MISSING {
+                    self.insert_valid(entering);
+                }
+            }
+        }
+        self.distinct
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LargeFloatUnique {
+    recent: VecDeque<u64>,
+    counts: hashbrown::HashMap<u64, usize, ahash::RandomState>,
+}
+
+impl LargeFloatUnique {
+    fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+            counts: hashbrown::HashMap::with_hasher(ahash::RandomState::new()),
+        }
+    }
+
+    fn advance_key(&mut self, window: usize, key: u64, valid_count: &mut u64) -> u64 {
+        let leaving = if self.recent.len() == window {
             self.recent.pop_front()
         } else {
             None
         };
         self.recent.push_back(key);
         if leaving == Some(key) {
-            return;
+            return self.distinct_count();
         }
-        if let Some(leaving) = leaving.filter(|&bits| bits != Self::MISSING) {
-            self.valid_count -= 1;
+        if let Some(leaving) = leaving.filter(|&bits| bits != FloatRowsUnique::MISSING) {
+            *valid_count -= 1;
             let hashbrown::hash_map::Entry::Occupied(mut entry) = self.counts.entry(leaving) else {
                 unreachable!("recent key is counted");
             };
@@ -4625,10 +4762,11 @@ impl FloatRowsUnique {
                 entry.remove();
             }
         }
-        if key != Self::MISSING {
+        if key != FloatRowsUnique::MISSING {
             *self.counts.entry(key).or_default() += 1;
-            self.valid_count += 1;
+            *valid_count += 1;
         }
+        self.distinct_count()
     }
 
     fn distinct_count(&self) -> u64 {
@@ -4640,6 +4778,107 @@ impl FloatRowsUnique {
             .capacity()
             .saturating_mul(size_of::<u64>())
             .saturating_add(self.counts.allocation_size())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FloatUniqueStorage {
+    Small(Option<Box<SmallFloatUnique>>),
+    Large(LargeFloatUnique),
+}
+
+/// A fixed row window needs only one key per observation. NaNs never
+/// participate in distinct counts, so one NaN pattern can mark a missing row.
+#[derive(Clone, Debug)]
+struct FloatRowsUnique {
+    window: usize,
+    storage: FloatUniqueStorage,
+    valid_count: u64,
+}
+
+impl FloatRowsUnique {
+    const MISSING: u64 = f64::NAN.to_bits();
+
+    fn new(window: usize) -> Self {
+        let storage = if window <= SMALL_UNIQUE_WINDOW {
+            FloatUniqueStorage::Small(None)
+        } else {
+            FloatUniqueStorage::Large(LargeFloatUnique::new())
+        };
+        Self {
+            window,
+            storage,
+            valid_count: 0,
+        }
+    }
+
+    #[inline]
+    fn canonical_key(sample: Option<f64>) -> u64 {
+        match sample {
+            Some(0.0) => 0, // The two zero signs compare equal.
+            Some(value) if !value.is_nan() => value.to_bits(),
+            _ => Self::MISSING,
+        }
+    }
+
+    #[inline]
+    fn canonical_dense_key(value: f64) -> u64 {
+        if value == 0.0 { 0 } else { value.to_bits() }
+    }
+
+    fn advance(&mut self, sample: Option<f64>) {
+        let key = Self::canonical_key(sample);
+        match &mut self.storage {
+            FloatUniqueStorage::Small(slot) => {
+                let small = slot.get_or_insert_with(|| Box::new(SmallFloatUnique::new()));
+                small.advance_key(self.window, key);
+                self.valid_count =
+                    u64::try_from(small.valid_len).expect("small unique window fits u64");
+            }
+            FloatUniqueStorage::Large(large) => {
+                large.advance_key(self.window, key, &mut self.valid_count);
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_dense(&mut self, value: f64) -> u64 {
+        let key = Self::canonical_dense_key(value);
+        match &mut self.storage {
+            FloatUniqueStorage::Small(slot) => {
+                let small = slot.get_or_insert_with(|| Box::new(SmallFloatUnique::new()));
+                let distinct = small.advance_key(self.window, key);
+                self.valid_count =
+                    u64::try_from(small.valid_len).expect("small unique window fits u64");
+                distinct
+            }
+            FloatUniqueStorage::Large(large) => {
+                large.advance_key(self.window, key, &mut self.valid_count)
+            }
+        }
+    }
+
+    fn distinct_count(&self) -> u64 {
+        match &self.storage {
+            FloatUniqueStorage::Small(slot) => slot.as_ref().map_or(0, |small| small.distinct),
+            FloatUniqueStorage::Large(large) => large.distinct_count(),
+        }
+    }
+
+    fn retained_len(&self) -> usize {
+        match &self.storage {
+            FloatUniqueStorage::Small(slot) => slot.as_ref().map_or(0, |small| small.len),
+            FloatUniqueStorage::Large(large) => large.recent.len(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match &self.storage {
+            FloatUniqueStorage::Small(slot) => {
+                slot.as_ref().map_or(0, |_| size_of::<SmallFloatUnique>())
+            }
+            FloatUniqueStorage::Large(large) => large.heap_bytes(),
+        }
     }
 }
 

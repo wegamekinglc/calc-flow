@@ -5,6 +5,66 @@ use crate::accumulate::{NumericAccumulator, two_sum};
 use super::{Result, Ring, RingPage, RingValue, internal};
 
 const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+const EXACT_SCALE: f64 = 1024.0;
+const TWO_52: f64 = 4_503_599_627_370_496.0;
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "exact scaled limit conservatively scales by window + 2"
+)]
+#[inline]
+fn exact_scaled_limit(window: usize) -> f64 {
+    TWO_52 / (window.saturating_add(2) as f64)
+}
+
+#[inline]
+fn is_exact_scaled(value: f64, scaled_limit: f64) -> bool {
+    let abs_s = (value * EXACT_SCALE).abs();
+    let rounded = (abs_s + TWO_52) - TWO_52;
+    (abs_s <= scaled_limit) & (rounded.to_bits() == abs_s.to_bits())
+}
+
+#[inline]
+fn all_exact_scaled(values: &[f64], scaled_limit: f64) -> bool {
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        let ok = is_exact_scaled(chunk[0], scaled_limit)
+            & is_exact_scaled(chunk[1], scaled_limit)
+            & is_exact_scaled(chunk[2], scaled_limit)
+            & is_exact_scaled(chunk[3], scaled_limit)
+            & is_exact_scaled(chunk[4], scaled_limit)
+            & is_exact_scaled(chunk[5], scaled_limit)
+            & is_exact_scaled(chunk[6], scaled_limit)
+            & is_exact_scaled(chunk[7], scaled_limit);
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter()
+        .all(|&value| is_exact_scaled(value, scaled_limit))
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "window count to Float64 exact sum bound"
+)]
+fn sums_exact_ready(sum_val: &[f64], sum_err: &[f64], window: usize, scaled_limit: f64) -> bool {
+    let sum_scaled_limit = scaled_limit * window as f64;
+    sum_err.iter().all(|&err| err == 0.0) && all_exact_scaled(sum_val, sum_scaled_limit)
+}
+
+fn history_exact_scaled(
+    slice: DenseSlice<'_>,
+    window: usize,
+    stride: usize,
+    scaled_limit: f64,
+) -> bool {
+    let start_tick = slice.first_tick.saturating_sub(window);
+    (start_tick..slice.first_tick).all(|t| {
+        let row = &slice.data[t * slice.width + slice.start..][..stride];
+        all_exact_scaled(row, scaled_limit)
+    })
+}
 
 #[inline]
 fn all_finite_f64(values: &[f64]) -> bool {
@@ -322,14 +382,20 @@ struct SingleBurstScratch {
     sum_val: FloatBuf,
     sum_err: FloatBuf,
     tick_out: FloatBuf,
+    exact_history_ok: bool,
+    scaled_limit: f64,
 }
 
 impl SingleBurstScratch {
-    fn new(stride: usize) -> Self {
+    fn new(stride: usize, slice: DenseSlice<'_>, window: usize) -> Self {
+        let scaled_limit = exact_scaled_limit(window);
+        let exact_history_ok = history_exact_scaled(slice, window, stride, scaled_limit);
         Self {
             sum_val: FloatBuf::new(stride),
             sum_err: FloatBuf::new(stride),
             tick_out: FloatBuf::new(stride),
+            exact_history_ok,
+            scaled_limit,
         }
     }
 }
@@ -370,6 +436,86 @@ const fn kind_for<const IS_MEAN: bool>() -> SingleFastKind {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "rolling mean reads Float64 by contract"
+)]
+#[inline]
+fn step_single_mean_exact_tick(
+    sum_val: &mut [f64],
+    enter: &[f64],
+    leave: &[f64],
+    out: &mut [f64],
+    window: usize,
+) {
+    let denom = window as f64;
+    for (((s_slot, &new), &old), dst) in sum_val.iter_mut().zip(enter).zip(leave).zip(out) {
+        let sum = *s_slot + (new - old);
+        *s_slot = sum;
+        *dst = sum / denom;
+    }
+}
+
+#[inline]
+fn step_single_sum_exact_tick(sum_val: &mut [f64], enter: &[f64], leave: &[f64], out: &mut [f64]) {
+    for (((s_slot, &new), &old), dst) in sum_val.iter_mut().zip(enter).zip(leave).zip(out) {
+        let sum = *s_slot + (new - old);
+        *s_slot = sum;
+        *dst = sum;
+    }
+}
+
+#[inline]
+fn step_single_stat_exact_tick<const IS_MEAN: bool>(
+    scratch: &mut SingleBurstScratch,
+    enter: &[f64],
+    leave: &[f64],
+    window: usize,
+) {
+    if IS_MEAN {
+        step_single_mean_exact_tick(
+            scratch.sum_val.as_mut_slice(),
+            enter,
+            leave,
+            scratch.tick_out.as_mut_slice(),
+            window,
+        );
+    } else {
+        step_single_sum_exact_tick(
+            scratch.sum_val.as_mut_slice(),
+            enter,
+            leave,
+            scratch.tick_out.as_mut_slice(),
+        );
+    }
+}
+
+fn run_single_stat_exact_burst<const IS_MEAN: bool>(
+    slice: DenseSlice<'_>,
+    window: usize,
+    tick: &mut usize,
+    burst_end: usize,
+    scratch: &mut SingleBurstScratch,
+    out: &mut Vec<f64>,
+) -> u32 {
+    let stride = scratch.sum_val.as_slice().len();
+    let scaled_limit = scratch.scaled_limit;
+    let mut done = 0_u32;
+    while *tick < burst_end {
+        let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
+        if !all_exact_scaled(enter, scaled_limit) {
+            scratch.exact_history_ok = false;
+            break;
+        }
+        let leave = &slice.data[(*tick - window) * slice.width + slice.start..][..stride];
+        step_single_stat_exact_tick::<IS_MEAN>(scratch, enter, leave, window);
+        out.extend_from_slice(scratch.tick_out.as_slice());
+        done += 1;
+        *tick += 1;
+    }
+    done
+}
+
 fn run_single_stat_burst<P: RingPageSlot, const IS_MEAN: bool>(
     pages: &mut [P],
     slice: DenseSlice<'_>,
@@ -387,7 +533,18 @@ fn run_single_stat_burst<P: RingPageSlot, const IS_MEAN: bool>(
         scratch.sum_val.as_mut_slice(),
         scratch.sum_err.as_mut_slice(),
     );
-    let mut done_in_burst = 0_u32;
+    let mut done_in_burst = if scratch.exact_history_ok
+        && sums_exact_ready(
+            scratch.sum_val.as_slice(),
+            scratch.sum_err.as_slice(),
+            window,
+            scratch.scaled_limit,
+        ) {
+        run_single_stat_exact_burst::<IS_MEAN>(slice, window, tick, burst_end, scratch, out)
+    } else {
+        scratch.exact_history_ok = false;
+        0
+    };
     while *tick < burst_end {
         let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
         if !all_finite_f64(enter) {
@@ -458,7 +615,7 @@ fn run_single_stat_dense_impl<P: RingPageSlot, const IS_MEAN: bool>(
     let kind = SingleFastKind::from_is_mean(IS_MEAN);
     let stride = pages.len();
     let ticks_per_check = (1024 / stride).max(1);
-    let mut scratch = SingleBurstScratch::new(stride);
+    let mut scratch = SingleBurstScratch::new(stride, slice, window);
     let mut tick = slice.first_tick;
     let mut since_check = 0_usize;
 
@@ -752,6 +909,91 @@ struct DualBurstState {
     tick_out: FloatBuf,
     spec: DualMeanSpec,
     lr_windows: [usize; 2],
+    exact_history_ok: bool,
+    scaled_limit: f64,
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "rolling mean reads Float64 by contract"
+)]
+#[inline]
+fn step_dual_mean_diff_exact_tick(
+    bufs: &mut DualSumBufs,
+    enter: &[f64],
+    leave_left: &[f64],
+    leave_right: &[f64],
+    out: &mut [f64],
+    windows: [usize; 2],
+) {
+    let denom_left = windows[0] as f64;
+    let denom_right = windows[1] as f64;
+    for (((((s0, s1), &new), &old0), &old1), dst) in bufs
+        .val0
+        .as_mut_slice()
+        .iter_mut()
+        .zip(bufs.val1.as_mut_slice().iter_mut())
+        .zip(enter)
+        .zip(leave_left)
+        .zip(leave_right)
+        .zip(out)
+    {
+        let sum0 = *s0 + (new - old0);
+        let sum1 = *s1 + (new - old1);
+        *s0 = sum0;
+        *s1 = sum1;
+        *dst = sum0 / denom_left - sum1 / denom_right;
+    }
+}
+
+fn dual_sums_exact_ready(state: &DualBurstState, limit: f64) -> bool {
+    sums_exact_ready(
+        state.bufs.val0.as_slice(),
+        state.bufs.err0.as_slice(),
+        state.lr_windows[0],
+        limit,
+    ) && sums_exact_ready(
+        state.bufs.val1.as_slice(),
+        state.bufs.err1.as_slice(),
+        state.lr_windows[1],
+        limit,
+    )
+}
+
+fn run_dual_mean_diff_exact_burst(
+    slice: DenseSlice<'_>,
+    tick: &mut usize,
+    burst_end: usize,
+    state: &mut DualBurstState,
+    out: &mut Vec<f64>,
+) -> u32 {
+    let stride = state.bufs.val0.as_slice().len();
+    let scaled_limit = state.scaled_limit;
+    let mut done = 0_u32;
+    while *tick < burst_end {
+        let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
+        if !all_exact_scaled(enter, scaled_limit) {
+            state.exact_history_ok = false;
+            break;
+        }
+        let leave_left =
+            &slice.data[(*tick - state.lr_windows[0]) * slice.width + slice.start..][..stride];
+        let leave_right =
+            &slice.data[(*tick - state.lr_windows[1]) * slice.width + slice.start..][..stride];
+        let dst = state.tick_out.as_mut_slice();
+        step_dual_mean_diff_exact_tick(
+            &mut state.bufs,
+            enter,
+            leave_left,
+            leave_right,
+            dst,
+            state.lr_windows,
+        );
+        out.extend_from_slice(dst);
+        done += 1;
+        *tick += 1;
+    }
+    done
 }
 
 fn run_dual_mean_diff_burst<P: RingPageSlot>(
@@ -764,7 +1006,13 @@ fn run_dual_mean_diff_burst<P: RingPageSlot>(
 ) -> bool {
     let stride = pages.len();
     state.bufs.load(pages, state.spec);
-    let mut done_in_burst = 0_u32;
+    let mut done_in_burst =
+        if state.exact_history_ok && dual_sums_exact_ready(state, state.scaled_limit) {
+            run_dual_mean_diff_exact_burst(slice, tick, burst_end, state, out)
+        } else {
+            state.exact_history_ok = false;
+            0
+        };
     while *tick < burst_end {
         let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
         if !all_finite_f64(enter) {
@@ -823,11 +1071,16 @@ pub(super) fn run_dual_mean_diff_dense<P: RingPageSlot>(
         group_windows[spec.left_group],
         group_windows[spec.right_group],
     ];
+    let max_w = lr_windows[0].max(lr_windows[1]);
+    let scaled_limit = exact_scaled_limit(max_w);
+    let exact_history_ok = history_exact_scaled(slice, max_w, stride, scaled_limit);
     let mut state = DualBurstState {
         bufs: DualSumBufs::new(stride),
         tick_out: FloatBuf::new(stride),
         spec,
         lr_windows,
+        exact_history_ok,
+        scaled_limit,
     };
     let mut tick = slice.first_tick;
     let mut since_check = 0_usize;

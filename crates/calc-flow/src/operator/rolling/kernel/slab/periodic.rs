@@ -685,6 +685,66 @@ fn max_lane_null_ticks(results: &[Lane], index: usize) -> usize {
         .unwrap_or(0)
 }
 
+fn interleave_dense_chunk(
+    dst: &mut [f64],
+    lanes: &[&[f64]],
+    stride: usize,
+    width: usize,
+    start_tick: usize,
+) {
+    let chunk_ticks = dst.len() / width;
+    for local_tick in 0..chunk_ticks {
+        let src_start = (start_tick + local_tick) * stride;
+        let dst_row = &mut dst[local_tick * width..(local_tick + 1) * width];
+        for (lane_idx, src) in lanes.iter().enumerate() {
+            let off = lane_idx * stride;
+            dst_row[off..off + stride].copy_from_slice(&src[src_start..src_start + stride]);
+        }
+    }
+}
+
+fn interleave_dense_parallel(
+    first: &mut Column,
+    results: &mut [Lane],
+    index: usize,
+    total_rows: usize,
+    owner: &JobMorselOwner,
+) -> ArrayRef {
+    let width = first.values.len();
+    let stride = results[0].work.entity_count();
+    let mut values = vec![0.0_f64; total_rows];
+    values[..width].copy_from_slice(&first.values);
+    first.values = Vec::new();
+    let lane_slices: Vec<&[f64]> = results
+        .iter()
+        .map(|lane| lane.columns[index].values.as_slice())
+        .collect();
+    let ticks = total_rows / width - 1;
+    let chunk_ticks = ticks.div_ceil(results.len());
+    let chunk_elems = chunk_ticks * width;
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst) in values[width..].chunks_mut(chunk_elems).enumerate() {
+            let start_tick = chunk_idx * chunk_ticks;
+            let slices = lane_slices.as_slice();
+            scope.spawn(move || interleave_dense_chunk(dst, slices, stride, width, start_tick));
+        }
+    });
+    for lane in results.iter_mut() {
+        owner.return_numeric_scratch(std::mem::take(&mut lane.columns[index].values));
+    }
+    Arc::new(Float64Array::new(values.into(), None))
+}
+
+fn can_interleave_dense_parallel(
+    uniform: bool,
+    null_ticks: usize,
+    first_null_end: usize,
+    lanes: usize,
+    total_rows: usize,
+) -> bool {
+    uniform && null_ticks == 0 && first_null_end == 0 && lanes >= 2 && total_rows >= 250_000
+}
+
 fn interleave(
     first: &mut Column,
     results: &mut [Lane],
@@ -699,6 +759,15 @@ fn interleave(
         .iter()
         .all(|lane| lane.work.entity_count() == first_stride);
     let null_ticks = max_lane_null_ticks(results, index);
+    if can_interleave_dense_parallel(
+        uniform,
+        null_ticks,
+        first.last_null_end,
+        results.len(),
+        total_rows,
+    ) {
+        return interleave_dense_parallel(first, results, index, total_rows, owner);
+    }
     let mut values = Vec::with_capacity(total_rows);
     let mut validity =
         (null_ticks > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));

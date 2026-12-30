@@ -269,3 +269,138 @@ fn dense_extrema_keep_row_order_for_competing_counter_failures() {
         assert_eq!(states[0].transition_count, 1);
     }
 }
+
+fn unique_plan(window: usize, min_periods: u64) -> RollingKernelPlan {
+    tests::plan(
+        vec![TypedGroupPlan::Scan {
+            input_index: 3,
+            kind: ScanKind::UniqueCount,
+            window,
+            storage: OutputStorage::Float64,
+        }],
+        vec![TypedOutputPlan {
+            group: 0,
+            kind: TypedOutputKind::Scan(ScanKind::UniqueCount),
+            storage: OutputStorage::Count,
+            min_periods,
+            ddof: 0,
+        }],
+    )
+}
+
+fn assert_dense_unique_cycle(window: usize) {
+    use super::extrema_rows::ROW_VISITS;
+
+    let width = 4_usize;
+    let rows = width * (window + 32);
+    let ids = (0..rows).map(|row| row % width).collect::<Vec<_>>();
+    let dense_vals = Float64Array::from_iter_values((0..rows * 2).map(|row| match row % 97 {
+        0..=15 => -0.0,
+        16..=30 => 0.0,
+        31 => f64::INFINITY,
+        32 => f64::NEG_INFINITY,
+        _ => f64::from(u32::try_from(row % 23).unwrap()) * 0.25,
+    }));
+    let plan = unique_plan(window, 1);
+    let mut fast = (0..width)
+        .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
+        .collect::<Vec<_>>();
+    let mut generic = fast.clone();
+    ROW_VISITS.set(0);
+    for offset in [0, rows] {
+        let input = dense_vals.slice(offset, rows);
+        let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
+        GENERIC_ROW_VISITS.set(0);
+        let actual = run(&plan, input, &ids, &mut fast, false).unwrap();
+        assert_eq!(GENERIC_ROW_VISITS.get(), 0, "window={window}");
+        assert_eq!(actual.to_data(), expected.to_data(), "window={window}");
+        for (a, b) in fast.iter().zip(&generic) {
+            assert_eq!(a.transition_count, b.transition_count);
+            assert_eq!(a.estimated_bytes(), b.estimated_bytes());
+        }
+    }
+    assert_eq!(ROW_VISITS.get(), 0, "window={window}");
+}
+
+fn assert_nullable_unique_matches_generic(window: usize) {
+    let ids = [0, 1, 1, 0, 1]
+        .into_iter()
+        .cycle()
+        .take(257)
+        .collect::<Vec<_>>();
+    let samples = (0..515).map(sample_with_ties).collect::<Float64Array>();
+    let plan = unique_plan(window, 3);
+    let mut fast = (0..2)
+        .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
+        .collect::<Vec<_>>();
+    let mut generic = fast.clone();
+    for offset in [1, 258] {
+        let input = samples.slice(offset, ids.len());
+        let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
+        let actual = run(&plan, input, &ids, &mut fast, false).unwrap();
+        assert_eq!(actual.to_data(), expected.to_data(), "window={window}");
+    }
+}
+
+#[test]
+fn dense_unique_skips_per_row_dispatch_and_matches_generic() {
+    for window in [64_usize, 96_usize] {
+        assert_dense_unique_cycle(window);
+    }
+    for window in [4_usize, 64, 96] {
+        assert_nullable_unique_matches_generic(window);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_extrema_and_unique_match_serial_and_preserve_state_bytes() {
+    let width = 64_usize;
+    let ticks = 1_100_usize;
+    let rows = width * ticks;
+    let ids = (0..rows).map(|row| row % width).collect::<Vec<_>>();
+    let values = Float64Array::from_iter_values((0..rows * 2).map(|row| {
+        let x = (row.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 16) % 512;
+        f64::from(u32::try_from(x).unwrap()) * 0.125
+    }));
+    let plans = [
+        ("argmax64", {
+            let mut p = extrema_plan(true, true);
+            p.groups[0] = TypedGroupPlan::Scan {
+                input_index: 3,
+                kind: ScanKind::Argmax,
+                window: 64,
+                storage: OutputStorage::Float64,
+            };
+            p.outputs[0].min_periods = 1;
+            p
+        }),
+        ("argmax256", {
+            let mut p = extrema_plan(true, true);
+            p.groups[0] = TypedGroupPlan::Scan {
+                input_index: 3,
+                kind: ScanKind::Argmax,
+                window: 256,
+                storage: OutputStorage::Float64,
+            };
+            p.outputs[0].min_periods = 1;
+            p
+        }),
+        ("unique64", unique_plan(64, 1)),
+    ];
+    for (label, plan) in plans {
+        let mut fast = (0..width)
+            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
+            .collect::<Vec<_>>();
+        let mut generic = fast.clone();
+        for offset in [0, rows] {
+            let input = values.slice(offset, rows);
+            let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
+            let actual = run(&plan, input, &ids, &mut fast, false).unwrap();
+            assert_eq!(actual.to_data(), expected.to_data(), "{label}");
+            for (a, b) in fast.iter().zip(&generic) {
+                assert_eq!(a.transition_count, b.transition_count, "{label}");
+                assert_eq!(a.estimated_bytes(), b.estimated_bytes(), "{label}");
+            }
+        }
+    }
+}
