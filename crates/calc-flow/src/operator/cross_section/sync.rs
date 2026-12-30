@@ -109,9 +109,7 @@ impl SyncCrossSectionOperator {
     }
 
     fn can_buffer_columnar(&self) -> bool {
-        self.inner.supports_columnar_input()
-            && self.inner.spec.allowed_lateness_micros == 0
-            && self.inner.state.groups.is_empty()
+        self.inner.supports_columnar_input() && self.inner.state.groups.is_empty()
     }
 
     fn push_pending_columnar(
@@ -200,13 +198,22 @@ impl SyncCrossSectionOperator {
             return Ok(false);
         }
         self.validate_data(batch, context)?;
+        let effective_watermark = context
+            .input_watermark()
+            .and_then(|wm| self.inner.effective_columnar_watermark(wm));
         let Some(incoming) = columnar::ordered_record(
             batch.table_payload()?.batches(),
             &self.inner.compiled,
-            context.input_watermark(),
+            effective_watermark,
         ) else {
             return Ok(false);
         };
+        if columnar::last_time(&incoming, &self.inner.compiled)
+            .checked_add_unsigned(self.inner.spec.allowed_lateness_micros)
+            .is_none()
+        {
+            return Ok(false);
+        }
         let Some(incoming_charge) = bounded_pending_columnar_charge(
             &incoming,
             &self.inner.compiled,
@@ -303,12 +310,22 @@ impl SyncCrossSectionOperator {
         context: &SyncContext<'_>,
         out: &mut Emitter,
     ) -> Result<()> {
-        let record = columnar::build_record(
-            input,
-            &self.inner.compiled,
-            self.inner.output_schema(),
-            context.operator_id(),
-        )?;
+        let record = if let Some(partition) = self.inner.single_utf8_partition_column() {
+            columnar::eval_partitioned_slice(
+                input.clone(),
+                partition,
+                &self.inner.compiled,
+                self.inner.output_schema(),
+                context.operator_id(),
+            )?
+        } else {
+            columnar::build_record(
+                input,
+                &self.inner.compiled,
+                self.inner.output_schema(),
+                context.operator_id(),
+            )?
+        };
         self.emit_record(&record, context, out)
     }
 

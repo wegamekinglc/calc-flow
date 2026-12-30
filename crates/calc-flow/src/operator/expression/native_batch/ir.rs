@@ -1,6 +1,6 @@
 //! Typed intermediate representation for native vectorized batch expressions.
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{SchemaRef, TimeUnit};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BinArith {
@@ -15,6 +15,13 @@ pub(crate) enum IntArith {
     Add,
     Sub,
     Mul,
+    Rem,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UIntArith {
+    Rem,
+    BitAnd,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +64,7 @@ pub(crate) enum FloatExpr {
     GuardedSqrt(Box<Self>),
     Ln(Box<Self>),
     Exp(Box<Self>),
+    NormInv(Box<Self>),
     MathUnary {
         op: FloatMathUnary,
         arg: Box<Self>,
@@ -102,6 +110,8 @@ pub(crate) enum Float32Expr {
 #[derive(Clone, Debug)]
 pub(crate) enum IntExpr {
     Col(usize),
+    TimestampCol(usize, TimeUnit),
+    Date64Col(usize),
     CastInt32(usize),
     CastUInt32(usize),
     CastInt32Expr(Box<Int32Expr>),
@@ -124,6 +134,7 @@ pub(crate) enum IntExpr {
 #[derive(Clone, Debug)]
 pub(crate) enum Int32Expr {
     Col(usize),
+    Date32Col(usize),
     Lit(i32),
     Null,
     Neg(Box<Self>),
@@ -138,6 +149,18 @@ pub(crate) enum Int32Expr {
         else_expr: Option<Box<Self>>,
     },
     Coalesce(Vec<Self>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UIntExpr {
+    Col(usize),
+    Lit(u64),
+    Null,
+    Binary {
+        op: UIntArith,
+        left: Box<Self>,
+        right: Box<Self>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +239,11 @@ pub(crate) enum BoolExpr {
         left: Box<Int32Expr>,
         right: Box<Int32Expr>,
     },
+    CmpU64 {
+        op: CmpOp,
+        left: Box<UIntExpr>,
+        right: Box<UIntExpr>,
+    },
     CmpBool {
         op: CmpOp,
         left: Box<Self>,
@@ -270,26 +298,46 @@ fn math_unary_is_heavy(op: FloatMathUnary) -> bool {
     )
 }
 
-pub(crate) fn float_has_heavy_op(expr: &FloatExpr) -> bool {
-    match expr {
+fn case_has_heavy_float_op(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+) -> bool {
+    branches.iter().any(|(_, v)| float_has_heavy_op(v)) || else_expr.is_some_and(float_has_heavy_op)
+}
+
+fn float_is_direct_heavy(expr: &FloatExpr) -> bool {
+    matches!(
+        expr,
         FloatExpr::Sqrt(_)
-        | FloatExpr::GuardedSqrt(_)
-        | FloatExpr::Ln(_)
-        | FloatExpr::Exp(_)
-        | FloatExpr::Power { .. } => true,
-        FloatExpr::MathUnary { op, arg } => math_unary_is_heavy(*op) || float_has_heavy_op(arg),
-        FloatExpr::Neg(e) | FloatExpr::Abs(e) => float_has_heavy_op(e),
+            | FloatExpr::GuardedSqrt(_)
+            | FloatExpr::Ln(_)
+            | FloatExpr::Exp(_)
+            | FloatExpr::NormInv(_)
+            | FloatExpr::Power { .. }
+    )
+}
+
+fn float_composite_has_heavy_op(expr: &FloatExpr) -> bool {
+    match expr {
         FloatExpr::Binary { left, right, .. } => {
             float_has_heavy_op(left) || float_has_heavy_op(right)
         }
         FloatExpr::Case {
             branches,
             else_expr,
-        } => {
-            branches.iter().any(|(_, v)| float_has_heavy_op(v))
-                || else_expr.as_deref().is_some_and(float_has_heavy_op)
-        }
+        } => case_has_heavy_float_op(branches, else_expr.as_deref()),
         FloatExpr::Coalesce(args) => args.iter().any(float_has_heavy_op),
         _ => false,
+    }
+}
+
+pub(crate) fn float_has_heavy_op(expr: &FloatExpr) -> bool {
+    if float_is_direct_heavy(expr) {
+        return true;
+    }
+    match expr {
+        FloatExpr::MathUnary { op, arg } => math_unary_is_heavy(*op) || float_has_heavy_op(arg),
+        FloatExpr::Neg(e) | FloatExpr::Abs(e) => float_has_heavy_op(e),
+        other => float_composite_has_heavy_op(other),
     }
 }

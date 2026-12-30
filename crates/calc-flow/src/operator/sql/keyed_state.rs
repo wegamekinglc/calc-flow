@@ -436,16 +436,13 @@ impl Transaction {
         name: &str,
     ) -> Result<()> {
         let mut partial = PartialGroups::new(aggregates, reservation, name)?;
-        partial.sequential = if ordered_last {
-            vec![true; aggregates.len()]
-        } else if sequential {
-            aggregates
-                .iter()
-                .map(|expression| grouped_float::selected(expression))
-                .collect()
-        } else {
-            vec![false; aggregates.len()]
-        };
+        partial.sequential = aggregates
+            .iter()
+            .map(|expression| {
+                ordered_last::selected(expression)
+                    || ((ordered_last || sequential) && grouped_float::selected(expression))
+            })
+            .collect();
         let state = self.state.clone();
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.keys.is_none() {

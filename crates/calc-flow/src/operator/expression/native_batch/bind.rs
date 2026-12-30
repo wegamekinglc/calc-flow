@@ -13,21 +13,23 @@ use datafusion::{
 
 use super::{
     AstSelectItem, NativeExprTemplate,
+    eval::norminv,
     ir::{
         BinArith, BoolExpr, BoundNativeExpr, CmpOp, Float32Expr, FloatExpr, FloatMathUnary,
-        InListKind, Int32Expr, IntArith, IntExpr, NullCheckTarget, OutputCol, Utf8Expr,
+        InListKind, Int32Expr, IntArith, IntExpr, NullCheckTarget, OutputCol, UIntArith, UIntExpr,
+        Utf8Expr,
     },
     multi_output::MultiOutput,
 };
 
-pub(super) fn parse_select_item(item: &SelectItem) -> Option<AstSelectItem> {
+pub(super) fn parse_select_item(item: &SelectItem, alias: &str) -> Option<AstSelectItem> {
     match item {
         SelectItem::ExprWithAlias { expr, alias } => Some(AstSelectItem::Expr {
             expr: Box::new(expr.clone()),
             alias: ident_name(alias),
         }),
         SelectItem::UnnamedExpr(expr) => {
-            let name = column_ident(expr)?;
+            let name = column_ident_for_alias(expr, alias)?;
             Some(AstSelectItem::Expr {
                 expr: Box::new(expr.clone()),
                 alias: name,
@@ -35,7 +37,7 @@ pub(super) fn parse_select_item(item: &SelectItem) -> Option<AstSelectItem> {
         }
         SelectItem::Wildcard(opts) if is_plain_wildcard(opts) => Some(AstSelectItem::Wildcard),
         SelectItem::QualifiedWildcard(kind, opts) if is_plain_wildcard(opts) => {
-            is_input_wildcard(kind).then_some(AstSelectItem::Wildcard)
+            is_alias_wildcard(kind, alias).then_some(AstSelectItem::Wildcard)
         }
         _ => None,
     }
@@ -49,8 +51,9 @@ fn is_plain_wildcard(opts: &WildcardAdditionalOptions) -> bool {
         && opts.opt_rename.is_none()
 }
 
-fn is_input_wildcard(
+fn is_alias_wildcard(
     kind: &datafusion::sql::sqlparser::ast::SelectItemQualifiedWildcardKind,
+    alias: &str,
 ) -> bool {
     let datafusion::sql::sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) = kind
     else {
@@ -59,7 +62,7 @@ fn is_input_wildcard(
     let [part] = name.0.as_slice() else {
         return false;
     };
-    part.as_ident().is_some_and(|id| ident_name(id) == "input")
+    part.as_ident().is_some_and(|id| ident_name(id) == alias)
 }
 
 pub(super) fn ident_name(ident: &Ident) -> String {
@@ -77,17 +80,21 @@ fn unwrap_nested(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn column_ident(expr: &Expr) -> Option<String> {
+fn column_ident_for_alias(expr: &Expr, alias: &str) -> Option<String> {
     match unwrap_nested(expr) {
         Expr::Identifier(id) => Some(ident_name(id)),
         Expr::CompoundIdentifier(parts) => {
             let [qual, col] = parts.as_slice() else {
                 return None;
             };
-            (ident_name(qual) == "input").then(|| ident_name(col))
+            (ident_name(qual) == alias).then(|| ident_name(col))
         }
         _ => None,
     }
+}
+
+fn column_ident(expr: &Expr) -> Option<String> {
+    column_ident_for_alias(expr, "input")
 }
 
 fn lookup_col<'a>(schema: &'a Schema, name: &str) -> Option<(usize, &'a Field)> {
@@ -293,6 +300,20 @@ fn parse_bool_literal(expr: &Expr) -> Option<bool> {
     }
 }
 
+fn parse_u64_literal(expr: &Expr) -> Option<u64> {
+    match unwrap_nested(expr) {
+        Expr::Value(v) => match &v.value {
+            Value::Number(s, false) => s.parse::<u64>().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => parse_u64_literal(expr),
+        _ => None,
+    }
+}
+
 fn parse_i64_literal(expr: &Expr) -> Option<i64> {
     match unwrap_nested(expr) {
         Expr::Value(v) => match &v.value {
@@ -414,8 +435,59 @@ fn map_int_arith(op: &BinaryOperator) -> Option<IntArith> {
         BinaryOperator::Plus => Some(IntArith::Add),
         BinaryOperator::Minus => Some(IntArith::Sub),
         BinaryOperator::Multiply => Some(IntArith::Mul),
+        BinaryOperator::Modulo => Some(IntArith::Rem),
         _ => None,
     }
+}
+
+fn bind_u64_col_or_lit(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
+    let expr = unwrap_nested(expr);
+    if let Some(name) = column_ident(expr) {
+        let (idx, field) = lookup_col(input, &name)?;
+        return (field.data_type() == &DataType::UInt64)
+            .then_some((UIntExpr::Col(idx), field.is_nullable()));
+    }
+    parse_u64_literal(expr).map(|v| (UIntExpr::Lit(v), false))
+}
+
+fn map_u64_cmp_arith(op: &BinaryOperator) -> Option<UIntArith> {
+    match op {
+        BinaryOperator::Modulo => Some(UIntArith::Rem),
+        BinaryOperator::BitwiseAnd => Some(UIntArith::BitAnd),
+        _ => None,
+    }
+}
+
+fn is_valid_u64_cmp_operands(arith: UIntArith, lhs: &UIntExpr, rhs: &UIntExpr) -> bool {
+    if matches!(arith, UIntArith::Rem) && matches!(rhs, UIntExpr::Lit(0)) {
+        return false;
+    }
+    // Require at least one UInt64 column so two plain literals still bind as Int64.
+    matches!(lhs, UIntExpr::Col(_)) || matches!(rhs, UIntExpr::Col(_))
+}
+
+fn bind_u64_cmp_expr(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
+    let expr = unwrap_nested(expr);
+    if let Some(res) = bind_u64_col_or_lit(expr, input) {
+        return Some(res);
+    }
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    let arith = map_u64_cmp_arith(op)?;
+    let (lhs, ln) = bind_u64_col_or_lit(left, input)?;
+    let (rhs, rn) = bind_u64_col_or_lit(right, input)?;
+    if !is_valid_u64_cmp_operands(arith, &lhs, &rhs) {
+        return None;
+    }
+    Some((
+        UIntExpr::Binary {
+            op: arith,
+            left: Box::new(lhs),
+            right: Box::new(rhs),
+        },
+        ln || rn,
+    ))
 }
 
 fn map_cmp_op(op: &BinaryOperator) -> Option<CmpOp> {
@@ -564,6 +636,9 @@ fn bind_float_case(
         bind_typed_case(operand, conditions, else_result, input, bind_float, || {
             FloatExpr::Null
         })?;
+    if let Some(norminv_expr) = norminv::try_match_norminv(&branches, else_expr.as_deref()) {
+        return Some((norminv_expr, true));
+    }
     Some((
         FloatExpr::Case {
             branches,
@@ -1446,12 +1521,32 @@ fn bind_float_cmp(
     ))
 }
 
+fn bind_u64_cmp(cmp: CmpOp, left: &Expr, right: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
+    let (l, ln) = bind_u64_cmp_expr(left, input)?;
+    let (r, rn) = bind_u64_cmp_expr(right, input)?;
+    // Require at least one non-literal UInt64 operand so `1 = 1` stays Int64.
+    if matches!(l, UIntExpr::Lit(_)) && matches!(r, UIntExpr::Lit(_)) {
+        return None;
+    }
+    Some((
+        BoolExpr::CmpU64 {
+            op: cmp,
+            left: Box::new(l),
+            right: Box::new(r),
+        },
+        ln || rn,
+    ))
+}
+
 fn bind_numeric_cmp(
     cmp: CmpOp,
     left: &Expr,
     right: &Expr,
     input: &Schema,
 ) -> Option<(BoolExpr, bool)> {
+    if let Some(res) = bind_u64_cmp(cmp, left, right, input) {
+        return Some(res);
+    }
     if let (Some((l, ln)), Some((r, rn))) = (bind_int32(left, input), bind_int32(right, input)) {
         return Some((
             BoolExpr::CmpI32 {

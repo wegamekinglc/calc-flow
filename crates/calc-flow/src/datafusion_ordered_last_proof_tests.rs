@@ -801,7 +801,6 @@ async fn test_ordered_last_unsupported_shapes_remain_retained_candidates() {
         "SELECT stock, LAST_VALUE(latest_price + 1 ORDER BY timestamp) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY latest_price) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(stock ORDER BY timestamp) FROM input GROUP BY stock",
-        "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp), COUNT(*) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) FROM input WHERE latest_price > 0 GROUP BY stock",
         "SELECT stock, LAST_VALUE(latest_price ORDER BY timestamp) FILTER (WHERE latest_price > 0) FROM input GROUP BY stock",
         "SELECT stock, LAST_VALUE(DISTINCT latest_price ORDER BY latest_price) FROM input GROUP BY stock",

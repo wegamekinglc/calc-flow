@@ -13,7 +13,7 @@ use datafusion::{
 use crate::{Batch, CalcFlowError, Result, batch::TableBatchShell, expression::ValidatedQuery};
 
 mod dependencies;
-pub(super) use dependencies::{required_columns, row_local_select};
+pub(super) use dependencies::{required_columns, row_local_select, row_local_select_for_alias};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnProjection {

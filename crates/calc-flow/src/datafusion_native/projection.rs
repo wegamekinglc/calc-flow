@@ -22,17 +22,21 @@ use crate::{
     Batch,
     operator::expression::native_batch::{
         eval::{
-            FilterSelection, eval_bool_expr_selected, eval_bool_expr_slice, eval_f32_expr_selected,
-            eval_f32_expr_slice, eval_filter_selection, eval_float_expr_selected,
-            eval_float_expr_slice, eval_utf8_expr_selected, eval_utf8_expr_slice,
-            filter_pass_through,
+            FastMaskedFilter, FilterSelection, eval_bool_expr_selected, eval_bool_expr_slice,
+            eval_f32_expr_selected, eval_f32_expr_slice, eval_filter_selection,
+            eval_float_expr_selected, eval_float_expr_slice, eval_i32_expr_selected,
+            eval_i32_expr_slice, eval_int_expr_selected, eval_int_expr_slice,
+            eval_uint_expr_selected, eval_uint_expr_slice, eval_utf8_expr_selected,
+            eval_utf8_expr_slice, filter_pass_through, try_eval_fast_masked_filter,
+            try_eval_fast_masked_filter_group,
         },
-        ir::{BoolExpr, Float32Expr, FloatExpr, Utf8Expr},
+        ir::{BoolExpr, Float32Expr, FloatExpr, Int32Expr, IntExpr, UIntExpr, Utf8Expr},
+        multi_output::MultiOutput,
     },
 };
 
 #[path = "projection_parse.rs"]
-mod parse;
+pub(super) mod parse;
 
 use parse::{column_index, parse_filters, resolve_column};
 
@@ -100,15 +104,29 @@ enum ProjColumn {
     Affine { index: usize, op: AffineOp },
     Float(FloatExpr),
     Float32(Float32Expr),
+    Int64(IntExpr),
+    Int32(Int32Expr),
+    UInt64(UIntExpr),
     Bool(BoolExpr),
     Utf8(Utf8Expr),
 }
 
-#[derive(Debug)]
 struct ProjWork {
     batches: Arc<[RecordBatch]>,
     columns: Arc<[ProjColumn]>,
     filter: Option<Arc<BoolExpr>>,
+    multi_output: Option<Arc<MultiOutput>>,
+}
+
+impl std::fmt::Debug for ProjWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjWork")
+            .field("batches", &self.batches.len())
+            .field("columns", &self.columns)
+            .field("filter", &self.filter)
+            .field("multi_output", &self.multi_output.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -145,14 +163,21 @@ impl NativeProjection {
             filter.is_some(),
         )?;
         let batches: Arc<[RecordBatch]> = Arc::from(payload.batches());
+        let lanes = partitions.clamp(1, MAX_LANES);
+        let multi_output = filter
+            .is_none()
+            .then(|| bind_proj_multi_output(&columns, lanes))
+            .flatten()
+            .map(Arc::new);
         Some(Self {
             alias: alias.to_owned(),
             work: Arc::new(ProjWork {
                 batches,
                 columns,
                 filter,
+                multi_output,
             }),
-            lanes: partitions.clamp(1, MAX_LANES),
+            lanes,
             total_rows: table.num_rows(),
         })
     }
@@ -164,6 +189,7 @@ impl NativeProjection {
                 batches: Arc::from([]),
                 columns: Arc::clone(&self.work.columns),
                 filter: self.work.filter.clone(),
+                multi_output: self.work.multi_output.clone(),
             }),
             lanes: self.lanes,
             total_rows: 0,
@@ -179,6 +205,7 @@ impl NativeProjection {
                 batches: Arc::from(payload.batches()),
                 columns: Arc::clone(&self.work.columns),
                 filter: self.work.filter.clone(),
+                multi_output: self.work.multi_output.clone(),
             }),
             lanes: self.lanes,
             total_rows: table.num_rows(),
@@ -304,6 +331,17 @@ fn execute_serial(
     chunks: Vec<ProjChunk>,
     metrics: BaselineMetrics,
 ) -> SendableRecordBatchStream {
+    if let Some(fast) = try_eval_fast_group(&work, &schema, &chunks) {
+        let records = match fast {
+            Ok(Some(rec)) => {
+                metrics.record_output(rec.num_rows());
+                vec![Ok(rec)]
+            }
+            Ok(None) => Vec::new(),
+            Err(err) => vec![Err(err)],
+        };
+        return Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(records)));
+    }
     let out_schema = Arc::clone(&schema);
     let stream = stream::iter(chunks).filter_map(move |chunk| {
         let work = Arc::clone(&work);
@@ -360,11 +398,51 @@ fn execute_parallel(
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
+fn try_eval_fast_group(
+    work: &ProjWork,
+    schema: &SchemaRef,
+    group: &[ProjChunk],
+) -> Option<DataFusionResult<Option<RecordBatch>>> {
+    let pred = work.filter.as_ref()?;
+    if work.columns.len() > 4
+        || !work
+            .columns
+            .iter()
+            .all(|c| matches!(c, ProjColumn::Input(_)))
+    {
+        return None;
+    }
+    let pass_cols: Vec<usize> = work
+        .columns
+        .iter()
+        .map(|c| match c {
+            ProjColumn::Input(idx) => *idx,
+            _ => unreachable!(),
+        })
+        .collect();
+    let slices: Vec<(usize, Range<usize>)> = group
+        .iter()
+        .map(|c| (c.batch_index, c.range.clone()))
+        .collect();
+    match try_eval_fast_masked_filter_group(pred, &pass_cols, &work.batches, &slices) {
+        FastMaskedFilter::Unsupported => None,
+        FastMaskedFilter::Empty => Some(Ok(None)),
+        FastMaskedFilter::Matched(arrays) => Some(
+            RecordBatch::try_new(Arc::clone(schema), arrays)
+                .map(Some)
+                .map_err(DataFusionError::from),
+        ),
+    }
+}
+
 fn eval_group(
     work: &ProjWork,
     schema: &SchemaRef,
     group: &[ProjChunk],
 ) -> DataFusionResult<Vec<RecordBatch>> {
+    if let Some(fast) = try_eval_fast_group(work, schema, group) {
+        return Ok(fast?.into_iter().collect());
+    }
     let mut records = Vec::with_capacity(group.len());
     for chunk in group {
         if let Some(rec) = eval_chunk(work, schema, chunk)? {
@@ -374,15 +452,63 @@ fn eval_group(
     Ok(records)
 }
 
-fn eval_filtered_chunk(
+fn bind_proj_multi_output(columns: &[ProjColumn], lanes: usize) -> Option<MultiOutput> {
+    let exprs: Vec<(usize, &FloatExpr)> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, col)| match col {
+            ProjColumn::Float(expr) => Some((pos, expr)),
+            _ => None,
+        })
+        .collect();
+    MultiOutput::bind_float_exprs(&exprs, lanes)
+}
+
+fn collect_passthrough_columns(columns: &[ProjColumn]) -> Option<Vec<usize>> {
+    if columns.len() > 4 {
+        return None;
+    }
+    columns
+        .iter()
+        .map(|c| match c {
+            ProjColumn::Input(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect()
+}
+
+enum FastMaskedRecord {
+    Unsupported,
+    Empty,
+    Matched(RecordBatch),
+}
+
+fn try_eval_fast_masked_record(
     work: &ProjWork,
     pred: &BoolExpr,
     schema: &SchemaRef,
     batch: &RecordBatch,
     range: &Range<usize>,
+) -> DataFusionResult<FastMaskedRecord> {
+    let Some(pass_cols) = collect_passthrough_columns(&work.columns) else {
+        return Ok(FastMaskedRecord::Unsupported);
+    };
+    match try_eval_fast_masked_filter(pred, &pass_cols, batch, range) {
+        FastMaskedFilter::Empty => Ok(FastMaskedRecord::Empty),
+        FastMaskedFilter::Matched(arrays) => Ok(FastMaskedRecord::Matched(RecordBatch::try_new(
+            Arc::clone(schema),
+            arrays,
+        )?)),
+        FastMaskedFilter::Unsupported => Ok(FastMaskedRecord::Unsupported),
+    }
+}
+
+fn eval_selected_columns(
+    work: &ProjWork,
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    mut selection: FilterSelection,
 ) -> DataFusionResult<Option<RecordBatch>> {
-    let mut selection = eval_filter_selection(pred, batch, range)
-        .map_err(|_| DataFusionError::Internal("infallible native filter failed".into()))?;
     if selection.is_empty() {
         return Ok(None);
     }
@@ -391,6 +517,23 @@ fn eval_filtered_chunk(
         arrays.push(eval_column_selected(batch, col, &mut selection)?);
     }
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
+}
+
+fn eval_filtered_chunk(
+    work: &ProjWork,
+    pred: &BoolExpr,
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> DataFusionResult<Option<RecordBatch>> {
+    match try_eval_fast_masked_record(work, pred, schema, batch, range)? {
+        FastMaskedRecord::Empty => return Ok(None),
+        FastMaskedRecord::Matched(record) => return Ok(Some(record)),
+        FastMaskedRecord::Unsupported => {}
+    }
+    let selection = eval_filter_selection(pred, batch, range)
+        .map_err(|_| DataFusionError::Internal("infallible native filter failed".into()))?;
+    eval_selected_columns(work, schema, batch, selection)
 }
 
 fn eval_chunk(
@@ -403,68 +546,109 @@ fn eval_chunk(
         return eval_filtered_chunk(work, pred, schema, batch, &chunk.range);
     }
     let full = chunk.range.start == 0 && chunk.range.end == batch.num_rows();
-    let arrays: Vec<ArrayRef> = work
-        .columns
-        .iter()
-        .map(|col| eval_column(batch, col, &chunk.range, full))
-        .collect();
+    let mut grouped = work
+        .multi_output
+        .as_ref()
+        .and_then(|plan| plan.evaluate(batch, &chunk.range))
+        .unwrap_or_default()
+        .into_iter()
+        .peekable();
+    let mut arrays = Vec::with_capacity(work.columns.len());
+    for (position, col) in work.columns.iter().enumerate() {
+        if let Some((_, arr)) = grouped.next_if(|(idx, _)| *idx == position) {
+            arrays.push(arr);
+        } else {
+            arrays.push(eval_column(batch, col, &chunk.range, full)?);
+        }
+    }
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), arrays)?))
 }
 
+#[inline]
+fn overflow_df_error<E>(_: E) -> DataFusionError {
+    DataFusionError::ArrowError(
+        Box::new(datafusion::arrow::error::ArrowError::ComputeError(
+            "Overflow happened".into(),
+        )),
+        None,
+    )
+}
+
+#[inline]
+fn eval_typed_expr_column(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    range: &Range<usize>,
+) -> DataFusionResult<ArrayRef> {
+    match col {
+        ProjColumn::Float(expr) => eval_float_expr_slice(expr, batch, range),
+        ProjColumn::Float32(expr) => eval_f32_expr_slice(expr, batch, range),
+        ProjColumn::Int64(expr) => eval_int_expr_slice(expr, batch, range),
+        ProjColumn::Int32(expr) => eval_i32_expr_slice(expr, batch, range),
+        ProjColumn::UInt64(expr) => eval_uint_expr_slice(expr, batch, range),
+        ProjColumn::Bool(expr) => eval_bool_expr_slice(expr, batch, range),
+        ProjColumn::Utf8(expr) => eval_utf8_expr_slice(expr, batch, range),
+        ProjColumn::Input(_) | ProjColumn::Affine { .. } => unreachable!(),
+    }
+    .map_err(overflow_df_error)
+}
+
+#[inline]
 fn eval_column(
     batch: &RecordBatch,
     col: &ProjColumn,
     range: &Range<usize>,
     full: bool,
-) -> ArrayRef {
+) -> DataFusionResult<ArrayRef> {
     match col {
         ProjColumn::Input(index) => {
             let array = batch.column(*index);
-            if full {
+            Ok(if full {
                 Arc::clone(array)
             } else {
                 array.slice(range.start, range.len())
-            }
+            })
         }
         ProjColumn::Affine { index, op } => {
-            op.eval_slice(batch.column(*index).as_primitive::<Float64Type>(), range)
+            Ok(op.eval_slice(batch.column(*index).as_primitive::<Float64Type>(), range))
         }
-        ProjColumn::Float(expr) => eval_float_expr_slice(expr, batch, range)
-            .expect("NativeProjection only admits infallible FloatExpr"),
-        ProjColumn::Float32(expr) => eval_f32_expr_slice(expr, batch, range)
-            .expect("NativeProjection only admits infallible Float32Expr"),
-        ProjColumn::Bool(expr) => eval_bool_expr_slice(expr, batch, range)
-            .expect("NativeProjection only admits infallible BoolExpr"),
-        ProjColumn::Utf8(expr) => eval_utf8_expr_slice(expr, batch, range)
-            .expect("NativeProjection only admits infallible Utf8Expr"),
+        other => eval_typed_expr_column(batch, other, range),
     }
 }
 
+#[inline]
+fn eval_typed_expr_selected(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    indices: &[usize],
+) -> DataFusionResult<ArrayRef> {
+    match col {
+        ProjColumn::Float(expr) => eval_float_expr_selected(expr, batch, indices),
+        ProjColumn::Float32(expr) => eval_f32_expr_selected(expr, batch, indices),
+        ProjColumn::Int64(expr) => eval_int_expr_selected(expr, batch, indices),
+        ProjColumn::Int32(expr) => eval_i32_expr_selected(expr, batch, indices),
+        ProjColumn::UInt64(expr) => eval_uint_expr_selected(expr, batch, indices),
+        ProjColumn::Bool(expr) => eval_bool_expr_selected(expr, batch, indices),
+        ProjColumn::Utf8(expr) => eval_utf8_expr_selected(expr, batch, indices),
+        ProjColumn::Input(_) | ProjColumn::Affine { .. } => unreachable!(),
+    }
+    .map_err(overflow_df_error)
+}
+
+#[inline]
 fn eval_column_selected(
     batch: &RecordBatch,
     col: &ProjColumn,
     selection: &mut FilterSelection,
 ) -> DataFusionResult<ArrayRef> {
-    let err = |_| DataFusionError::Internal("infallible native projection failed".into());
     match col {
         ProjColumn::Input(index) => {
-            filter_pass_through(batch.column(*index), selection).map_err(err)
+            filter_pass_through(batch.column(*index), selection).map_err(overflow_df_error)
         }
         ProjColumn::Affine { index, op } => Ok(op.eval_selected(
             batch.column(*index).as_primitive::<Float64Type>(),
             &selection.indices,
         )),
-        ProjColumn::Float(expr) => {
-            eval_float_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Float32(expr) => {
-            eval_f32_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Bool(expr) => {
-            eval_bool_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
-        ProjColumn::Utf8(expr) => {
-            eval_utf8_expr_selected(expr, batch, &selection.indices).map_err(err)
-        }
+        other => eval_typed_expr_selected(batch, other, &selection.indices),
     }
 }

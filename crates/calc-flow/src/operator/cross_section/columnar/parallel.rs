@@ -327,18 +327,42 @@ struct ColumnarSliceWork {
 
 impl ColumnarSliceWork {
     fn run(self, lease: &MorselLease) -> Result<RecordBatch> {
+        let eval_input = super::prepare_f64_eval_record(&self.input, &self.compiled);
         let times = super::times(&self.input, &self.compiled).values();
         let derived = super::fast_ops::eval_slice_columns(
-            &self.input,
+            &eval_input,
             times,
             self.range.clone(),
             &self.compiled,
             &|| lease.check(),
         )?;
+        let derived =
+            super::finalize_derived_outputs(&self.input, &self.range, &self.compiled, derived);
         assemble_slice_record(
             &self.input,
             &self.range,
             derived,
+            &self.output_schema,
+            &self.operator_id,
+        )
+    }
+}
+
+struct PartitionedSliceWork {
+    input: RecordBatch,
+    partition: usize,
+    compiled: Arc<CompiledCrossSectionSpec>,
+    output_schema: SchemaRef,
+    operator_id: Arc<str>,
+}
+
+impl PartitionedSliceWork {
+    fn run(self, lease: &MorselLease) -> Result<RecordBatch> {
+        lease.check()?;
+        super::eval_partitioned_slice(
+            self.input,
+            self.partition,
+            &self.compiled,
             &self.output_schema,
             &self.operator_id,
         )
@@ -402,14 +426,16 @@ fn run_batch_slice(
     node_id: &str,
     col_workers: usize,
 ) -> Result<RecordBatch> {
+    let eval_input = super::prepare_f64_eval_record(input, compiled);
     let derived = super::fast_ops::eval_slice_columns_with_workers(
-        input,
+        &eval_input,
         times,
         range.clone(),
         compiled,
         col_workers,
         &|| Ok(()),
     )?;
+    let derived = super::finalize_derived_outputs(input, &range, compiled, derived);
     assemble_slice_record(input, &range, derived, output_schema, node_id)
 }
 
@@ -590,13 +616,16 @@ fn run_partitioned_single_stamp(
     let stamps = super::times(&ordered, compiled).values();
     let group_ids = super::partition_group_ids(stamps, keys);
     let Some(cuts) = plan_time_group_cuts(&group_ids, workers) else {
+        let eval_input = super::prepare_f64_eval_record(&ordered, compiled);
+        let range = 0..ordered.num_rows();
         let derived = super::fast_ops::eval_slice_columns(
-            &ordered,
+            &eval_input,
             &group_ids,
-            0..ordered.num_rows(),
+            range.clone(),
             compiled,
             &|| Ok(()),
         )?;
+        let derived = super::finalize_derived_outputs(&ordered, &range, compiled, derived);
         let columns = ordered.columns().iter().cloned().chain(derived).collect();
         return RecordBatch::try_new(Arc::clone(output_schema), columns)
             .map(|record| vec![record])
@@ -793,6 +822,55 @@ pub(in super::super) async fn build_records_async(
                 .saturating_mul(compiled.outputs.len().max(1)),
         };
         let morsel = ManagedMorsel::new(work, cost, ColumnarSliceWork::run);
+        futures.push(runner.execute(operator_id, task_id, morsel, |error| {
+            map_worker_error(operator_id, error)
+        }));
+    }
+    try_join_all(futures).await
+}
+
+/// Builds partitioned columnar output record batches on `morsel_pool` across
+/// timestamp-aligned lanes for streaming `CrossSectionOperator`.
+pub(in super::super) async fn build_partitioned_records_async(
+    input: &RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    context: &StreamOperatorContext<'_>,
+) -> Result<Vec<RecordBatch>> {
+    let Some(cuts) = plan_parallel_columnar_cuts(input, compiled, context) else {
+        return Ok(vec![super::eval_partitioned_slice(
+            input.clone(),
+            partition,
+            compiled,
+            output_schema,
+            context.operator_id(),
+        )?]);
+    };
+    let runner = ManagedMorselRunner::new(context.job(), Some(cuts.len() - 1))?;
+    let operator_id = context.operator_id();
+    let shared_id: Arc<str> = operator_id.into();
+    let shared_compiled = Arc::new(compiled.clone());
+    let task_id = context.task_id();
+    let mut futures = Vec::with_capacity(cuts.len() - 1);
+    for pair in cuts.windows(2) {
+        let range = pair[0]..pair[1];
+        let rows = range.len();
+        let work = PartitionedSliceWork {
+            input: input.slice(range.start, rows),
+            partition,
+            compiled: Arc::clone(&shared_compiled),
+            output_schema: Arc::clone(output_schema),
+            operator_id: Arc::clone(&shared_id),
+        };
+        let cost = MorselCost {
+            rows,
+            scratch_bytes: rows.saturating_mul(16).saturating_add(8_192),
+            output_bytes: rows
+                .saturating_mul(size_of::<f64>())
+                .saturating_mul(compiled.outputs.len().max(1)),
+        };
+        let morsel = ManagedMorsel::new(work, cost, PartitionedSliceWork::run);
         futures.push(runner.execute(operator_id, task_id, morsel, |error| {
             map_worker_error(operator_id, error)
         }));

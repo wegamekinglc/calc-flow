@@ -778,7 +778,8 @@ async fn small_group_by_rechecks_null_keys_and_unordered_admission() {
     let sql = "SELECT symbol, SUM(price) AS value FROM input GROUP BY symbol";
     let valid = tables(vec![Some("a"), Some("a"), Some("b")]);
     let nullable = tables(vec![Some("a"), None, Some("b")]);
-    for (allow, current) in [(true, &nullable), (false, &valid)] {
+    {
+        // Nullable keys are handled natively without replanning the cached template.
         let templates = Arc::default();
         let runtime = |allowed| {
             DataFusionRuntime::with_batch_templates(
@@ -789,16 +790,39 @@ async fn small_group_by_rechecks_null_keys_and_unordered_admission() {
             .unwrap()
         };
         runtime(true).sql(sql, &valid, None).await.unwrap();
-        let next = runtime(allow);
-        let output = next.sql(sql, current, None).await.unwrap();
+        let next = runtime(true);
+        let output = next.sql(sql, &nullable, None).await.unwrap();
+        let metric = next.metrics().pop().unwrap();
+        assert!(metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
+        assert_eq!(metric.physical_planning_count, 0);
+        assert_eq!(output.num_rows(), 3);
+        let payload = output.table_payload().unwrap();
+        let actual = concat_batches(payload.schema(), payload.batches()).unwrap();
+        let (_, expected) = run_single(sql, &nullable["input"], 1, 8192, false).await;
+        assert_eq!(sorted_group_rows(&actual), sorted_group_rows(&expected));
+    }
+    {
+        // Disabling unordered native admission still falls back cleanly and reuses the slot.
+        let templates = Arc::default();
+        let runtime = |allowed| {
+            DataFusionRuntime::with_batch_templates(
+                DataFusionConfig::default(),
+                Arc::clone(&templates),
+                allowed,
+            )
+            .unwrap()
+        };
+        runtime(true).sql(sql, &valid, None).await.unwrap();
+        let next = runtime(false);
+        let output = next.sql(sql, &valid, None).await.unwrap();
         let metric = next.metrics().pop().unwrap();
         assert!(!metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
         assert_eq!(metric.physical_planning_count, 1);
-        assert_eq!(output.num_rows(), if allow { 3 } else { 2 });
+        assert_eq!(output.num_rows(), 2);
         // A reusable fallback should occupy the same slot as the native plan.
         assert_eq!(templates.len(), 1);
-        let repeat = runtime(allow);
-        let repeated = repeat.sql(sql, current, None).await.unwrap();
+        let repeat = runtime(false);
+        let repeated = repeat.sql(sql, &valid, None).await.unwrap();
         assert_eq!(repeated.num_rows(), output.num_rows());
         assert_eq!(repeat.metrics().pop().unwrap().physical_planning_count, 0);
     }
@@ -905,7 +929,11 @@ async fn native_group_by_matches_datafusion_and_respects_gates() {
         assert_eq!(sorted_group_rows(&actual), sorted_group_rows(&expected));
     }
 
-    // > 4096 distinct groups must fall back cleanly to DataFusion.
+    assert_high_cardinality_group_by_and_having_gate().await;
+}
+
+async fn assert_high_cardinality_group_by_and_having_gate() {
+    // > 4096 distinct groups execute natively via the wide multi-group path and match DataFusion.
     let high_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::UInt64, false),
         Field::new("v", DataType::Float64, false),
@@ -921,16 +949,29 @@ async fn native_group_by_matches_datafusion_and_respects_gates() {
     )
     .unwrap();
     let high = Batch::table(vec![high_rec], BatchMetadata::default()).unwrap();
-    let (metric, actual) = run_single(
-        "SELECT k, SUM(v) AS s FROM input GROUP BY k",
+    let high_sql = "SELECT k, SUM(v) AS s FROM input GROUP BY k";
+    let (metric, actual) = run_single(high_sql, &high, 4, 8192, true).await;
+    let (ref_m, expected) = run_single(high_sql, &high, 1, 8192, false).await;
+    assert!(metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
+    assert!(!ref_m.physical_plan.contains("CalcFlowNativeGroupByExec"));
+    assert_eq!(actual.num_rows(), 4_500);
+    assert_eq!(sorted_group_rows(&actual), sorted_group_rows(&expected));
+
+    // Unsupported HAVING clauses still fall back cleanly to DataFusion.
+    let (having_metric, having_actual) = run_single(
+        "SELECT k, SUM(v) AS s FROM input GROUP BY k HAVING SUM(v) >= 4490.0",
         &high,
         4,
         8192,
         true,
     )
     .await;
-    assert!(!metric.physical_plan.contains("CalcFlowNativeGroupByExec"));
-    assert_eq!(actual.num_rows(), 4_500);
+    assert!(
+        !having_metric
+            .physical_plan
+            .contains("CalcFlowNativeGroupByExec")
+    );
+    assert_eq!(having_actual.num_rows(), 10);
 }
 
 fn build_dim_join_inputs() -> (Arc<Schema>, Batch, Batch) {

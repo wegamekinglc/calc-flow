@@ -26,7 +26,7 @@ mod projection;
 #[cfg(test)]
 mod compiled_tests;
 
-use native_batch::NativeExprTemplate;
+use native_batch::{NativeExprTemplate, ir::BoundNativeExpr};
 use projection::{ColumnProjection, PreparedColumnProjection};
 
 /// A `DataFusion` expression or projection operator.
@@ -55,6 +55,7 @@ pub(crate) struct SyncExpressionOperator {
     inner: ExpressionOperator,
     projection: Option<PreparedColumnProjection>,
     compiled: Option<Arc<CompiledExpression>>,
+    native: Option<Arc<BoundNativeExpr>>,
     state: Option<CompiledExpressionState>,
     input_endpoint: String,
 }
@@ -69,6 +70,7 @@ impl SyncExpressionOperator {
         inner: ExpressionOperator,
         projection: Option<PreparedColumnProjection>,
         compiled: Option<Arc<CompiledExpression>>,
+        native: Option<Arc<BoundNativeExpr>>,
     ) -> Self {
         let state = compiled.as_ref().map(|program| program.state());
         let input_endpoint = format!("{}.input", inner.name);
@@ -76,23 +78,75 @@ impl SyncExpressionOperator {
             inner,
             projection,
             compiled,
+            native,
             state,
             input_endpoint,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_native_batch_for_test(&self) -> bool {
+        self.native.is_some()
     }
 
     pub(crate) fn compiled_expression(&self) -> Option<&CompiledExpression> {
         self.compiled.as_deref()
     }
 
+    pub(crate) const fn has_native_expression(&self) -> bool {
+        self.native.is_some()
+    }
+
+    pub(crate) async fn try_execute_native_parallel(
+        &self,
+        batch: &Batch,
+        job: &crate::StreamJobContext,
+    ) -> Result<Option<Batch>> {
+        let Some(native) = &self.native else {
+            return Ok(None);
+        };
+        let Some(owner) = job.morsel_owner() else {
+            return Ok(None);
+        };
+        let rt_workers =
+            tokio::runtime::Handle::try_current().map_or(1, |h| h.metrics().num_workers());
+        let workers = owner.parallelism(rt_workers).min(rt_workers);
+        if workers < 2 {
+            return Ok(None);
+        }
+        self.inner.input_ports[0].validate_fast(batch, &self.input_endpoint)?;
+        native.try_execute_parallel_async(batch, workers).await
+    }
+
     pub(crate) fn has_exact_computed_schema(&self) -> bool {
         self.compiled
             .as_ref()
             .is_some_and(|program| Some(program.schema()) == self.inner.output_ports[0].schema())
+            || (self.native.is_some() && self.inner.output_ports[0].schema().is_some())
     }
 
     pub(crate) fn stream_runtime_initialized(&self) -> bool {
         self.inner.stream_runtime_initialized()
+    }
+
+    #[inline]
+    fn evaluate_compiled_batch(
+        &mut self,
+        batch: &Batch,
+        context: &SyncContext<'_>,
+        missing_msg: &str,
+    ) -> Result<Batch> {
+        let Some(compiled) = &self.compiled else {
+            return Err(CalcFlowError::Internal {
+                message: missing_msg.into(),
+            });
+        };
+        compiled.evaluate_sync(
+            self.state.as_mut().expect("compiled expression state"),
+            batch,
+            context.operator_id(),
+            context,
+        )
     }
 
     fn evaluate_batch(
@@ -106,19 +160,20 @@ impl SyncExpressionOperator {
             let shell = (!projection.shares_input_schema(batch))
                 .then(|| out.take_table_shell())
                 .flatten();
-            projection.apply(batch, context.operator_id(), shell)
-        } else if let Some(compiled) = &self.compiled {
-            compiled.evaluate_sync(
-                self.state.as_mut().expect("compiled expression state"),
-                batch,
-                context.operator_id(),
-                context,
-            )
-        } else {
-            Err(CalcFlowError::Internal {
-                message: "prepared sync expression has no program".into(),
-            })
+            return projection.apply(batch, context.operator_id(), shell);
         }
+        if let Some(native) = &self.native {
+            self.inner.input_ports[0].validate_fast(batch, &self.input_endpoint)?;
+            if let Some(output) = native.try_execute_sync(batch)? {
+                return Ok(output);
+            }
+            return self.evaluate_compiled_batch(
+                batch,
+                context,
+                "prepared sync expression has no fallback program",
+            );
+        }
+        self.evaluate_compiled_batch(batch, context, "prepared sync expression has no program")
     }
 }
 
@@ -391,10 +446,43 @@ impl ExpressionOperator {
         self.stream_state.is_initialized()
     }
 
+    async fn prepare_non_projection_sync(
+        mut self,
+        input: SchemaRef,
+        context: &PrepareContext<'_>,
+    ) -> Result<PreparedExpression> {
+        let compiled = self
+            .stream_state
+            .runtime()?
+            .compile_stream_expression(&self.query, Arc::clone(&input), &self.name)
+            .await?;
+        if let Some(compiled) = compiled {
+            let expected = self.output_ports[0]
+                .schema()
+                .or_else(|| Some(compiled.schema()));
+            let native = self
+                .native_batch
+                .as_deref()
+                .and_then(|tpl| tpl.try_bind_sync(&input, expected))
+                .map(Arc::new);
+            return prepare_sync_expression(self, None, Some(compiled), native, context).await;
+        }
+        if let Some(expected) = self.output_ports[0].schema()
+            && let Some(native) = self
+                .native_batch
+                .as_deref()
+                .and_then(|tpl| tpl.try_bind_sync(&input, Some(expected)))
+                .map(Arc::new)
+        {
+            return prepare_sync_expression(self, None, None, Some(native), context).await;
+        }
+        Ok(PreparedExpression::Async(self))
+    }
+
     /// Compiles the stream program once, retaining the async operator when the
     /// physical plan is not a supported row-local expression.
     pub(crate) async fn prepare_sync(
-        mut self,
+        self,
         context: &PrepareContext<'_>,
     ) -> Result<PreparedExpression> {
         context.check_cancelled()?;
@@ -402,22 +490,13 @@ impl ExpressionOperator {
             return Ok(PreparedExpression::Async(self));
         }
         let input = self.input_ports[0].schema().cloned();
-        let projection = self.prepared_column_projection(input.as_ref());
-        if let Some(projection) = projection {
-            return prepare_sync_expression(self, Some(projection), None, context).await;
+        if let Some(projection) = self.prepared_column_projection(input.as_ref()) {
+            return prepare_sync_expression(self, Some(projection), None, None, context).await;
         }
         let Some(input) = input else {
             return Ok(PreparedExpression::Async(self));
         };
-        let compiled = self
-            .stream_state
-            .runtime()?
-            .compile_stream_expression(&self.query, input, &self.name)
-            .await?;
-        match compiled {
-            Some(compiled) => prepare_sync_expression(self, None, Some(compiled), context).await,
-            None => Ok(PreparedExpression::Async(self)),
-        }
+        Box::pin(self.prepare_non_projection_sync(input, context)).await
     }
 
     pub(crate) fn is_pure_column_projection(&self) -> bool {
@@ -634,9 +713,10 @@ async fn prepare_sync_expression(
     inner: ExpressionOperator,
     projection: Option<PreparedColumnProjection>,
     compiled: Option<Arc<CompiledExpression>>,
+    native: Option<Arc<BoundNativeExpr>>,
     context: &PrepareContext<'_>,
 ) -> Result<PreparedExpression> {
-    let mut operator = SyncExpressionOperator::new(inner, projection, compiled);
+    let mut operator = SyncExpressionOperator::new(inner, projection, compiled, native);
     operator.prepare(context).await?;
     Ok(PreparedExpression::Sync(operator))
 }
@@ -1250,5 +1330,87 @@ mod tests {
             assert_eq!(actual.to_string(), expected.to_string());
             assert!(fast.stream_runtime_initialized());
         }
+    }
+
+    #[tokio::test]
+    async fn p9_s32_sync_expression_uses_native_batch_for_computed_and_modulo() {
+        use std::collections::BTreeSet;
+
+        use datafusion::arrow::array::{Float64Array, UInt64Array};
+
+        use crate::{CancellationToken, EdgeBudget, StreamJobContext};
+
+        struct Metrics;
+        impl crate::operator::LateMetricSink for Metrics {
+            fn record(&self, _delta: crate::operator::LateMetricDelta) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::UInt64, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0_u64..128)),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..128).map(|i| 100.0 + f64::from(i)),
+                )),
+            ],
+        )
+        .unwrap();
+        let input = Batch::table(vec![rec], BatchMetadata::default()).unwrap();
+        let job = StreamJobContext::new(
+            1,
+            "p9-s32-sync-native",
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        );
+        let operator = ExpressionOperator::new(
+            "sync_native",
+            "",
+            vec!["seq".into(), "price * 2.0 + 1.0 AS v".into()],
+            Some("seq % 4 = 0".into()),
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            Port::with_schema_ref("input", crate::BatchKind::Table, true, Some(schema)).unwrap(),
+            table_port("output").unwrap(),
+        )
+        .unwrap();
+        let mut reference = operator.clone();
+        let PreparedExpression::Sync(mut sync) = operator
+            .prepare_sync(&PrepareContext::new(&job))
+            .await
+            .unwrap()
+        else {
+            panic!("modulo expression must prepare synchronously");
+        };
+        assert!(
+            sync.has_native_batch_for_test(),
+            "SyncExpressionOperator must bind native_batch for streaming execution"
+        );
+        let context = SyncContext::new(
+            &job,
+            Arc::from("sync_native"),
+            EdgeBudget::default(),
+            Arc::new(Metrics),
+        );
+        let mut emitter = Emitter::new(
+            Arc::from("sync_native"),
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        let actual = sync.evaluate_batch(&input, &context, &mut emitter).unwrap();
+        let expected = reference.process_standalone(input).await.unwrap();
+        assert_eq!(
+            actual.table_payload().unwrap().batches(),
+            expected.table_payload().unwrap().batches()
+        );
     }
 }

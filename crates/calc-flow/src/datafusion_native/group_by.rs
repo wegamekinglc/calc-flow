@@ -33,6 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Batch, datafusion_rolling::ordered_keys::split_ranges};
 
+#[path = "group_by_multi.rs"]
+mod multi;
+
 pub(super) const MAX_GROUPS: usize = 4096;
 const BLOCK_ROWS: usize = 4096;
 const SLICE_ROWS: usize = 32_768;
@@ -110,17 +113,23 @@ impl GlobalKeys {
 
 #[derive(Debug)]
 pub(super) struct NativeGroupBy {
-    columns: Arc<[ArrayRef]>,
-    num_rows: usize,
+    batches: Vec<(Arc<[ArrayRef]>, usize)>,
     lanes: usize,
 }
 
 #[derive(Debug)]
-pub(super) struct GroupBySpec {
-    key_col: usize,
-    key_kind: KeyKind,
-    aggs: Vec<AggOp>,
-    outputs: Vec<OutputSource>,
+pub(super) struct GroupBySpec(GroupBySpecInner);
+
+#[derive(Debug)]
+enum GroupBySpecInner {
+    SingleFast {
+        key_col: usize,
+        key_kind: KeyKind,
+        aggs: Vec<AggOp>,
+        outputs: Vec<OutputSource>,
+        fallback: multi::MultiGroupBySpec,
+    },
+    Multi(multi::MultiGroupBySpec),
 }
 
 fn unwrap_alias(mut expr: &Expr) -> &Expr {
@@ -1749,7 +1758,8 @@ fn merge_avg(ds: &mut [f64], dc: &mut [u64], ss: &[f64], sc: &[u64], remap: &[u1
 
 fn run_fused_lanes(
     batches: &[RecordBatch],
-    spec: &GroupBySpec,
+    key_col: usize,
+    key_kind: KeyKind,
     plan: &LanePlan,
     lanes: usize,
     stop: &CancellationToken,
@@ -1758,7 +1768,7 @@ fn run_fused_lanes(
     if ranges.len() <= 1 {
         return ranges
             .into_iter()
-            .map(|r| eval_lane(&batches[r], spec.key_col, spec.key_kind, plan, stop))
+            .map(|r| eval_lane(&batches[r], key_col, key_kind, plan, stop))
             .collect();
     }
     std::thread::scope(|scope| {
@@ -1766,7 +1776,7 @@ fn run_fused_lanes(
             .into_iter()
             .map(|r| {
                 let slice = &batches[r];
-                scope.spawn(move || eval_lane(slice, spec.key_col, spec.key_kind, plan, stop))
+                scope.spawn(move || eval_lane(slice, key_col, key_kind, plan, stop))
             })
             .collect();
         handles
@@ -1840,7 +1850,8 @@ fn finalize_columns(
 }
 
 fn finish_fused(
-    spec: &GroupBySpec,
+    key_kind: KeyKind,
+    outputs: &[OutputSource],
     plan: &LanePlan,
     mut parts: Vec<LaneResult>,
 ) -> Option<(Arc<[ArrayRef]>, usize)> {
@@ -1851,14 +1862,14 @@ fn finish_fused(
             LocalKeys::Int64(k) => GlobalKeys::Int64(k),
             LocalKeys::UInt64(k) => GlobalKeys::UInt64(k),
         };
-        return Some(finalize_columns(&global, only.acc, plan, &spec.outputs));
+        return Some(finalize_columns(&global, only.acc, plan, outputs));
     }
-    let (global_keys, remapped) = merge_lane_keys(spec.key_kind, parts)?;
+    let (global_keys, remapped) = merge_lane_keys(key_kind, parts)?;
     let mut merged = LaneAcc::new_merged(plan, global_keys.len());
     for (remap, acc) in &remapped {
         merged.merge_from(acc, remap);
     }
-    Some(finalize_columns(&global_keys, merged, plan, &spec.outputs))
+    Some(finalize_columns(&global_keys, merged, plan, outputs))
 }
 
 fn resolve_group_key(
@@ -1887,36 +1898,109 @@ fn scan_table<'a>(scan: &TableScan, tables: &'a BTreeMap<String, Batch>) -> Opti
         .filter(|t| t.num_rows() > 0)
 }
 
+fn build_single_fast_spec(
+    key_col: usize,
+    key_kind: KeyKind,
+    aggs: Vec<AggOp>,
+    outputs: Vec<OutputSource>,
+) -> GroupBySpec {
+    let key_expr = match key_kind {
+        KeyKind::Utf8 => multi::KeyExpr::Utf8(key_col),
+        KeyKind::Int64 => multi::KeyExpr::Int64(key_col),
+        KeyKind::UInt64 => multi::KeyExpr::UInt64(key_col),
+    };
+    let multi_outputs = outputs
+        .iter()
+        .map(|&o| match o {
+            OutputSource::Key => multi::MultiOutputSource::Key(0),
+            OutputSource::Agg(i) => multi::MultiOutputSource::Agg(i),
+        })
+        .collect();
+    let fallback = multi::MultiGroupBySpec {
+        keys: vec![key_expr],
+        aggs: aggs.clone(),
+        outputs: multi_outputs,
+        filter: None,
+    };
+    GroupBySpec(GroupBySpecInner::SingleFast {
+        key_col,
+        key_kind,
+        aggs,
+        outputs,
+        fallback,
+    })
+}
+
+fn match_single_fast_spec<'a>(
+    logical: &LogicalPlan,
+    tables: &'a BTreeMap<String, Batch>,
+    out_schema: &Schema,
+) -> Option<(GroupBySpec, &'a Batch)> {
+    let (proj_exprs, agg, scan) = match_plan(logical)?;
+    let table = scan_table(scan, tables)?;
+    let input_schema = table.table_payload().ok()?.schema();
+    let scan_proj = scan.projection.as_deref();
+    let (key_col, key_kind) = resolve_group_key(agg, scan_proj, input_schema)?;
+    if agg.aggr_expr.is_empty() {
+        return None;
+    }
+    let aggs = agg
+        .aggr_expr
+        .iter()
+        .map(|e| parse_agg_expr(e, scan_proj, input_schema))
+        .collect::<Option<Vec<_>>>()?;
+    let key_dt = input_schema.field(key_col).data_type();
+    let outputs = resolve_outputs(proj_exprs, agg, key_dt, &aggs, out_schema)?;
+    Some((
+        build_single_fast_spec(key_col, key_kind, aggs, outputs),
+        table,
+    ))
+}
+
+#[inline]
+fn single_fast_lane_count(batches: &[RecordBatch], partitions: usize) -> usize {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2 {
+        partitions.clamp(1, MAX_LANES).min(batches.len())
+    } else {
+        1
+    }
+}
+
+fn try_run_single_fast(
+    input: &Batch,
+    key_col: usize,
+    key_kind: KeyKind,
+    aggs: &[AggOp],
+    outputs: &[OutputSource],
+    partitions: usize,
+    stop: &CancellationToken,
+) -> Option<NativeGroupBy> {
+    let batches = crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
+    if has_null_key(&batches, key_col) {
+        return None;
+    }
+    let lanes = single_fast_lane_count(&batches, partitions);
+    let plan = build_lane_plan(&batches, aggs);
+    let parts = run_fused_lanes(&batches, key_col, key_kind, &plan, lanes, stop)?;
+    let (columns, num_rows) = finish_fused(key_kind, outputs, &plan, parts)?;
+    Some(NativeGroupBy {
+        batches: vec![(columns, num_rows)],
+        lanes,
+    })
+}
+
 impl NativeGroupBy {
     pub(super) fn spec<'a>(
         logical: &LogicalPlan,
         tables: &'a BTreeMap<String, Batch>,
         out_schema: &Schema,
     ) -> Option<(GroupBySpec, &'a Batch)> {
-        let (proj_exprs, agg, scan) = match_plan(logical)?;
-        let table = scan_table(scan, tables)?;
-        let input_schema = table.table_payload().ok()?.schema();
-        let scan_proj = scan.projection.as_deref();
-        let (key_col, key_kind) = resolve_group_key(agg, scan_proj, input_schema)?;
-        if agg.aggr_expr.is_empty() {
-            return None;
+        if let Some(single) = match_single_fast_spec(logical, tables, out_schema) {
+            return Some(single);
         }
-        let aggs = agg
-            .aggr_expr
-            .iter()
-            .map(|e| parse_agg_expr(e, scan_proj, input_schema))
-            .collect::<Option<Vec<_>>>()?;
-        let key_dt = input_schema.field(key_col).data_type();
-        let outputs = resolve_outputs(proj_exprs, agg, key_dt, &aggs, out_schema)?;
-        Some((
-            GroupBySpec {
-                key_col,
-                key_kind,
-                aggs,
-                outputs,
-            },
-            table,
-        ))
+        let (multi_spec, table) = multi::match_multi_spec(logical, tables, out_schema)?;
+        Some((GroupBySpec(GroupBySpecInner::Multi(multi_spec)), table))
     }
 
     pub(super) fn try_new(
@@ -1925,24 +2009,29 @@ impl NativeGroupBy {
         partitions: usize,
         stop: &CancellationToken,
     ) -> Option<Self> {
-        let batches = crate::datafusion_rolling::ordered_keys::slice_batches(input, SLICE_ROWS)?;
-        if has_null_key(&batches, spec.key_col) {
-            return None;
+        match &spec.0 {
+            GroupBySpecInner::SingleFast {
+                key_col,
+                key_kind,
+                aggs,
+                outputs,
+                fallback,
+            } => {
+                if let Some(fast) =
+                    try_run_single_fast(input, *key_col, *key_kind, aggs, outputs, partitions, stop)
+                {
+                    return Some(fast);
+                }
+                let (batches, lanes) =
+                    multi::execute_multi_group_by(fallback, input, partitions, stop)?;
+                Some(Self { batches, lanes })
+            }
+            GroupBySpecInner::Multi(multi_spec) => {
+                let (batches, lanes) =
+                    multi::execute_multi_group_by(multi_spec, input, partitions, stop)?;
+                Some(Self { batches, lanes })
+            }
         }
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        let lanes = if total_rows >= MIN_PARALLEL_ROWS && batches.len() >= 2 && partitions >= 2 {
-            partitions.clamp(1, MAX_LANES).min(batches.len())
-        } else {
-            1
-        };
-        let plan = build_lane_plan(&batches, &spec.aggs);
-        let parts = run_fused_lanes(&batches, spec, &plan, lanes, stop)?;
-        let (columns, num_rows) = finish_fused(spec, &plan, parts)?;
-        Some(Self {
-            columns,
-            num_rows,
-            lanes,
-        })
     }
 
     pub(super) fn parallelism(&self) -> usize {
@@ -1955,16 +2044,23 @@ impl NativeGroupBy {
         metrics: &BaselineMetrics,
     ) -> SendableRecordBatchStream {
         let timer = metrics.elapsed_compute().timer();
-        let res: DataFusionResult<RecordBatch> =
-            RecordBatch::try_new(Arc::clone(&schema), self.columns.to_vec())
+        let mut results: Vec<DataFusionResult<RecordBatch>> =
+            Vec::with_capacity(self.batches.len().max(1));
+        for (cols, rows) in &self.batches {
+            if *rows == 0 && self.batches.len() > 1 {
+                continue;
+            }
+            let res = RecordBatch::try_new(Arc::clone(&schema), cols.to_vec())
                 .map_err(DataFusionError::from);
-        if res.is_ok() {
-            metrics.record_output(self.num_rows);
+            if res.is_ok() {
+                metrics.record_output(*rows);
+            }
+            results.push(res);
+        }
+        if results.is_empty() {
+            results.push(Ok(RecordBatch::new_empty(Arc::clone(&schema))));
         }
         timer.done();
-        Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(std::future::ready(res)),
-        ))
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(results)))
     }
 }

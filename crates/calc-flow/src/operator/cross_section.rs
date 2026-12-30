@@ -619,6 +619,37 @@ impl OperatorMetadata for CrossSectionOperator {
 }
 
 impl CrossSectionOperator {
+    fn try_columnar_batch_records(
+        &self,
+        batches: &[RecordBatch],
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        if !self.supports_columnar_input() {
+            return Ok(None);
+        }
+        let Some(record) = columnar::ordered_record_batch(batches, &self.compiled) else {
+            return Ok(None);
+        };
+        if let Some(partition) = self.single_utf8_partition_column() {
+            return columnar::build_partitioned_batch(
+                record,
+                partition,
+                &self.compiled,
+                self.output_schema(),
+                &self.name,
+            )
+            .map(Some);
+        }
+        columnar::build_records_batch(&record, &self.compiled, self.output_schema(), &self.name)
+            .map(Some)
+    }
+
+    fn batch_records_fallback(&self, table: &TableBatch) -> Result<Vec<RecordBatch>> {
+        let rows = read_rows(table, &self.compiled, &self.name)?;
+        let groups = self.assemble(rows, &self.name)?;
+        build_grouped_record(&groups, &self.compiled, self.output_schema(), &self.name)
+            .map(|r| vec![r])
+    }
+
     fn batch_records(
         &self,
         inputs: &BTreeMap<String, Batch>,
@@ -628,33 +659,10 @@ impl CrossSectionOperator {
         self.input_ports[0].validate(input, &format!("{}.input", self.name))?;
         context.run.check_cancelled()?;
         let table = input.table_payload()?;
-        if self.supports_columnar_input()
-            && let Some(record) = columnar::ordered_record_batch(table.batches(), &self.compiled)
-        {
-            return columnar::build_records_batch(
-                &record,
-                &self.compiled,
-                self.output_schema(),
-                &self.name,
-            );
+        if let Some(records) = self.try_columnar_batch_records(table.batches())? {
+            return Ok(records);
         }
-        if let [partition] = self.compiled.partition_columns.as_slice()
-            && self.supports_flat_input()
-            && table.schema().field(partition.index).data_type() == &DataType::Utf8
-            && let Some(record) = columnar::ordered_record_batch(table.batches(), &self.compiled)
-        {
-            return columnar::build_partitioned_batch(
-                record,
-                partition.index,
-                &self.compiled,
-                self.output_schema(),
-                &self.name,
-            );
-        }
-        let rows = read_rows(table, &self.compiled, &self.name)?;
-        let groups = self.assemble(rows, &self.name)?;
-        build_grouped_record(&groups, &self.compiled, self.output_schema(), &self.name)
-            .map(|r| vec![r])
+        self.batch_records_fallback(table)
     }
 
     #[cfg(test)]
@@ -808,6 +816,84 @@ fn charged_groups(groups: &Groups, node_id: &str) -> Result<StateCharge> {
         })
 }
 
+fn charge_overflow(node_id: &str) -> CalcFlowError {
+    operator_error(node_id, "cross-section state byte charge overflowed")
+}
+
+fn per_row_columnar_charge(schema: &Schema, node_id: &str) -> Result<u64> {
+    let fields = u64::try_from(schema.fields().len()).map_err(|_| charge_overflow(node_id))?;
+    let scalar_size =
+        u64::try_from(size_of::<ScalarValue>()).map_err(|_| charge_overflow(node_id))?;
+    let timezone_bytes = schema
+        .fields()
+        .iter()
+        .filter_map(|field| match field.data_type() {
+            DataType::Timestamp(_, Some(timezone)) => Some(timezone.len()),
+            _ => None,
+        })
+        .try_fold(0_usize, usize::checked_add)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| charge_overflow(node_id))?;
+    let field_bytes = fields
+        .checked_mul(scalar_size)
+        .ok_or_else(|| charge_overflow(node_id))?;
+    256_u64
+        .checked_add(field_bytes)
+        .and_then(|bytes| bytes.checked_add(timezone_bytes))
+        .ok_or_else(|| charge_overflow(node_id))
+}
+
+fn doubled_string_width(array: &StringArray, label: &str, node_id: &str) -> Result<u64> {
+    let width = super::row_cost::variable_offsets(array)
+        .unwrap_or_else(|| panic!("UTF-8 {label} column has offsets"))
+        .total_width();
+    u64::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(2))
+        .ok_or_else(|| charge_overflow(node_id))
+}
+
+fn key_string_columnar_bytes(
+    record: &RecordBatch,
+    compiled: &CompiledCrossSectionSpec,
+    node_id: &str,
+) -> Result<u64> {
+    let entity = record
+        .column(compiled.entity_columns[0].index)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("columnar input has a validated UTF-8 entity column");
+    let mut total = doubled_string_width(entity, "entity", node_id)?;
+    if let [partition] = compiled.partition_columns.as_slice()
+        && let Some(part_arr) = record
+            .column(partition.index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+    {
+        let part_bytes = doubled_string_width(part_arr, "partition", node_id)?;
+        total = total
+            .checked_add(part_bytes)
+            .ok_or_else(|| charge_overflow(node_id))?;
+    }
+    Ok(total)
+}
+
+fn combine_columnar_charge(
+    rows: u64,
+    per_row: u64,
+    payload_bytes: usize,
+    key_string_bytes: u64,
+    node_id: &str,
+) -> Result<StateCharge> {
+    let payload_u64 = u64::try_from(payload_bytes).map_err(|_| charge_overflow(node_id))?;
+    let bytes = rows
+        .checked_mul(per_row)
+        .and_then(|bytes| bytes.checked_add(payload_u64))
+        .and_then(|bytes| bytes.checked_add(key_string_bytes))
+        .ok_or_else(|| charge_overflow(node_id))?;
+    Ok(StateCharge { rows, bytes })
+}
+
 fn bounded_pending_columnar_charge(
     record: &RecordBatch,
     compiled: &CompiledCrossSectionSpec,
@@ -820,49 +906,11 @@ fn bounded_pending_columnar_charge(
     let Some(payload_bytes) = super::row_cost::RowCosts::try_total(record)? else {
         return Ok(None);
     };
-    let entity = record
-        .column(compiled.entity_columns[0].index)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("columnar input has a validated UTF-8 entity column");
     let rows = u64::try_from(record.num_rows())
         .map_err(|_| operator_error(node_id, "cross-section state row charge overflowed"))?;
-    let fields = u64::try_from(schema.fields().len())
-        .map_err(|_| operator_error(node_id, "cross-section state byte charge overflowed"))?;
-    let scalar_size = u64::try_from(size_of::<ScalarValue>())
-        .map_err(|_| operator_error(node_id, "cross-section state byte charge overflowed"))?;
-    let timezone_bytes = schema
-        .fields()
-        .iter()
-        .filter_map(|field| match field.data_type() {
-            DataType::Timestamp(_, Some(timezone)) => Some(timezone.len()),
-            _ => None,
-        })
-        .try_fold(0_usize, usize::checked_add)
-        .ok_or_else(|| operator_error(node_id, "cross-section state byte charge overflowed"))?;
-    let per_row =
-        256_u64
-            .checked_add(fields.checked_mul(scalar_size).ok_or_else(|| {
-                operator_error(node_id, "cross-section state byte charge overflowed")
-            })?)
-            .and_then(|bytes| bytes.checked_add(u64::try_from(timezone_bytes).ok()?))
-            .ok_or_else(|| operator_error(node_id, "cross-section state byte charge overflowed"))?;
-    let bytes = rows
-        .checked_mul(per_row)
-        .and_then(|bytes| bytes.checked_add(u64::try_from(payload_bytes).ok()?))
-        .and_then(|bytes| {
-            bytes.checked_add(
-                u64::try_from(
-                    super::row_cost::variable_offsets(entity)
-                        .expect("UTF-8 entity column has offsets")
-                        .total_width(),
-                )
-                .ok()?
-                .checked_mul(2)?,
-            )
-        })
-        .ok_or_else(|| operator_error(node_id, "cross-section state byte charge overflowed"))?;
-    Ok(Some(StateCharge { rows, bytes }))
+    let per_row = per_row_columnar_charge(schema, node_id)?;
+    let key_string_bytes = key_string_columnar_bytes(record, compiled, node_id)?;
+    combine_columnar_charge(rows, per_row, payload_bytes, key_string_bytes, node_id).map(Some)
 }
 
 /// Bounded inline manifest contribution of one cross-section checkpoint
@@ -930,31 +978,58 @@ impl CrossSectionOperator {
         Ok((accepted, metrics, next_metrics))
     }
 
+    fn pending_columnar_charge(
+        &self,
+        incoming: &RecordBatch,
+        operator_id: &str,
+    ) -> Result<Option<StateCharge>> {
+        if columnar::last_time(incoming, &self.compiled)
+            .checked_add_unsigned(self.spec.allowed_lateness_micros)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        bounded_pending_columnar_charge(incoming, &self.compiled, operator_id)
+    }
+
+    async fn prepare_columnar_incoming(
+        &self,
+        batch: &Batch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Option<(RecordBatch, StateCharge)>> {
+        let effective_watermark = context
+            .input_watermark()
+            .and_then(|wm| self.effective_columnar_watermark(wm));
+        let Some(incoming) = columnar::ordered_record_async(
+            batch.table_payload()?.batches(),
+            &self.compiled,
+            effective_watermark,
+            context,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(incoming_charge) =
+            self.pending_columnar_charge(&incoming, context.operator_id())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((incoming, incoming_charge)))
+    }
+
     async fn try_buffer_columnar(
         &mut self,
         ingress: &str,
         batch: &Batch,
         context: &StreamOperatorContext<'_>,
     ) -> Result<bool> {
-        if !self.supports_columnar_input()
-            || self.spec.allowed_lateness_micros != 0
-            || !self.state.groups.is_empty()
-        {
+        if !self.supports_columnar_input() || !self.state.groups.is_empty() {
             return Ok(false);
         }
         self.validate_stream_data(ingress, batch, context)?;
-        let Some(incoming) = columnar::ordered_record_async(
-            batch.table_payload()?.batches(),
-            &self.compiled,
-            context.input_watermark(),
-            context,
-        )
-        .await?
-        else {
-            return Ok(false);
-        };
-        let Some(incoming_charge) =
-            bounded_pending_columnar_charge(&incoming, &self.compiled, context.operator_id())?
+        let Some((incoming, incoming_charge)) =
+            self.prepare_columnar_incoming(batch, context).await?
         else {
             return Ok(false);
         };
@@ -1109,8 +1184,24 @@ impl CrossSectionOperator {
             .then_some(total))
     }
 
+    fn single_utf8_partition_column(&self) -> Option<usize> {
+        let [partition] = self.compiled.partition_columns.as_slice() else {
+            return None;
+        };
+        let schema = self.input_ports[0].schema()?;
+        (schema.field(partition.index).data_type() == &DataType::Utf8).then_some(partition.index)
+    }
+
+    fn effective_columnar_watermark(&self, watermark: EventTime) -> Option<EventTime> {
+        watermark
+            .as_micros()
+            .checked_sub_unsigned(self.spec.allowed_lateness_micros)
+            .map(EventTime::from_micros)
+    }
+
     fn supports_columnar_input(&self) -> bool {
-        self.spec.partition_by.is_empty() && self.supports_flat_input()
+        (self.spec.partition_by.is_empty() || self.single_utf8_partition_column().is_some())
+            && self.supports_flat_input()
     }
 
     fn supports_flat_input(&self) -> bool {
@@ -1133,13 +1224,15 @@ impl CrossSectionOperator {
                 == &DataType::UInt64
             && columnar::supports_payload(schema)
             && self.compiled.outputs.iter().all(|output| {
-                schema.field(output.input_index).data_type() == &DataType::Float64
-                    && output.independent_index.is_none_or(|index| {
-                        matches!(
-                            schema.field(index).data_type(),
-                            DataType::Float64 | DataType::UInt64
-                        )
-                    })
+                matches!(
+                    schema.field(output.input_index).data_type(),
+                    DataType::Float64 | DataType::Float32 | DataType::Int64
+                ) && output.independent_index.is_none_or(|index| {
+                    matches!(
+                        schema.field(index).data_type(),
+                        DataType::Float64 | DataType::Float32 | DataType::Int64 | DataType::UInt64
+                    )
+                })
             })
     }
 
@@ -1730,11 +1823,14 @@ impl CrossSectionOperator {
         watermark: EventTime,
         node_id: &str,
     ) -> Result<(Vec<RecordBatch>, usize, Option<PendingColumnarChunk>)> {
+        let Some(effective_watermark) = self.effective_columnar_watermark(watermark) else {
+            return Ok((Vec::new(), 0, None));
+        };
         let mut to_emit = Vec::new();
         let mut full_closed = 0_usize;
         let mut partial_tail = None;
         for chunk in &self.state.pending_columnar {
-            let closed = columnar::closed_rows(&chunk.record, &self.compiled, watermark);
+            let closed = columnar::closed_rows(&chunk.record, &self.compiled, effective_watermark);
             if closed == 0 {
                 break;
             }
@@ -1811,9 +1907,19 @@ impl CrossSectionOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        let records =
+        let records = if let Some(partition) = self.single_utf8_partition_column() {
+            columnar::build_partitioned_records_async(
+                input,
+                partition,
+                &self.compiled,
+                self.output_schema(),
+                context,
+            )
+            .await?
+        } else {
             columnar::build_records_async(input, &self.compiled, self.output_schema(), context)
-                .await?;
+                .await?
+        };
         if records.len() == 1 {
             let record = records.into_iter().next().expect("single record");
             return self.emit_record(record, context, output).await;
@@ -4289,13 +4395,14 @@ mod tests {
         let job = mean_job();
         let context = StreamOperatorContext::new(&job, "features", None);
         let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let record = mean_input_record();
+        let unordered = Batch::table(
+            vec![record.slice(2, 2), record.slice(0, 2)],
+            BatchMetadata::default(),
+        )
+        .unwrap();
         operator
-            .process_data(
-                "input",
-                mean_batch(mean_input_record()),
-                &context,
-                &mut output,
-            )
+            .process_data("input", unordered, &context, &mut output)
             .await
             .unwrap();
         assert_eq!(operator.state.groups.len(), 2);
@@ -4324,13 +4431,14 @@ mod tests {
         let job = mean_job();
         let context = StreamOperatorContext::new(&job, "features", None);
         let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let record = mean_input_record();
+        let unordered = Batch::table(
+            vec![record.slice(2, 2), record.slice(0, 2)],
+            BatchMetadata::default(),
+        )
+        .unwrap();
         operator
-            .process_data(
-                "input",
-                mean_batch(mean_input_record()),
-                &context,
-                &mut output,
-            )
+            .process_data("input", unordered, &context, &mut output)
             .await
             .unwrap();
 
@@ -5889,5 +5997,85 @@ mod tests {
             compile_error("test"),
             CalcFlowError::Compile { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn p9_s32_cross_section_columnar_admits_partition_by_float32_int64_and_lateness() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("industry", DataType::Utf8, false),
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("f32_val", DataType::Float32, false),
+            Field::new("i64_val", DataType::Int64, false),
+        ]));
+        let mut spec = valid_spec();
+        spec.partition_by = vec!["industry".into()];
+        spec.allowed_lateness_micros = 500;
+        spec.outputs = vec![
+            CrossSectionOutputSpec::Mean {
+                primitive_version: 1,
+                input: "f32_val".into(),
+                output: "m32".into(),
+                min_samples: 1,
+            },
+            CrossSectionOutputSpec::Mean {
+                primitive_version: 1,
+                input: "i64_val".into(),
+                output: "m64".into(),
+                min_samples: 1,
+            },
+        ];
+        let mut op = CrossSectionOperator::new("cs_wide", Arc::clone(&schema), spec).unwrap();
+        assert!(
+            op.supports_columnar_input(),
+            "columnar cross-section must admit single-Utf8 partition_by, Float32/Int64 values, and allowed_lateness > 0"
+        );
+        let rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1000, 1000, 1000, 1000, 2000, 2000])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(vec!["A", "B", "C", "D", "A", "B"])),
+                Arc::new(StringArray::from(vec!["T", "F", "T", "F", "T", "F"])),
+                Arc::new(UInt64Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(datafusion::arrow::array::Float32Array::from(vec![
+                    10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
+                ])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    100, 200, 300, 400, 500, 600,
+                ])),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::table(vec![rec], BatchMetadata::default()).unwrap();
+        let job = mean_job();
+        let ctx = StreamOperatorContext::new(&job, "cs_wide", None);
+        let mut collector = crate::EdgeCollector::new(op.output_ports().to_vec());
+        op.process_data("input", batch, &ctx, &mut collector)
+            .await
+            .unwrap();
+        assert!(
+            !op.state.pending_columnar.is_empty(),
+            "ordered partitioned/lateness batch must stay in pending_columnar"
+        );
+        // Watermark at 1400 (< 1000 + 500) must NOT close t=1000 yet.
+        op.on_watermark(EventTime::from_micros(1400), &ctx, &mut collector)
+            .await
+            .unwrap();
+        assert!(collector.drain("output").is_empty());
+        // Watermark at 1500 (>= 1000 + 500) closes t=1000, leaving t=2000 open.
+        op.on_watermark(EventTime::from_micros(1500), &ctx, &mut collector)
+            .await
+            .unwrap();
+        let emitted = collector.drain("output");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].as_data().unwrap().num_rows(), 4);
     }
 }
