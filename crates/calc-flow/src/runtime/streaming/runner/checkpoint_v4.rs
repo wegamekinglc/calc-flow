@@ -506,7 +506,9 @@ impl PageRestoreLayout {
             Self::CompactSql(false) => Err(CalcFlowError::CheckpointMismatch {
                 message: format!("SQL operator {operator_id:?} has no compact page layout"),
             }),
-            Self::Standard => load_native_parallel(store, manifest, operator_id, max_workers),
+            Self::Standard => {
+                load_native_parallel(store, manifest, operator_id, budget, max_workers)
+            }
         }
     }
 }
@@ -530,9 +532,13 @@ fn restore_operator_snapshot(
         OperatorV4::Table { .. } => {
             layout.load_parallel(store, manifest, operator_id, budget, inner_workers)
         }
-        OperatorV4::Opaque { .. } => {
-            V4OpaqueAdapter::restore_parallel(store, manifest, operator_id, inner_workers)
-        }
+        OperatorV4::Opaque { .. } => V4OpaqueAdapter::restore_parallel_budgeted(
+            store,
+            manifest,
+            operator_id,
+            budget,
+            inner_workers,
+        ),
     }?;
     Ok((operator_id.to_owned(), snapshot))
 }
@@ -557,6 +563,34 @@ pub(super) fn take_snapshot_manifest_handoff(source: usize) -> Option<usize> {
         .lock()
         .unwrap()
         .remove(&source)
+}
+
+pub(super) async fn load_operator_snapshot(
+    checkpoint: &OpenedCheckpointRuntime,
+    manifest: &Arc<V4Manifest>,
+    node: &RuntimeStreamNode,
+) -> Result<OperatorStateSnapshot> {
+    let root = store_root(checkpoint);
+    let manifest = Arc::clone(manifest);
+    let operator_id = node.operator_id.as_str().to_owned();
+    let layout = PageRestoreLayout::prepare(&node.operator);
+    let budget = V4InflightBudget::new(checkpoint.config.checkpoint_inflight_max_bytes);
+    tokio::task::spawn_blocking(move || {
+        let store = V4Store::new(root);
+        let (_, snapshot) = restore_operator_snapshot(
+            &store,
+            &manifest,
+            &operator_id,
+            layout,
+            &budget,
+            MAX_WORKERS,
+        )?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| CalcFlowError::Internal {
+        message: format!("checkpoint-v4 restore worker failed: {error}"),
+    })?
 }
 
 pub(super) async fn load_snapshots<'a>(
@@ -1508,8 +1542,8 @@ mod tests {
             &OpaqueHandleMap::new(),
         )
         .await;
-        // Four shared state parents and three per owner, plus two for the manifest.
-        assert_eq!(store1.stats().directory_creation_syncs, 4 + 3 * 3 + 2);
+        // Flat owner-scoped layout syncs only the four shared state parents plus two for the manifest (O(1)).
+        assert_eq!(store1.stats().directory_creation_syncs, 4 + 2);
         assert_eq!(store1.stats().opaque_blocks, 3);
 
         let seeded = seed_previous_opaque(Some(&m1));
@@ -1528,7 +1562,7 @@ mod tests {
                 .await;
         assert_eq!(store2.stats().carried_objects, 2);
         assert_eq!(store2.stats().opaque_blocks, 1);
-        assert_eq!(store2.stats().directory_creation_syncs, 4 + 3 + 2);
+        assert_eq!(store2.stats().directory_creation_syncs, 4 + 2);
 
         let removed = super::super::checkpoint_v4_retention::retain_root(&manifest_root, 1)
             .await
@@ -1609,7 +1643,9 @@ mod tests {
         };
         manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
 
-        let restored = load_native_parallel(&store, &manifest, "join", 4).unwrap();
+        let restored =
+            load_native_parallel(&store, &manifest, "join", &V4InflightBudget::default(), 4)
+                .unwrap();
         let seg = &restored.segments["control"];
         let body_digest = hex::encode(Sha256::digest(seg.bytes()));
         assert_eq!(seg.sha256(), body_digest);

@@ -76,11 +76,38 @@ impl CallerDrivenOperator {
         self.inputs.operator.checkpoint(epoch)
     }
 
+    pub(in crate::runtime::streaming) fn paged_checkpoint_window(&self) -> Option<usize> {
+        match &self.inputs.operator {
+            crate::pipeline::CompiledStreamOperator::Rolling(rolling) => {
+                rolling.paged_checkpoint_window()
+            }
+            crate::pipeline::CompiledStreamOperator::SyncRolling(node) => {
+                node.operator().paged_checkpoint_window()
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::runtime::streaming) fn restore(
         &mut self,
         snapshot: &crate::OperatorStateSnapshot,
     ) -> Result<()> {
         self.inputs.operator.restore(snapshot)
+    }
+
+    pub(in crate::runtime::streaming) fn restore_rolling_pages(
+        &mut self,
+        snapshot: &crate::OperatorStateSnapshot,
+    ) -> Result<()> {
+        match &mut self.inputs.operator {
+            crate::pipeline::CompiledStreamOperator::Rolling(rolling) => {
+                rolling.restore_paged(snapshot)
+            }
+            crate::pipeline::CompiledStreamOperator::SyncRolling(node) => {
+                node.operator_mut().restore_paged(snapshot)
+            }
+            _ => self.inputs.operator.restore(snapshot),
+        }
     }
 
     pub(in crate::runtime::streaming) fn is_sync(&self) -> bool {

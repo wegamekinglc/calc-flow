@@ -1,10 +1,10 @@
 //! Opaque v4 adapters for operators whose state-table migration is pending.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
-use super::{OpaqueObject, OperatorV4, Result, V4Handle, V4Store, mismatch};
+use super::{OpaqueObject, OperatorV4, Result, V4Handle, V4InflightBudget, V4Store, mismatch};
 use crate::{JsonMap, OperatorStateSnapshot, StateSegment};
 
 #[derive(Debug)]
@@ -164,10 +164,22 @@ impl V4OpaqueAdapter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_parallel(
         store: &V4Store,
         manifest: &super::V4Manifest,
         owner: &str,
+        max_workers: usize,
+    ) -> Result<OperatorStateSnapshot> {
+        let budget = V4InflightBudget::default();
+        Self::restore_parallel_budgeted(store, manifest, owner, &budget, max_workers)
+    }
+
+    pub(crate) fn restore_parallel_budgeted(
+        store: &V4Store,
+        manifest: &super::V4Manifest,
+        owner: &str,
+        budget: &V4InflightBudget,
         max_workers: usize,
     ) -> Result<OperatorStateSnapshot> {
         let Some(OperatorV4::Opaque {
@@ -181,11 +193,18 @@ impl V4OpaqueAdapter {
                 "opaque operator is absent from the manifest".into(),
             ));
         };
+        let total_bytes = blocks.iter().try_fold(0_u64, |acc, handle| {
+            acc.checked_add(handle.byte_len)
+                .ok_or_else(|| mismatch("opaque block byte length overflowed".into()))
+        })?;
+        let reservation: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(budget.reserve(total_bytes)?);
         let loaded = super::store::run_parallel_map(blocks, max_workers, |handle| {
             let bytes = store.read_opaque_owned(handle)?;
             Ok((
                 handle.object_id.clone(),
-                StateSegment::from_validated(bytes, handle.sha256.clone()),
+                StateSegment::from_validated(bytes, handle.sha256.clone())
+                    .with_owner(Arc::clone(&reservation)),
             ))
         })?;
         verify_opaque_fingerprint(inline_metadata, state_fingerprint)?;

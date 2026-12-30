@@ -1,6 +1,9 @@
 //! Synchronous durable session checkpoints.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use super::{
     BTreeMap, Duration, EventTime, GeneratedWatermarkState, Lifecycle, Result, SessionInput,
@@ -11,33 +14,49 @@ use crate::runtime::streaming::progress::prepare::{ArrowTimestampUnit, ResolvedE
 use crate::{
     Epoch, SourceWatermarkManifestState,
     state::{
-        StateTable,
+        load_rolling_pages_parallel,
         v4::{
-            V4Store,
-            coordinator::V4Coordinator,
+            EncodedObject, OpaqueObject, OperatorV4, V4Handle, V4InflightBudget, V4Store,
+            encode_opaque,
             manifest::{
                 JobKind, SessionOrderedMaximumV4, SessionTimestampUnitV4, SessionWatermarkV4,
                 SourceV4, V4Manifest, manifest_fingerprint,
             },
+            native::load_native_parallel,
             opaque::V4OpaqueAdapter,
+            store::{MAX_WORKERS, run_parallel_map},
         },
     },
 };
 
-pub(super) struct SessionCheckpoints {
-    opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
-    coordinator: V4Coordinator,
-    runtime: Option<tokio::runtime::Runtime>,
-    retained_epochs: usize,
-    retained_manifests: usize,
-}
+type OpaqueContentKey = (String, u64, String);
+type OpaqueHandleMap = BTreeMap<OpaqueContentKey, V4Handle>;
 
-impl Drop for SessionCheckpoints {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            release_session_runtime(runtime);
+fn seed_previous_opaque(manifest: Option<&V4Manifest>) -> OpaqueHandleMap {
+    let mut previous = OpaqueHandleMap::new();
+    let Some(manifest) = manifest else {
+        return previous;
+    };
+    for (owner, operator) in &manifest.operators {
+        if let OperatorV4::Opaque { blocks, .. } = operator {
+            for handle in blocks {
+                previous.insert(
+                    (owner.clone(), handle.byte_len, handle.sha256.clone()),
+                    handle.clone(),
+                );
+            }
         }
     }
+    previous
+}
+
+pub(super) struct SessionCheckpoints {
+    opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
+    store: V4Store,
+    last_completed: u64,
+    previous_opaque: OpaqueHandleMap,
+    retained_epochs: usize,
+    retained_manifests: usize,
 }
 
 impl SessionCheckpoints {
@@ -47,28 +66,17 @@ impl SessionCheckpoints {
         previous_manifest: Option<&V4Manifest>,
         retained_epochs: usize,
     ) -> Result<Self> {
-        let runtime = session_runtime()?;
-        let retained = session_block_on(
-            &runtime,
-            crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
-                opened.manifest_root(),
-                retained_epochs,
-            ),
-        );
-        if let Err(error) = retained {
-            release_session_runtime(runtime);
-            return Err(error);
-        }
+        crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root_sync(
+            opened.manifest_root(),
+            retained_epochs,
+        )?;
         let retained_manifests = Self::count_manifests(&opened);
         let store = V4Store::new(opened.manifest_root().join("lineage"));
         Ok(Self {
             opened,
-            coordinator: V4Coordinator::with_completed_manifest(
-                store,
-                last_completed,
-                previous_manifest,
-            ),
-            runtime: Some(runtime),
+            store,
+            last_completed,
+            previous_opaque: seed_previous_opaque(previous_manifest),
             retained_epochs,
             retained_manifests,
         })
@@ -172,86 +180,162 @@ impl SessionCheckpoints {
     }
 
     fn capture(&mut self, session: &mut StreamSession) -> Result<Epoch> {
-        let epoch = self.coordinator.last_completed().unwrap_or(0) + 1;
+        let epoch_num = self.last_completed + 1;
+        let epoch =
+            Epoch::new(epoch_num).ok_or_else(|| session_error("checkpoint epoch is zero"))?;
         let manifest_root = self.opened.manifest_root().to_owned();
         let retained_epochs = self.retained_epochs;
         let result = {
             let SessionCheckpoints {
-                coordinator,
-                runtime,
+                store,
+                previous_opaque,
                 retained_manifests,
                 ..
             } = self;
-            let runtime = runtime
-                .as_ref()
-                .expect("session checkpoint runtime is present until drop");
-            session_block_on(
-                runtime,
-                Self::capture_async(
-                    coordinator,
-                    session,
-                    epoch,
-                    &manifest_root,
-                    retained_epochs,
-                    retained_manifests,
-                ),
+            Self::capture_sync(
+                store,
+                previous_opaque,
+                session,
+                epoch,
+                &manifest_root,
+                retained_epochs,
+                retained_manifests,
             )
         };
-        if result.is_err() && self.coordinator.active_epoch().is_some() {
-            session.lifecycle = Lifecycle::Failed;
-            self.coordinator.stop();
+        match result {
+            Ok(completed) => {
+                self.last_completed = epoch_num;
+                Ok(completed)
+            }
+            Err(error) => {
+                session.lifecycle = Lifecycle::Failed;
+                Err(error)
+            }
         }
-        result
     }
 
-    async fn capture_async(
-        coordinator: &mut V4Coordinator,
+    fn stage_opaque_operators(
+        store: &mut V4Store,
+        previous_opaque: &OpaqueHandleMap,
+        opaque_adapters: Vec<V4OpaqueAdapter>,
+        epoch_num: u64,
+        batch: &mut Vec<EncodedObject>,
+        manifest: &mut V4Manifest,
+    ) -> Result<(OpaqueHandleMap, u64)> {
+        let mut next_opaque = OpaqueHandleMap::new();
+        let mut used_paths = BTreeSet::new();
+        let mut carried_opaque = 0_usize;
+        let mut new_opaque_blocks: Vec<OpaqueObject> = Vec::new();
+        let mut opaque_meta = Vec::with_capacity(opaque_adapters.len());
+        for adapter in opaque_adapters {
+            let (owner, inline_metadata, state_fingerprint, blocks) = adapter.into_parts();
+            let mut carried = Vec::new();
+            for block in blocks {
+                let key = (
+                    block.owner.clone(),
+                    block.bytes.len() as u64,
+                    block.sha256.clone(),
+                );
+                if let Some(prev) = previous_opaque.get(&key)
+                    && prev.epoch <= epoch_num
+                    && store.object_exists(prev)
+                    && used_paths.insert(prev.relative_path.clone())
+                {
+                    carried_opaque += 1;
+                    carried.push(V4Handle {
+                        owner: prev.owner.clone(),
+                        epoch: prev.epoch,
+                        object_id: block.object_id,
+                        relative_path: prev.relative_path.clone(),
+                        byte_len: prev.byte_len,
+                        sha256: prev.sha256.clone(),
+                    });
+                } else {
+                    new_opaque_blocks.push(block);
+                }
+            }
+            opaque_meta.push((owner, inline_metadata, state_fingerprint, carried));
+        }
+        store.record_carried(carried_opaque);
+        let encoded_opaque = if new_opaque_blocks.is_empty() {
+            Vec::new()
+        } else {
+            let root = store.root();
+            run_parallel_map(&new_opaque_blocks, MAX_WORKERS, |block| {
+                encode_opaque(block, root, epoch_num)
+            })?
+        };
+        let opaque_count = encoded_opaque.len() as u64;
+        let mut by_owner: BTreeMap<String, Vec<V4Handle>> = BTreeMap::new();
+        for encoded in encoded_opaque {
+            by_owner
+                .entry(encoded.handle.owner.clone())
+                .or_default()
+                .push(encoded.handle.clone());
+            batch.push(encoded);
+        }
+        for (owner, inline_metadata, state_fingerprint, mut handles) in opaque_meta {
+            if let Some(added) = by_owner.remove(&owner) {
+                handles.extend(added);
+            }
+            for handle in &handles {
+                next_opaque.insert(
+                    (owner.clone(), handle.byte_len, handle.sha256.clone()),
+                    handle.clone(),
+                );
+            }
+            manifest.operators.insert(
+                owner,
+                V4OpaqueAdapter::build_operator(handles, state_fingerprint, inline_metadata),
+            );
+        }
+        Ok((next_opaque, opaque_count))
+    }
+
+    fn capture_sync(
+        store: &mut V4Store,
+        previous_opaque: &mut OpaqueHandleMap,
         session: &mut StreamSession,
-        epoch: u64,
+        epoch: Epoch,
         manifest_root: &Path,
         retained_epochs: usize,
         retained_manifests: &mut usize,
     ) -> Result<Epoch> {
-        let mut table = StateTable::with_checkpointing(true);
-        let manifest = session.manifest_for_checkpoint(epoch)?;
-        coordinator.begin(
-            &mut table,
-            epoch,
-            session.lifecycle == Lifecycle::Finished,
-            manifest,
-        )?;
+        let epoch_num = epoch.as_u64();
+        let mut manifest = session.manifest_for_checkpoint(epoch_num)?;
+        let mut opaque_adapters = Vec::with_capacity(session.nodes.len());
         for node in &mut session.nodes {
-            let snapshot =
-                node.checkpoint(Epoch::new(epoch).expect("checkpoint epoch is nonzero"))?;
-            coordinator.begin_with_opaque(
-                V4OpaqueAdapter::from_snapshot(node.node_id(), &snapshot),
-                epoch,
-            )?;
+            let snapshot = node.checkpoint(epoch)?;
+            opaque_adapters.push(V4OpaqueAdapter::from_snapshot(node.node_id(), &snapshot));
         }
-        if session.lifecycle != Lifecycle::Finished {
-            coordinator.forward_barrier(epoch)?;
-        }
-        coordinator.persist(epoch).await?;
-        coordinator.precommit_sink(epoch)?;
-        coordinator.publish_manifest(epoch)?;
-        coordinator.commit_sink(epoch)?;
-        Self::retain_after_publish(manifest_root, retained_epochs, retained_manifests).await?;
-        coordinator.acknowledge_source(&mut table, epoch)?;
-        Epoch::new(epoch).ok_or_else(|| session_error("checkpoint epoch is zero"))
+        let mut batch = Vec::new();
+        let (next_opaque, opaque_count) = Self::stage_opaque_operators(
+            store,
+            previous_opaque,
+            opaque_adapters,
+            epoch_num,
+            &mut batch,
+            &mut manifest,
+        )?;
+        store.persist_epoch_batch_sync(batch, 0, opaque_count)?;
+        manifest.manifest_fingerprint = manifest_fingerprint(&manifest)?;
+        store.publish_manifest(&manifest)?;
+        *previous_opaque = next_opaque;
+        Self::retain_after_publish(manifest_root, retained_epochs, retained_manifests)?;
+        Ok(epoch)
     }
 
-    async fn retain_after_publish(
+    fn retain_after_publish(
         manifest_root: &Path,
         retained_epochs: usize,
         retained_manifests: &mut usize,
     ) -> Result<()> {
         *retained_manifests += 1;
         if *retained_manifests > retained_epochs {
-            crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
+            crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root_sync(
                 manifest_root,
                 retained_epochs,
-            )
-            .await?;
+            )?;
             *retained_manifests = retained_epochs;
         }
         Ok(())
@@ -259,14 +343,88 @@ impl SessionCheckpoints {
 }
 
 impl StreamSession {
-    fn open_storage(
-        &self,
-        checkpoints: crate::ManagedCheckpointRuntime,
-    ) -> Result<crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime> {
-        let runtime = session_runtime()?;
-        let opened = session_block_on(&runtime, checkpoints.open(self.job.cancellation()));
-        release_session_runtime(runtime);
-        opened
+    fn attach_checkpoints(
+        &mut self,
+        needs_async: bool,
+        runtime: tokio::runtime::Runtime,
+        opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
+        last_completed: u64,
+        previous_manifest: Option<&V4Manifest>,
+        retained_epochs: usize,
+    ) -> Result<()> {
+        if needs_async {
+            self.runtime = Some(runtime);
+        } else {
+            release_session_runtime(runtime);
+        }
+        self.checkpoints = Some(SessionCheckpoints::new(
+            opened,
+            last_completed,
+            previous_manifest,
+            retained_epochs,
+        )?);
+        Ok(())
+    }
+
+    fn restore_nodes_parallel(
+        &mut self,
+        manifest_root: &Path,
+        manifest: &V4Manifest,
+        inflight_max_bytes: u64,
+    ) -> Result<()> {
+        let store = V4Store::new(manifest_root.join("lineage"));
+        let budget = V4InflightBudget::new(inflight_max_bytes);
+        let specs: Vec<(String, Option<usize>)> = self
+            .nodes
+            .iter()
+            .map(|node| (node.node_id().to_owned(), node.paged_checkpoint_window()))
+            .collect();
+        let (outer_workers, inner_workers) = if specs.len() > 1 {
+            (MAX_WORKERS, 1)
+        } else {
+            (1, MAX_WORKERS)
+        };
+        let loaded = run_parallel_map(&specs, outer_workers, |(node_id, rolling_window)| {
+            let operator = manifest.operators.get(node_id).ok_or_else(|| {
+                session_error(&format!(
+                    "checkpoint manifest lacks state for operator {node_id:?}"
+                ))
+            })?;
+            match operator {
+                OperatorV4::Opaque { .. } => V4OpaqueAdapter::restore_parallel_budgeted(
+                    &store,
+                    manifest,
+                    node_id,
+                    &budget,
+                    inner_workers,
+                )
+                .map(|snapshot| (false, snapshot)),
+                OperatorV4::Table { .. } => {
+                    if let Some(window) = *rolling_window {
+                        load_rolling_pages_parallel(
+                            &store,
+                            manifest,
+                            node_id,
+                            window,
+                            &budget,
+                            inner_workers,
+                        )
+                        .map(|snapshot| (true, snapshot))
+                    } else {
+                        load_native_parallel(&store, manifest, node_id, &budget, inner_workers)
+                            .map(|snapshot| (false, snapshot))
+                    }
+                }
+            }
+        })?;
+        for (node, (is_rolling_paged, snapshot)) in self.nodes.iter_mut().zip(loaded) {
+            if is_rolling_paged {
+                node.restore_rolling_pages(&snapshot)?;
+            } else {
+                node.restore(&snapshot)?;
+            }
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -285,11 +443,34 @@ impl StreamSession {
                 "checkpoint storage requires checkpointing=true",
             ));
         }
-        let mut session = Self::new_with_checkpointing(plan, config, watermarks, true)?;
-        let opened = Self::open_storage(&session, checkpoints)?;
-        SessionCheckpoints::ensure_fresh(&opened)?;
-        let checkpoints = SessionCheckpoints::new(opened, 0, None, config.retained_epochs)?;
-        session.checkpoints = Some(checkpoints);
+        let runtime = session_runtime()?;
+        let (mut session, needs_async) =
+            match Self::new_with_runtime(plan, config, watermarks, true, &runtime) {
+                Ok(built) => built,
+                Err(error) => {
+                    release_session_runtime(runtime);
+                    return Err(error);
+                }
+            };
+        let opened = match session_block_on(&runtime, checkpoints.open(session.job.cancellation()))
+            .and_then(|opened| {
+                SessionCheckpoints::ensure_fresh(&opened)?;
+                Ok(opened)
+            }) {
+            Ok(opened) => opened,
+            Err(error) => {
+                release_session_runtime(runtime);
+                return Err(error);
+            }
+        };
+        session.attach_checkpoints(
+            needs_async,
+            runtime,
+            opened,
+            0,
+            None,
+            config.retained_epochs,
+        )?;
         Ok(session)
     }
 
@@ -309,37 +490,68 @@ impl StreamSession {
                 "checkpoint storage requires checkpointing=true",
             ));
         }
-        let mut session = Self::new_with_checkpointing(plan, config, watermarks, true)?;
-        let opened = Self::open_storage(&session, checkpoints)?;
-        let (manifest, _) = SessionCheckpoints::latest_manifest(&opened)?;
+        let runtime = session_runtime()?;
+        let (mut session, needs_async) =
+            match Self::new_with_runtime(plan, config, watermarks, true, &runtime) {
+                Ok(built) => built,
+                Err(error) => {
+                    release_session_runtime(runtime);
+                    return Err(error);
+                }
+            };
+        let opened = match session_block_on(&runtime, checkpoints.open(session.job.cancellation()))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                release_session_runtime(runtime);
+                return Err(error);
+            }
+        };
+        let (manifest, _) = match SessionCheckpoints::latest_manifest(&opened) {
+            Ok(found) => found,
+            Err(error) => {
+                release_session_runtime(runtime);
+                return Err(error);
+            }
+        };
         if manifest.recovery_fingerprint != session.job.fingerprint() {
+            release_session_runtime(runtime);
             return Err(session_error(
                 "checkpoint recovery fingerprint differs from the plan",
             ));
         }
-        let source = manifest
-            .sources
-            .get(session.input.binding_id.as_ref())
-            .ok_or_else(|| {
-                session_error("checkpoint manifest does not contain the session input")
-            })?;
-        session.restore_input(source)?;
-        for node in &mut session.nodes {
-            let mut store = V4Store::new(opened.manifest_root().join("lineage"));
-            let snapshot = V4OpaqueAdapter::restore(&mut store, &manifest, node.node_id())?;
-            node.restore(&snapshot)?;
+        let restore_result = (|| -> Result<()> {
+            let source = manifest
+                .sources
+                .get(session.input.binding_id.as_ref())
+                .ok_or_else(|| {
+                    session_error("checkpoint manifest does not contain the session input")
+                })?;
+            session.restore_input(source)?;
+            session.restore_nodes_parallel(
+                opened.manifest_root(),
+                &manifest,
+                config.checkpoint_inflight_max_bytes,
+            )?;
+            session.lifecycle = if source.ended {
+                Lifecycle::Finished
+            } else {
+                Lifecycle::Open
+            };
+            Ok(())
+        })();
+        if let Err(error) = restore_result {
+            release_session_runtime(runtime);
+            return Err(error);
         }
-        session.lifecycle = if source.ended {
-            Lifecycle::Finished
-        } else {
-            Lifecycle::Open
-        };
-        session.checkpoints = Some(SessionCheckpoints::new(
+        session.attach_checkpoints(
+            needs_async,
+            runtime,
             opened,
             manifest.epoch,
             Some(&manifest),
             config.retained_epochs,
-        )?);
+        )?;
         Ok(session)
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::super::{
     PendingEncodingKind, StateOperationRow, WindowEncodingWork, decode_state_segments,
-    snapshot_segments,
+    new_accumulator_row, snapshot_segments,
 };
 use super::{
     LANES, ManagedMorsel, MorselCost, MorselLease, OperatorStateSnapshot, Result, StreamOperator,
@@ -20,6 +20,46 @@ impl WindowKeySharding {
         self.serial.observe_context(context)?;
         self.serial.install_context_identity(context);
         if let WindowShardMode::Sharded(lanes) = &self.mode {
+            let has_marks = !self.serial.state.checkpoint_marks.is_empty();
+            if !has_marks && self.serial.state.replace_retained_on_checkpoint {
+                return Ok(());
+            }
+            let has_existing_base = !self.serial.state.retained_inventory.segments().is_empty()
+                || !self.serial.state.prepared_segments.is_empty();
+            let needs_base = !has_existing_base || self.serial.compaction_due(has_marks)?;
+            if !needs_base {
+                if !has_marks {
+                    return Ok(());
+                }
+                let delta_ops = collect_sharded_delta_operations(&self.serial, lanes);
+                if delta_ops.is_empty() {
+                    self.serial.state.checkpoint_marks.clear();
+                    return Ok(());
+                }
+                let delta_bytes = u64::try_from(delta_ops.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(256);
+                if let Some(cost) = admitted_cost(delta_ops.len(), delta_bytes, context) {
+                    let work = WindowEncodingWork {
+                        operations: delta_ops,
+                        spec: self.serial.spec.clone(),
+                        compiled: self.serial.compiled.clone(),
+                        pipeline_fingerprint: context.job().fingerprint().to_owned(),
+                        operator_id: context.operator_id().to_owned(),
+                    };
+                    let bytes = execute_managed(
+                        context.job(),
+                        context.operator_id(),
+                        context.task_id(),
+                        ManagedMorsel::new(work, cost, WindowEncodingWork::run),
+                        std::convert::identity,
+                    )
+                    .await?;
+                    self.serial
+                        .finish_pending_encoding(PendingEncodingKind::Delta, bytes);
+                    return Ok(());
+                }
+            }
             let rows = lanes.replicas.iter().try_fold(0_usize, |sum, replica| {
                 sum.checked_add(replica.state.accumulators.len())
                     .ok_or_else(checkpoint_work_overflow)
@@ -213,6 +253,34 @@ fn admitted_cost(
             scratch_bytes,
             output_bytes: 0,
         })
+}
+
+fn collect_sharded_delta_operations(
+    serial: &WindowAggregateOperator,
+    lanes: &super::PartitionedWindow,
+) -> Vec<StateOperationRow> {
+    let mut operations = Vec::with_capacity(serial.state.checkpoint_marks.len());
+    for (key, mark) in &serial.state.checkpoint_marks {
+        if let Some(group_values) = &mark.closed_group_values {
+            operations.push(StateOperationRow {
+                key: key.clone(),
+                entry: new_accumulator_row(&serial.spec, &serial.compiled, group_values.clone()),
+                tombstone: true,
+            });
+        } else if let Some(entry) = lanes
+            .replicas
+            .iter()
+            .find_map(|replica| replica.state.accumulators.get(key))
+        {
+            operations.push(StateOperationRow {
+                key: key.clone(),
+                entry: entry.clone(),
+                tombstone: false,
+            });
+        }
+    }
+    operations.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    operations
 }
 
 fn checkpoint_work_overflow() -> crate::CalcFlowError {

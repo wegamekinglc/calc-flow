@@ -284,6 +284,7 @@ pub(super) async fn run_live_checkpoint_task(
     let mut terminal_source_cuts = None;
     let mut terminal_operators = BTreeSet::<String>::new();
     let mut terminal_sinks = BTreeSet::new();
+    let mut pending_retention: Option<tokio::task::JoinHandle<crate::Result<usize>>> = None;
     let terminal_sources = {
         let terminal_sources = sources.clone();
         let terminal_cancellation = cancellation.clone();
@@ -315,6 +316,7 @@ pub(super) async fn run_live_checkpoint_task(
                     &metrics,
                     &mut assembly,
                     &mut previous_opaque,
+                    &mut pending_retention,
                     &mut request_active,
                     &mut terminal_request_active,
                     &mut terminal_source_cuts,
@@ -482,6 +484,10 @@ pub(super) async fn run_live_checkpoint_task(
             }
         }
     };
+    let result = match settle_pending_retention(&mut pending_retention, &metrics).await {
+        Ok(()) => result,
+        Err(error) => result.and(Err(error)),
+    };
     #[cfg(test)]
     super::super::soak::diagnostics::driver_finished(
         result.is_err(),
@@ -641,6 +647,7 @@ async fn handle_checkpoint_event(
     metrics: &MetricsRecorder,
     assembly: &mut EpochManifestAssembly,
     previous_opaque: &mut checkpoint_v4::OpaqueHandleMap,
+    pending_retention: &mut Option<tokio::task::JoinHandle<crate::Result<usize>>>,
     request_active: &mut bool,
     terminal_request_active: &mut bool,
     terminal_source_cuts: &mut Option<
@@ -774,7 +781,15 @@ async fn handle_checkpoint_event(
             let terminal = assembly.terminal;
             assembly.complete(epoch)?;
             assembly.complete_metrics(metrics, terminal)?;
-            retain_completed_epoch(checkpoint, cancellation, metrics, epoch).await?;
+            retain_completed_epoch(
+                checkpoint,
+                cancellation,
+                metrics,
+                epoch,
+                terminal,
+                pending_retention,
+            )
+            .await?;
             *request_active = false;
             *terminal_request_active = false;
             if terminal {
@@ -1043,11 +1058,29 @@ async fn acknowledge_durable_source_cursors(
     Ok(())
 }
 
+async fn settle_pending_retention(
+    pending_retention: &mut Option<tokio::task::JoinHandle<crate::Result<usize>>>,
+    metrics: &MetricsRecorder,
+) -> crate::Result<()> {
+    let Some(handle) = pending_retention.take() else {
+        return Ok(());
+    };
+    let removed = handle.await.map_err(|error| CalcFlowError::Internal {
+        message: format!("background checkpoint-v4 retention join failed: {error}"),
+    })??;
+    if removed > 0 {
+        metrics.record_checkpoint_orphan_cleanup(removed)?;
+    }
+    Ok(())
+}
+
 async fn retain_completed_epoch(
     checkpoint: &OpenedCheckpointRuntime,
     cancellation: &CancellationToken,
     metrics: &MetricsRecorder,
     epoch: Epoch,
+    terminal: bool,
+    pending_retention: &mut Option<tokio::task::JoinHandle<crate::Result<usize>>>,
 ) -> crate::Result<()> {
     #[cfg(not(test))]
     let _ = cancellation;
@@ -1070,7 +1103,26 @@ async fn retain_completed_epoch(
             });
         }
     }
-    let removed = checkpoint_v4_retention::retain(checkpoint).await?;
+    settle_pending_retention(pending_retention, metrics).await?;
+    if terminal {
+        let removed = checkpoint_v4_retention::retain(checkpoint).await?;
+        #[cfg(test)]
+        if !matches!(
+            checkpoint.inject_fault(CheckpointFaultPoint::Compaction, cancellation),
+            Ok(false)
+        ) {
+            checkpoint
+                .status
+                .fail(CheckpointFailureCategory::Maintenance);
+            return Err(CalcFlowError::Internal {
+                message: "injected compaction failure".into(),
+            });
+        }
+        metrics.record_checkpoint_orphan_cleanup(removed)?;
+        checkpoint.status.complete(epoch);
+        return Ok(());
+    }
+    let sweep = checkpoint_v4_retention::prune_manifests_for_background(checkpoint).await?;
     #[cfg(test)]
     if !matches!(
         checkpoint.inject_fault(CheckpointFaultPoint::Compaction, cancellation),
@@ -1083,8 +1135,14 @@ async fn retain_completed_epoch(
             message: "injected compaction failure".into(),
         });
     }
-    metrics.record_checkpoint_orphan_cleanup(removed)?;
     checkpoint.status.complete(epoch);
+    if let Some(sweep) = sweep {
+        *pending_retention = Some(tokio::spawn(async move {
+            checkpoint_v4_retention::run_background_sweep(sweep).await
+        }));
+    } else {
+        metrics.record_checkpoint_orphan_cleanup(0)?;
+    }
     Ok(())
 }
 

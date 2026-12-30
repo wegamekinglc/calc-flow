@@ -434,7 +434,7 @@ impl StreamOperator for WindowKeySharding {
 
     fn checkpoint(&mut self, epoch: Epoch) -> Result<OperatorStateSnapshot> {
         if matches!(self.mode, WindowShardMode::Sharded(_))
-            && !self.serial.state.replace_retained_on_checkpoint
+            && !self.serial.state.checkpoint_marks.is_empty()
         {
             return Err(checkpoint_mismatch("managed Window base was not prepared"));
         }

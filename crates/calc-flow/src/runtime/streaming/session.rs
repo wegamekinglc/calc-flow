@@ -332,42 +332,50 @@ impl StreamSession {
         config: &StreamRuntimeConfig,
         watermarks: BTreeMap<String, SessionWatermark>,
     ) -> Result<Self> {
-        Self::new_with_checkpointing(plan, config, watermarks, false)
+        let runtime = session_runtime()?;
+        let (mut session, needs_async) =
+            match Self::new_with_runtime(plan, config, watermarks, false, &runtime) {
+                Ok(built) => built,
+                Err(error) => {
+                    release_session_runtime(runtime);
+                    return Err(error);
+                }
+            };
+        if needs_async {
+            session.runtime = Some(runtime);
+        } else {
+            release_session_runtime(runtime);
+        }
+        Ok(session)
     }
 
-    fn new_with_checkpointing(
+    fn new_with_runtime(
         plan: StreamExecutionPlan,
         config: &StreamRuntimeConfig,
         watermarks: BTreeMap<String, SessionWatermark>,
         checkpointing: bool,
-    ) -> Result<Self> {
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<(Self, bool)> {
         let parts = admitted_parts(plan, config)?;
-        let job = session_job(&parts.fingerprint, checkpointing)?;
-        let runtime = session_runtime()?;
-        let wired = session_block_on(&runtime, wire(parts, &job, watermarks));
-        let (input, nodes, outputs) = match wired {
-            Ok(wired) => wired,
-            Err(error) => {
-                release_session_runtime(runtime);
-                return Err(error);
-            }
-        };
+        let job = session_job(
+            &parts.fingerprint,
+            checkpointing,
+            config.checkpoint_inflight_max_bytes,
+        )?;
+        let (input, nodes, outputs) = session_block_on(runtime, wire(parts, &job, watermarks))?;
         let needs_async = nodes.iter().any(|node| !node.is_sync());
-        let runtime = if needs_async {
-            Some(runtime)
-        } else {
-            release_session_runtime(runtime);
-            None
-        };
-        Ok(Self {
-            runtime,
-            job,
-            input,
-            nodes,
-            outputs,
-            lifecycle: Lifecycle::Open,
-            checkpoints: None,
-        })
+        Ok((
+            Self {
+                runtime: None,
+                job,
+                input,
+                nodes,
+                outputs,
+                lifecycle: Lifecycle::Open,
+                checkpoints: None,
+            },
+            needs_async,
+        ))
     }
 
     /// The session's source binding IDs in plan order.
@@ -568,8 +576,12 @@ fn admitted_parts(
     Ok(parts)
 }
 
-/// A checkpoint-off job context built like the continuous runner's.
-fn session_job(fingerprint: &str, checkpointing: bool) -> Result<StreamJobContext> {
+/// A session job context built like the continuous runner's.
+fn session_job(
+    fingerprint: &str,
+    checkpointing: bool,
+    checkpoint_inflight_max_bytes: u64,
+) -> Result<StreamJobContext> {
     Ok(StreamJobContext::new(
         crate::continuous::allocate_job_id()?,
         fingerprint.to_owned(),
@@ -577,7 +589,8 @@ fn session_job(fingerprint: &str, checkpointing: bool) -> Result<StreamJobContex
         None,
         CancellationToken::new(),
     )
-    .with_checkpointing(checkpointing))
+    .with_checkpointing(checkpointing)
+    .with_checkpoint_inflight_limit(checkpoint_inflight_max_bytes))
 }
 
 /// The session-owned current-thread runtime: timers only, no I/O driver.

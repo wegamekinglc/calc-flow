@@ -694,6 +694,7 @@ pub(crate) fn load_native_parallel(
     store: &V4Store,
     manifest: &V4Manifest,
     owner: &str,
+    budget: &super::V4InflightBudget,
     max_workers: usize,
 ) -> Result<OperatorStateSnapshot> {
     let Some(OperatorV4::Table {
@@ -709,13 +710,57 @@ pub(crate) fn load_native_parallel(
     let pages = collect_native_pages(partitions, owner, manifest.epoch, &mut |handle| {
         store.read_object_owned(handle)
     })?;
-    let loaded = super::store::run_parallel_map(&pages, max_workers, |page| {
-        let ObjectPayload::Bytes(bytes) = store.read_object_owned(&page.handle)? else {
-            return Err(mismatch("native page is not a binary object".into()));
-        };
-        Ok(bytes)
+    let total_bytes = pages.iter().try_fold(0_u64, |acc, page| {
+        acc.checked_add(page.handle.byte_len)
+            .ok_or_else(|| mismatch("native page restore byte length overflowed".into()))
     })?;
-    assemble_native_snapshot(pages, loaded, state_fingerprint)
+    let reservation: Arc<dyn std::any::Any + Send + Sync> = Arc::new(budget.reserve(total_bytes)?);
+    let loaded = super::store::run_parallel_map(&pages, max_workers, |page| {
+        if page.column == METADATA_COLUMN {
+            let ObjectPayload::Bytes(bytes) = store.read_object_owned(&page.handle)? else {
+                return Err(mismatch("native page is not a binary object".into()));
+            };
+            return Ok(LoadedNativePage::Metadata(bytes));
+        }
+        let segment = store
+            .read_object_segment_owned(&page.handle)?
+            .with_owner(Arc::clone(&reservation));
+        Ok(LoadedNativePage::Segment(segment))
+    })?;
+    assemble_native_segments(pages, loaded, state_fingerprint)
+}
+
+enum LoadedNativePage {
+    Metadata(Vec<u8>),
+    Segment(StateSegment),
+}
+
+fn assemble_native_segments(
+    pages: Vec<PageEntry>,
+    loaded: Vec<LoadedNativePage>,
+    state_fingerprint: &str,
+) -> Result<OperatorStateSnapshot> {
+    let mut metadata = None;
+    let mut segments = BTreeMap::new();
+    for (page, item) in pages.into_iter().zip(loaded) {
+        match item {
+            LoadedNativePage::Metadata(bytes) => {
+                decode_native_metadata(&bytes, state_fingerprint, &mut metadata)?;
+            }
+            LoadedNativePage::Segment(segment) => {
+                if !matches!(page.kind.as_str(), "arrow" | "json" | "bytes")
+                    || segments.insert(page.column, segment).is_some()
+                {
+                    return Err(mismatch("native page kind or identity is invalid".into()));
+                }
+            }
+        }
+    }
+    Ok(OperatorStateSnapshot {
+        inline_metadata: metadata
+            .ok_or_else(|| mismatch("native metadata page is absent".into()))?,
+        segments,
+    })
 }
 
 #[cfg(test)]
@@ -767,6 +812,7 @@ fn collect_native_pages(
     Ok(pages)
 }
 
+#[cfg(test)]
 fn assemble_native_snapshot(
     pages: Vec<PageEntry>,
     loaded: Vec<Vec<u8>>,

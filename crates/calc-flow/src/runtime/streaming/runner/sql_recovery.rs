@@ -89,20 +89,6 @@ pub(super) async fn restore_terminal(
     owner: &JobSqlRecoveryOwner,
     launch_cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, OperatorProgress>> {
-    let mut v4_snapshots = if let Some(selected) = &checkpoint.selected_v4 {
-        Some(
-            super::checkpoint_v4::load_snapshots(
-                checkpoint,
-                &selected.manifest,
-                plan.nodes
-                    .iter()
-                    .filter(|node| CheckpointWorkOperator::handles(&node.operator)),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
     let selected = checkpoint.selected.as_ref();
     frames.remaining = Some(std::mem::take(&mut plan.nodes).into_iter());
     let mut statuses = BTreeMap::new();
@@ -116,12 +102,9 @@ pub(super) async fn restore_terminal(
             continue;
         }
         let id = node.operator_id.as_str();
-        let snapshot = if let Some(snapshots) = &mut v4_snapshots {
-            snapshots
-                .remove(id)
-                .ok_or_else(|| CalcFlowError::CheckpointMismatch {
-                    message: format!("terminal v4 SQL operator {id:?} has no snapshot"),
-                })?
+        let snapshot = if let Some(selected_v4) = &checkpoint.selected_v4 {
+            super::checkpoint_v4::load_operator_snapshot(checkpoint, &selected_v4.manifest, node)
+                .await?
         } else {
             let selected = selected.expect("selected terminal manifest");
             let entry = &selected.manifest.operators()[id];

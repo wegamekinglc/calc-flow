@@ -24,30 +24,36 @@ use crate::{
 };
 
 pub(super) const PACK_ID: &str = "rolling-pack-v1";
+const PACK_ID_PREFIX: &str = "rolling-pack-v1-";
 pub(super) const MAX_PAGES: usize = 128;
 pub(super) const PAGE_METADATA_BYTES: usize = 2048;
 const MAX_PACK_BYTES: usize = 1 << 20;
 
+pub(super) fn is_pack_id(object_id: &str) -> bool {
+    object_id == PACK_ID
+        || object_id
+            .strip_prefix(PACK_ID_PREFIX)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(in crate::state::table::v4) fn is_packed_page(page: &PageEntry) -> bool {
-    page.handle.object_id == PACK_ID && matches!(page.kind.as_str(), "keyed" | "ring")
+    is_pack_id(&page.handle.object_id) && matches!(page.kind.as_str(), "keyed" | "ring")
 }
 
 pub(super) fn segment_key(handle: &V4Handle) -> String {
-    if handle.object_id == PACK_ID {
-        format!("{PACK_ID}/{}", handle.epoch)
+    if is_pack_id(&handle.object_id) {
+        format!("{}/{}", handle.object_id, handle.epoch)
     } else {
         handle.object_id.clone()
     }
 }
 
-pub(super) fn pack_handles(index: &PartitionIndex) -> Result<BTreeMap<u64, &V4Handle>> {
+pub(super) fn pack_handles(index: &PartitionIndex) -> Result<BTreeMap<String, &V4Handle>> {
     let mut handles = BTreeMap::new();
     for entry in index.pages.iter().filter(|entry| is_packed_page(entry)) {
         let handle = &entry.handle;
-        if handles
-            .insert(handle.epoch, handle)
-            .is_some_and(|old| old != handle)
-        {
+        let key = segment_key(handle);
+        if handles.insert(key, handle).is_some_and(|old| old != handle) {
             return Err(mismatch("conflicting Rolling page pack references".into()));
         }
     }
@@ -81,33 +87,44 @@ fn numeric_page(object: &NewObject) -> Option<&ArrowPayload> {
     }
 }
 
-pub(super) fn pack_objects(
-    objects: Vec<NewObject>,
+fn pack_object_id(chunk_index: usize) -> String {
+    if chunk_index == 0 {
+        PACK_ID.to_owned()
+    } else {
+        format!("{PACK_ID_PREFIX}{chunk_index}")
+    }
+}
+
+fn page_pack_cost(page: &ArrowPayload) -> usize {
+    page.columns[0]
+        .get_buffer_memory_size()
+        .saturating_add(PAGE_METADATA_BYTES)
+}
+
+pub(super) type PackedPages = BTreeMap<String, Vec<PageId>>;
+
+fn flush_pack_chunk(
+    chunk: &mut Vec<NewObject>,
     identities: &PageIdentities,
     owner: &str,
     epoch: u64,
-) -> Result<(Vec<NewObject>, Vec<PageId>)> {
-    let (count, bytes) =
-        objects
-            .iter()
-            .filter_map(numeric_page)
-            .fold((0, 4096usize), |(count, bytes), page| {
-                let cost = page.columns[0]
-                    .get_buffer_memory_size()
-                    .saturating_add(PAGE_METADATA_BYTES);
-                (count + 1, bytes.saturating_add(cost))
-            });
-    // Bound the shared allocation and the amount of old data retained by a carried page.
-    if !(2..=MAX_PAGES).contains(&count) || bytes > MAX_PACK_BYTES {
-        return Ok((objects, Vec::new()));
+    chunk_index: &mut usize,
+    standalone: &mut Vec<NewObject>,
+    packed_map: &mut PackedPages,
+) -> Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
     }
-    let (packed, mut standalone): (Vec<_>, Vec<_>) = objects
-        .into_iter()
-        .partition(|object| numeric_page(object).is_some());
-    let mut ids = Vec::with_capacity(packed.len());
+    if chunk.len() < 2 {
+        standalone.append(chunk);
+        return Ok(());
+    }
+    let object_id = pack_object_id(*chunk_index);
+    *chunk_index += 1;
+    let mut ids = Vec::with_capacity(chunk.len());
     let mut metadata = LargeBinaryBuilder::new();
     let mut values = LargeListBuilder::new(UInt64Builder::new());
-    for object in packed {
+    for object in chunk.drain(..) {
         ids.push(identities[&(object.owner, object.object_id)]);
         let ObjectPayload::Arrow(payload) = object.payload else {
             unreachable!("only Arrow pages are packed");
@@ -121,7 +138,7 @@ pub(super) fn pack_objects(
     standalone.push(NewObject {
         kind: ObjectKind::Page,
         owner: owner.to_owned(),
-        object_id: PACK_ID.into(),
+        object_id: object_id.clone(),
         generation: epoch,
         payload: ObjectPayload::Arrow(ArrowPayload {
             fields: fields(),
@@ -136,7 +153,60 @@ pub(super) fn pack_objects(
             metadata: Metadata::new(),
         }),
     });
-    Ok((standalone, ids))
+    packed_map.insert(object_id, ids);
+    Ok(())
+}
+
+pub(super) fn pack_objects(
+    objects: Vec<NewObject>,
+    identities: &PageIdentities,
+    owner: &str,
+    epoch: u64,
+) -> Result<(Vec<NewObject>, PackedPages)> {
+    let (numeric, mut standalone): (Vec<_>, Vec<_>) = objects
+        .into_iter()
+        .partition(|object| numeric_page(object).is_some());
+    if numeric.len() < 2 {
+        standalone.extend(numeric);
+        return Ok((standalone, BTreeMap::new()));
+    }
+    let mut packed_map = BTreeMap::new();
+    let mut chunk: Vec<NewObject> = Vec::with_capacity(numeric.len().min(MAX_PAGES));
+    let mut chunk_bytes = 4096_usize;
+    let mut chunk_index = 0_usize;
+    for object in numeric {
+        let cost = page_pack_cost(numeric_page(&object).expect("partitioned numeric page"));
+        if 4096_usize.saturating_add(cost) > MAX_PACK_BYTES {
+            standalone.push(object);
+            continue;
+        }
+        if !chunk.is_empty()
+            && (chunk.len() >= MAX_PAGES || chunk_bytes.saturating_add(cost) > MAX_PACK_BYTES)
+        {
+            flush_pack_chunk(
+                &mut chunk,
+                identities,
+                owner,
+                epoch,
+                &mut chunk_index,
+                &mut standalone,
+                &mut packed_map,
+            )?;
+            chunk_bytes = 4096;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(cost);
+        chunk.push(object);
+    }
+    flush_pack_chunk(
+        &mut chunk,
+        identities,
+        owner,
+        epoch,
+        &mut chunk_index,
+        &mut standalone,
+        &mut packed_map,
+    )?;
+    Ok((standalone, packed_map))
 }
 
 fn append_bits(values: &mut LargeListBuilder<UInt64Builder>, column: &ArrayRef) {
@@ -281,8 +351,11 @@ mod tests {
                 }
             })
             .collect();
-        let (objects, ids) = pack_objects(objects, &identities, "rolling", 7).unwrap();
-        assert_eq!((objects.len(), ids.len()), (1, 2));
+        let (objects, packed) = pack_objects(objects, &identities, "rolling", 7).unwrap();
+        assert_eq!(
+            (objects.len(), packed.len(), packed[PACK_ID].len()),
+            (1, 1, 2)
+        );
         entry.handle.object_id = PACK_ID.into();
         entry.handle.epoch = 7;
         entry.page_id.slot = 1;
@@ -329,5 +402,46 @@ mod tests {
                 .to_string()
                 .contains("absent from its pack")
         );
+    }
+
+    #[test]
+    fn rolling_multi_pack_chunks_beyond_max_pages() {
+        let ring = Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0)]));
+        let payload = ObjectPayload::Arrow(ArrowPayload {
+            fields: vec![Field::new("value", DataType::Float64, true)],
+            columns: vec![ring],
+            metadata: [("page_kind", "ring")].into(),
+        });
+        let mut identities = PageIdentities::new();
+        let objects = (0..300_u32)
+            .map(|slot| {
+                let object_id = format!("0/{slot}/1");
+                identities.insert(
+                    ("rolling".to_owned(), object_id.clone()),
+                    PageId {
+                        key_group: KeyGroupId(0),
+                        slot,
+                        generation: 1,
+                    },
+                );
+                NewObject {
+                    kind: ObjectKind::Page,
+                    owner: "rolling".into(),
+                    object_id,
+                    generation: 1,
+                    payload: payload.clone(),
+                }
+            })
+            .collect();
+        let (packed_objects, packed_map) =
+            pack_objects(objects, &identities, "rolling", 3).unwrap();
+        assert_eq!(packed_objects.len(), 3);
+        assert_eq!(packed_map.len(), 3);
+        assert_eq!(packed_map["rolling-pack-v1"].len(), MAX_PAGES);
+        assert_eq!(packed_map["rolling-pack-v1-1"].len(), MAX_PAGES);
+        assert_eq!(packed_map["rolling-pack-v1-2"].len(), 300 - 2 * MAX_PAGES);
+        assert!(is_pack_id("rolling-pack-v1"));
+        assert!(is_pack_id("rolling-pack-v1-1"));
+        assert!(!is_pack_id("rolling-pack-v1-abc"));
     }
 }

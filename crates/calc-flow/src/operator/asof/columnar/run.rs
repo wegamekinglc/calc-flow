@@ -990,6 +990,10 @@ impl Run {
         (self.payload_charge, self.identity_charge)
     }
 
+    pub(super) fn live_counts(&self) -> (usize, usize) {
+        (self.payload_rows, self.identity_rows)
+    }
+
     pub(super) fn drop_payload(&mut self, locator: RowLocator) -> bool {
         if !self.payload_live.drop_row(locator.row as usize) {
             return false;

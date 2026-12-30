@@ -2850,12 +2850,6 @@ async fn restore_v4_terminal_operators(
         .as_ref()
         .expect("terminal v4 restore requires a selected manifest");
     checkpoint_v4_metadata::prepare_join_preloads(plan, &selected.manifest)?;
-    let nodes = plan
-        .nodes
-        .iter()
-        .filter(|node| !statuses.contains_key(&node.node_id));
-    let mut snapshots =
-        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, nodes).await?;
     for node in &mut plan.nodes {
         if statuses.contains_key(&node.node_id) {
             continue;
@@ -2864,11 +2858,7 @@ async fn restore_v4_terminal_operators(
         let entry = &selected.manifest.operators[id.as_str()];
         let progress = async {
             let snapshot =
-                snapshots
-                    .remove(id.as_str())
-                    .ok_or_else(|| CalcFlowError::CheckpointMismatch {
-                        message: format!("terminal v4 operator {id:?} has no snapshot"),
-                    })?;
+                checkpoint_v4::load_operator_snapshot(checkpoint, &selected.manifest, node).await?;
             let mut snapshot = admit_v4_snapshot(node, entry, snapshot)?.map(|snapshot| {
                 node.checkpoint_capability
                     .decode_snapshot(id.as_str(), snapshot)

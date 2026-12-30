@@ -42,6 +42,84 @@ struct RunDescriptor {
     identity_charge: u64,
 }
 
+#[derive(Default)]
+pub(super) struct CheckpointSegmentCache {
+    keys: Option<(usize, StateSegment)>,
+    identities: BTreeMap<(u8, u64), (usize, usize, StateSegment)>,
+    payloads: BTreeMap<(u8, u64), StateSegment>,
+    cached_bytes: usize,
+}
+
+impl CheckpointSegmentCache {
+    fn prune(&mut self, left: &BTreeMap<u64, Run>, right: &BTreeMap<u64, Run>, keys_len: usize) {
+        if let Some((len, seg)) = &self.keys
+            && *len != keys_len
+        {
+            self.cached_bytes = self.cached_bytes.saturating_sub(seg.bytes().len());
+            self.keys = None;
+        }
+        let mut removed = 0_usize;
+        self.identities.retain(|&(side, run_id), (pr, ir, seg)| {
+            let run = if side == 0 {
+                left.get(&run_id)
+            } else {
+                right.get(&run_id)
+            };
+            let live = run.is_some_and(|r| r.live_counts() == (*pr, *ir));
+            if !live {
+                removed = removed.saturating_add(seg.bytes().len());
+            }
+            live
+        });
+        self.payloads.retain(|&(side, run_id), seg| {
+            let live = if side == 0 {
+                left.get(&run_id)
+                    .is_some_and(|r| r.payload_record().is_some())
+            } else {
+                right
+                    .get(&run_id)
+                    .is_some_and(|r| r.payload_record().is_some())
+            };
+            if !live {
+                removed = removed.saturating_add(seg.bytes().len());
+            }
+            live
+        });
+        self.cached_bytes = self.cached_bytes.saturating_sub(removed);
+    }
+
+    fn try_cache_keys(&mut self, len: usize, seg: &StateSegment, cap: usize) {
+        let size = seg.bytes().len();
+        if self.cached_bytes.saturating_add(size) <= cap {
+            self.cached_bytes += size;
+            self.keys = Some((len, seg.clone()));
+        }
+    }
+
+    fn try_cache_identity(
+        &mut self,
+        key: (u8, u64),
+        live_counts: (usize, usize),
+        seg: &StateSegment,
+        cap: usize,
+    ) {
+        let size = seg.bytes().len();
+        if self.cached_bytes.saturating_add(size) <= cap {
+            self.cached_bytes += size;
+            self.identities
+                .insert(key, (live_counts.0, live_counts.1, seg.clone()));
+        }
+    }
+
+    fn try_cache_payload(&mut self, key: (u8, u64), seg: &StateSegment, cap: usize) {
+        let size = seg.bytes().len();
+        if self.cached_bytes.saturating_add(size) <= cap {
+            self.cached_bytes += size;
+            self.payloads.insert(key, seg.clone());
+        }
+    }
+}
+
 impl ColumnarState {
     pub(in crate::operator::asof) fn capture(
         &self,
@@ -54,27 +132,61 @@ impl ColumnarState {
         {
             return Ok(BTreeMap::new());
         }
+        let mut cache = self.checkpoint_cache.lock();
+        cache.prune(&self.left_runs, &self.right_runs, self.keys.len());
+        let cache_cap = limit / 2;
         let mut segments = BTreeMap::new();
         if !self.keys.is_empty() {
-            let record = self.key_record()?;
-            let bytes = codec::encode_batch(&record, limit)?;
-            segments.insert(KEYS_ID.into(), StateSegment::new(bytes));
+            let segment = if let Some((len, seg)) = &cache.keys
+                && *len == self.keys.len()
+                && seg.bytes().len() <= limit
+            {
+                seg.clone()
+            } else {
+                let record = self.key_record()?;
+                let bytes = codec::encode_batch(&record, limit)?;
+                let seg = StateSegment::new(bytes);
+                cache.try_cache_keys(self.keys.len(), &seg, cache_cap);
+                seg
+            };
+            segments.insert(KEYS_ID.into(), segment);
         }
         let mut descriptors = Vec::new();
-        for (side, runs) in [(0, &self.left_runs), (1, &self.right_runs)] {
+        for (side, runs) in [(0_usize, &self.left_runs), (1_usize, &self.right_runs)] {
+            let side_u8 = u8::from(side == 1);
             for (&run_id, run) in runs {
                 let large_sequence = matches!(run.sequences(), SequenceColumn::LargeBinary(_));
-                let identity = identity_record(run, large_sequence)?;
                 let identity_id = identity_id(side, run_id);
-                let bytes = codec::encode_batch(&identity, limit)?;
-                segments.insert(identity_id, StateSegment::new(bytes));
+                let live_counts = run.live_counts();
+                let id_seg = if let Some((pr, ir, seg)) = cache.identities.get(&(side_u8, run_id))
+                    && (*pr, *ir) == live_counts
+                    && seg.bytes().len() <= limit
+                {
+                    seg.clone()
+                } else {
+                    let identity = identity_record(run, large_sequence)?;
+                    let bytes = codec::encode_batch(&identity, limit)?;
+                    let seg = StateSegment::new(bytes);
+                    cache.try_cache_identity((side_u8, run_id), live_counts, &seg, cache_cap);
+                    seg
+                };
+                segments.insert(identity_id, id_seg);
                 let (payload_charge, identity_charge) = run.charges();
                 if let Some(payload) = run.payload_record() {
-                    let bytes = codec::encode_batch(payload, limit)?;
-                    segments.insert(payload_id(side, run_id), StateSegment::new(bytes));
+                    let pay_seg = if let Some(seg) = cache.payloads.get(&(side_u8, run_id))
+                        && seg.bytes().len() <= limit
+                    {
+                        seg.clone()
+                    } else {
+                        let bytes = codec::encode_batch(payload, limit)?;
+                        let seg = StateSegment::new(bytes);
+                        cache.try_cache_payload((side_u8, run_id), &seg, cache_cap);
+                        seg
+                    };
+                    segments.insert(payload_id(side, run_id), pay_seg);
                 }
                 descriptors.push(RunDescriptor {
-                    side: u8::from(side == 1),
+                    side: side_u8,
                     run: run_id,
                     rows: run.rows() as u64,
                     large_sequence,
@@ -88,6 +200,7 @@ impl ColumnarState {
                 });
             }
         }
+        drop(cache);
         let control = Control {
             version: 1,
             next_run: self.next_run,

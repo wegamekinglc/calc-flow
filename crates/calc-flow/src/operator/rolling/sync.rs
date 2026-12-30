@@ -52,6 +52,10 @@ impl RollingOperator {
 }
 
 impl SyncRollingOperator {
+    pub(crate) fn paged_checkpoint_window(&self) -> Option<usize> {
+        self.inner.paged_checkpoint_window()
+    }
+
     pub(crate) fn capture_native_pages(
         &mut self,
         epoch: Epoch,
@@ -63,6 +67,10 @@ impl SyncRollingOperator {
 
     pub(crate) fn abort_native_pages(&mut self, epoch: Epoch) -> Result<()> {
         self.inner.abort_native_pages(epoch)
+    }
+
+    pub(crate) fn restore_paged(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+        self.inner.restore_paged(snapshot)
     }
 
     fn observe(&self, context: &SyncContext<'_>) -> Result<()> {

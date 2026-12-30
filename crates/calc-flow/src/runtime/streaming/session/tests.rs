@@ -2201,3 +2201,129 @@ fn test_rejected_push_leaves_generated_watermark_state_unchanged() {
         .unwrap();
     assert_eq!(session.watermark_for_test(), Some(micros(10)));
 }
+
+fn dual_sma_plan() -> StreamExecutionPlan {
+    let spec: RollingSpec = serde_json::from_value(json!({
+        "configuration_version": 1, "state_layout_version": 1,
+        "partition_by": ["symbol"], "event_time": "ts", "sequence_by": ["sequence"],
+        "outputs": [
+            {
+                "kind": "mean", "primitive_version": 1, "input": "price", "output": "sma2",
+                "frame": {"kind": "rows", "size": 2}, "min_periods": 1,
+            },
+            {
+                "kind": "mean", "primitive_version": 1, "input": "price", "output": "sma4",
+                "frame": {"kind": "rows", "size": 4}, "min_periods": 1,
+            }
+        ],
+        "allowed_lateness_micros": 0, "late_policy": error_policy(),
+        "value_policy": "stateful_numeric_v1",
+    }))
+    .unwrap();
+    let op = RollingOperator::new("rolling", input_schema(), spec).unwrap();
+    let rolled = op.output_ports()[0].schema().unwrap().clone();
+    let projected = Arc::new(rolled.project(&[0, 1, 4, 5]).unwrap());
+    let proj = ExpressionOperator::new(
+        "project",
+        "",
+        vec!["ts".into(), "symbol".into(), "sma2".into(), "sma4".into()],
+        None,
+        vec![],
+    )
+    .unwrap()
+    .with_ports(
+        Port::with_schema_ref("input", BatchKind::Table, true, Some(rolled)).unwrap(),
+        Port::with_schema_ref("output", BatchKind::Table, true, Some(projected)).unwrap(),
+    )
+    .unwrap();
+    let builder = PipelineBuilder::new("dual-sma-session")
+        .unwrap()
+        .add_node("rolling", op)
+        .unwrap()
+        .add_node("project", Box::new(proj))
+        .unwrap();
+    compile(connect(
+        builder,
+        ("rolling", "output"),
+        ("project", "input"),
+    ))
+}
+
+#[test]
+fn p9_s33_durable_session_uses_native_paged_rolling_and_parallel_restore() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let mut config = session_config();
+    config.checkpointing = true;
+    config.retained_epochs = 2;
+    let mut session = StreamSession::new_with_checkpoints(
+        dual_sma_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    let input = session.input_ids()[0].to_owned();
+    let output = session.output_ids()[0].to_owned();
+    session
+        .push(
+            &input,
+            input_batch(&[(10, "a", 0, 1.0), (10, "b", 1, 10.0), (10, "c", 2, 20.0)]),
+            Some(micros(10)),
+        )
+        .unwrap();
+    assert_eq!(session.checkpoint().unwrap(), Epoch::new(1).unwrap());
+    // Inspect epoch-1 manifest: durable session persists directly without dummy StateTable
+    // overhead and records only the compiled graph operators.
+    let manifest1 = crate::state::v4::V4Store::read_manifest(
+        &root.join("manifests/lineage/manifests/epoch-1.json"),
+    )
+    .unwrap();
+    assert_eq!(manifest1.operators.len(), 2);
+    assert!(manifest1.operators.contains_key("rolling"));
+    assert!(manifest1.operators.contains_key("project"));
+    // Epoch 2 touches only entity "a"; clean pages carry forward.
+    session
+        .push(&input, input_batch(&[(11, "a", 3, 5.0)]), Some(micros(11)))
+        .unwrap();
+    assert_eq!(session.checkpoint().unwrap(), Epoch::new(2).unwrap());
+    drop(session);
+
+    // Restore from native paged session checkpoint and verify exact continuation.
+    let mut restored = StreamSession::restore(
+        dual_sma_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    let emitted = restored
+        .push(
+            &input,
+            input_batch(&[(12, "a", 4, 7.0), (12, "b", 5, 30.0)]),
+            Some(micros(12)),
+        )
+        .unwrap();
+    let table = emitted.batches(&output)[0]
+        .table_payload()
+        .unwrap()
+        .batches()[0]
+        .clone();
+    let sma2 = table
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    let sma4 = table
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(sma2, vec![6.0, 20.0]);
+    assert_eq!(sma4, vec![(1.0 + 5.0 + 7.0) / 3.0, 20.0]);
+    assert_eq!(restored.checkpoint().unwrap(), Epoch::new(3).unwrap());
+}

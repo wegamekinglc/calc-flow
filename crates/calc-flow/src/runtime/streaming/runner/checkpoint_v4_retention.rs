@@ -7,8 +7,45 @@ use super::super::checkpoint_runtime::OpenedCheckpointRuntime;
 use crate::state::v4::{OperatorV4, V4Manifest, V4Store, native::native_partition_handles};
 use crate::{CalcFlowError, Result};
 
+pub(super) struct PendingRetentionSweep {
+    root: PathBuf,
+    retained_manifests: Vec<PathBuf>,
+}
+
 pub(super) async fn retain(checkpoint: &OpenedCheckpointRuntime) -> Result<usize> {
     retain_root(&checkpoint.manifest_root, checkpoint.config.retained_epochs).await
+}
+
+/// Synchronously unlinks expired manifests and stale temporary files (O(1)
+/// directory check) and returns any unreferenced-object sweep to run off the
+/// checkpoint completion critical path.
+pub(super) async fn prune_manifests_for_background(
+    checkpoint: &OpenedCheckpointRuntime,
+) -> Result<Option<PendingRetentionSweep>> {
+    let root = checkpoint.manifest_root.clone();
+    let retained_epochs = checkpoint.config.retained_epochs;
+    tokio::task::spawn_blocking(move || prune_manifests_sync(&root, retained_epochs))
+        .await
+        .map_err(|error| CalcFlowError::Internal {
+            message: format!("checkpoint-v4 manifest retention worker failed: {error}"),
+        })?
+}
+
+pub(super) async fn run_background_sweep(sweep: PendingRetentionSweep) -> Result<usize> {
+    tokio::task::spawn_blocking(move || {
+        sweep_unreferenced_sync(&sweep.root, &sweep.retained_manifests)
+    })
+    .await
+    .map_err(|error| CalcFlowError::Internal {
+        message: format!("checkpoint-v4 retention sweep worker failed: {error}"),
+    })?
+}
+
+pub(in crate::runtime::streaming) fn retain_root_sync(
+    root: &Path,
+    retained_epochs: usize,
+) -> Result<usize> {
+    retain_sync(root, retained_epochs)
 }
 
 pub(in crate::runtime::streaming) async fn retain_root(
@@ -23,9 +60,61 @@ pub(in crate::runtime::streaming) async fn retain_root(
         })?
 }
 
+fn prune_manifests_sync(
+    root: &Path,
+    retained_epochs: usize,
+) -> Result<Option<PendingRetentionSweep>> {
+    let (mut epochs, removed_tmp) = manifest_files(root)?;
+    epochs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let retained = retained_epochs.min(epochs.len());
+    let expired_count = epochs.len() - retained;
+    for (_, path) in &epochs[retained..] {
+        std::fs::remove_file(path).map_err(|error| io_error(path, error))?;
+    }
+    let retained_ids: HashSet<u64> = epochs[..retained].iter().map(|(e, _)| *e).collect();
+    let needs_sweep =
+        expired_count > 0 || removed_tmp > 0 || has_unretained_epoch_dir(root, &retained_ids);
+    if !needs_sweep {
+        return Ok(None);
+    }
+    Ok(Some(PendingRetentionSweep {
+        root: root.to_owned(),
+        retained_manifests: epochs[..retained].iter().map(|(_, p)| p.clone()).collect(),
+    }))
+}
+
+fn has_unretained_epoch_dir(root: &Path, retained_ids: &HashSet<u64>) -> bool {
+    let Ok(entries) = std::fs::read_dir(root.join("lineage/epochs")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(epoch) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u64>().ok())
+        else {
+            return true;
+        };
+        if !retained_ids.contains(&epoch) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sweep_unreferenced_sync(root: &Path, retained_manifests: &[PathBuf]) -> Result<usize> {
+    let mut referenced = HashSet::new();
+    let mut store = V4Store::new(root.join("lineage"));
+    for path in retained_manifests {
+        let bytes = std::fs::read(path).map_err(|error| io_error(path, error))?;
+        let manifest = V4Manifest::from_bytes(&bytes)?;
+        collect_references(&mut store, &manifest, &mut referenced)?;
+    }
+    remove_unreferenced(root, &referenced)
+}
+
 fn retain_sync(root: &Path, retained_epochs: usize) -> Result<usize> {
-    let manifests = manifest_files(root)?;
-    let mut epochs = manifests;
+    let (mut epochs, _) = manifest_files(root)?;
     epochs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut referenced = HashSet::new();
     let mut store = V4Store::new(root.join("lineage"));
@@ -41,14 +130,15 @@ fn retain_sync(root: &Path, retained_epochs: usize) -> Result<usize> {
     remove_unreferenced(root, &referenced)
 }
 
-fn manifest_files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
+fn manifest_files(root: &Path) -> Result<(Vec<(u64, PathBuf)>, usize)> {
     let directory = root.join("lineage/manifests");
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => return Err(io_error(&directory, error)),
     };
     let mut manifests = Vec::new();
+    let mut removed_tmp = 0_usize;
     for entry in entries {
         let path = entry.map_err(|error| io_error(&directory, error))?.path();
         let temporary = path
@@ -62,6 +152,7 @@ fn manifest_files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
             });
         if temporary {
             std::fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
+            removed_tmp += 1;
             continue;
         }
         let Some(epoch) = path
@@ -75,7 +166,7 @@ fn manifest_files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
         };
         manifests.push((epoch, path));
     }
-    Ok(manifests)
+    Ok((manifests, removed_tmp))
 }
 
 fn collect_references(

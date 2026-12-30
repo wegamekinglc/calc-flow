@@ -150,13 +150,58 @@ impl RollingPagesCapture {
             .and_then(|bytes| bytes.checked_add(index_bytes?))
             // The packed Arrow row carries two numeric groups as metadata and one value list.
             .and_then(|bytes| {
-                bytes.checked_add(
-                    freeze.captured_pages().min(pack::MAX_PAGES) * pack::PAGE_METADATA_BYTES,
-                )
+                bytes.checked_add(freeze.captured_pages() * pack::PAGE_METADATA_BYTES)
             })
             .and_then(|bytes| bytes.checked_mul(3))
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| mismatch("Rolling checkpoint reservation size overflowed".into()))
+    }
+
+    fn append_pending_objects(&self, objects: &mut Vec<NewObject>, owner: &str, epoch: u64) {
+        objects.extend(self.pending.iter().enumerate().map(|(index, record)| {
+            let schema = record.schema();
+            NewObject {
+                kind: ObjectKind::Page,
+                owner: owner.to_owned(),
+                object_id: format!("pending/{index:020}"),
+                generation: epoch,
+                payload: ObjectPayload::Arrow(ArrowPayload {
+                    fields: schema
+                        .fields()
+                        .iter()
+                        .map(|field| field.as_ref().clone())
+                        .collect(),
+                    columns: record.columns().to_vec(),
+                    metadata: schema.metadata().clone(),
+                }),
+            }
+        }));
+    }
+
+    fn collect_persisted_handles<'a>(
+        &self,
+        persisted: impl IntoIterator<Item = &'a V4Handle>,
+        identities: &PageIdentities,
+        packed: &BTreeMap<String, Vec<PageId>>,
+    ) -> Result<(PageHandles, Vec<V4Handle>)> {
+        let mut handles = (*self.previous.0).clone();
+        let mut pending = Vec::with_capacity(self.pending.len());
+        for handle in persisted {
+            if let Some(ids) = packed.get(handle.object_id.as_str()) {
+                handles.extend(ids.iter().map(|&id| (id, handle.clone())));
+            } else if handle.object_id.starts_with("pending/") {
+                pending.push(handle.clone());
+            } else {
+                let key = (handle.owner.clone(), handle.object_id.clone());
+                let id = identities
+                    .get(&key)
+                    .copied()
+                    .ok_or_else(|| mismatch("persisted Rolling page identity is unknown".into()))?;
+                handles.insert(id, handle.clone());
+            }
+        }
+        pending.sort_by(|a, b| a.object_id.cmp(&b.object_id));
+        Ok((handles, pending))
     }
 
     pub(crate) async fn persist(
@@ -270,43 +315,11 @@ impl RollingPagesCapture {
         epoch: u64,
         mut objects: Vec<NewObject>,
         identities: &PageIdentities,
-        packed: &[PageId],
+        packed: &BTreeMap<String, Vec<PageId>>,
     ) -> Result<(PageHandles, Vec<V4Handle>)> {
-        objects.extend(self.pending.iter().enumerate().map(|(index, record)| {
-            let schema = record.schema();
-            NewObject {
-                kind: ObjectKind::Page,
-                owner: owner.to_owned(),
-                object_id: format!("pending/{index:020}"),
-                generation: epoch,
-                payload: ObjectPayload::Arrow(ArrowPayload {
-                    fields: schema
-                        .fields()
-                        .iter()
-                        .map(|field| field.as_ref().clone())
-                        .collect(),
-                    columns: record.columns().to_vec(),
-                    metadata: schema.metadata().clone(),
-                }),
-            }
-        }));
-        let mut handles = (*self.previous.0).clone();
-        let mut pending = Vec::with_capacity(self.pending.len());
-        for handle in store.stage_pages(epoch, objects).await? {
-            match handle.object_id.as_str() {
-                pack::PACK_ID => handles.extend(packed.iter().map(|&id| (id, handle.clone()))),
-                id if id.starts_with("pending/") => pending.push(handle),
-                _ => {
-                    let key = (handle.owner.clone(), handle.object_id.clone());
-                    let id = identities.get(&key).copied().ok_or_else(|| {
-                        mismatch("persisted Rolling page identity is unknown".into())
-                    })?;
-                    handles.insert(id, handle);
-                }
-            }
-        }
-        pending.sort_by(|a, b| a.object_id.cmp(&b.object_id));
-        Ok((handles, pending))
+        self.append_pending_objects(&mut objects, owner, epoch);
+        let staged = store.stage_pages(epoch, objects).await?;
+        self.collect_persisted_handles(&staged, identities, packed)
     }
 }
 
@@ -535,8 +548,8 @@ fn read_rolling_segments_parallel(
         &tasks,
         max_workers,
         |(key, handle, generation)| {
-            let bytes = store.read_typed_object_owned(handle, ObjectKind::Page, *generation)?;
-            Ok((key.clone(), StateSegment::new(bytes)))
+            let segment = store.read_typed_segment_owned(handle, ObjectKind::Page, *generation)?;
+            Ok((key.clone(), segment))
         },
     )?;
     segments.extend(loaded);
@@ -722,7 +735,7 @@ fn decode_lineage(
     let (metadata_page, entity_count) = decode_rolling_metadata(snapshot, metadata)?;
     let packs = pack::pack_handles(index)?
         .into_iter()
-        .map(|(epoch, handle)| Ok((epoch, pack::PagePack::read(snapshot, handle)?)))
+        .map(|(key, handle)| Ok((key, pack::PagePack::read(snapshot, handle)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let (pages, retained_bytes) = decode_entity_pages(
         snapshot,
@@ -749,7 +762,7 @@ fn decode_lineage(
 fn decode_entity_pages(
     snapshot: &OperatorStateSnapshot,
     entries: &[PageEntry],
-    packs: &BTreeMap<u64, pack::PagePack>,
+    packs: &BTreeMap<String, pack::PagePack>,
     metadata_page: PageRef,
     entity_count: usize,
     window: usize,
@@ -786,14 +799,14 @@ fn decode_entity_pages(
 fn decode_entity_page(
     snapshot: &OperatorStateSnapshot,
     entry: &PageEntry,
-    packs: &BTreeMap<u64, pack::PagePack>,
+    packs: &BTreeMap<String, pack::PagePack>,
     keyed_pages: &mut BTreeSet<usize>,
     ring_rows: &mut BTreeSet<usize>,
     entity_count: usize,
     window: usize,
 ) -> Result<PageRef> {
     let record = if is_packed_page(entry) {
-        packs[&entry.handle.epoch].page(entry)?
+        packs[&pack::segment_key(&entry.handle)].page(entry)?
     } else {
         read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?
     };
