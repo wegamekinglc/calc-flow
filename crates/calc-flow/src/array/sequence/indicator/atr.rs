@@ -154,14 +154,15 @@ impl AtrState {
         output: &mut super::super::Output,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<AtrKernel> {
-        if let Some([high, low, close]) = inputs.dense_f64() {
-            return evaluate_dense_f64(
-                self.kernel,
-                [high, low, close],
-                self.options.period(),
-                output,
-                check,
-            );
+        if let Some(dense) = inputs.dense_floats() {
+            return match dense {
+                DenseAtr::F64(triple) => {
+                    evaluate_dense(self.kernel, triple, self.options.period(), output, check)
+                }
+                DenseAtr::F32(triple) => {
+                    evaluate_dense(self.kernel, triple, self.options.period(), output, check)
+                }
+            };
         }
         let len = inputs.len();
         let mut kernel = self.kernel;
@@ -262,26 +263,33 @@ impl<'a> Inputs<'a> {
         }
     }
 
-    fn dense_f64(self) -> Option<[&'a [f64]; 3]> {
-        let Self::Separate([high, low, close]) = self else {
+    fn dense_floats(self) -> Option<DenseAtr<'a>> {
+        let Self::Separate(views) = self else {
             return None;
         };
-        Some([
-            packed_dense_f64(high)?,
-            packed_dense_f64(low)?,
-            packed_dense_f64(close)?,
-        ])
+        if views.iter().any(ArrayView::has_nulls) {
+            return None;
+        }
+        let [high, low, close] = views;
+        match (
+            high.packed_float()?,
+            low.packed_float()?,
+            close.packed_float()?,
+        ) {
+            (FloatValues::Float64(h), FloatValues::Float64(l), FloatValues::Float64(c)) => {
+                Some(DenseAtr::F64([h, l, c]))
+            }
+            (FloatValues::Float32(h), FloatValues::Float32(l), FloatValues::Float32(c)) => {
+                Some(DenseAtr::F32([h, l, c]))
+            }
+            _ => None,
+        }
     }
 }
 
-fn packed_dense_f64(view: ArrayView<'_>) -> Option<&[f64]> {
-    if view.has_nulls() {
-        return None;
-    }
-    match view.packed_float()? {
-        FloatValues::Float64(values) => Some(values),
-        FloatValues::Float32(_) => None,
-    }
+enum DenseAtr<'a> {
+    F64([&'a [f64]; 3]),
+    F32([&'a [f32]; 3]),
 }
 
 #[inline]
@@ -294,16 +302,17 @@ fn valid_bar(h: f64, l: f64, c: f64, range: f64, hg: f64, lg: f64) -> bool {
     h >= l && is_finite_triple(h, l, c) && is_finite_triple(range, hg, lg)
 }
 
-fn fill_true_range_tile(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
+fn fill_true_range_tile<T: Copy + Into<f64>>(
+    high: &[T],
+    low: &[T],
+    close: &[T],
     initial_close: f64,
     tr_buf: &mut [f64],
 ) -> bool {
     let mut prev_close = initial_close;
     let mut ok = true;
     for (((&h, &l), &c), out) in high.iter().zip(low).zip(close).zip(tr_buf.iter_mut()) {
+        let (h, l, c) = (h.into(), l.into(), c.into());
         let range = h - l;
         let hg = (h - prev_close).abs();
         let lg = (l - prev_close).abs();
@@ -324,9 +333,9 @@ const ATR_TILE: usize = 1024;
     clippy::cast_precision_loss,
     reason = "matches indicators::next_mean exact Float64 period denominator"
 )]
-fn eval_atr_steady_tile(
+fn eval_atr_steady_tile<T: Copy + Into<f64>>(
     kernel: &mut AtrKernel,
-    [high, low, close]: [&[f64]; 3],
+    [high, low, close]: [&[T]; 3],
     tile_start: usize,
     period: u64,
     tr_buf: &mut [f64; ATR_TILE],
@@ -344,15 +353,15 @@ fn eval_atr_steady_tile(
     }
     output.values.extend_from_slice(&tr_buf[..len]);
     kernel.mean_tr = mean_tr;
-    kernel.previous_close = close[len - 1];
+    kernel.previous_close = close[len - 1].into();
     kernel.positions += len as u64;
     output.mark_valid_range(tile_start, tile_start + len);
     Ok(())
 }
 
-fn eval_atr_scalar_slice(
+fn eval_atr_scalar_slice<T: Copy + Into<f64>>(
     kernel: &mut AtrKernel,
-    [high, low, close]: [&[f64]; 3],
+    [high, low, close]: [&[T]; 3],
     base_index: usize,
     period: u64,
     output: &mut super::super::Output,
@@ -360,7 +369,11 @@ fn eval_atr_scalar_slice(
     const FIELDS: [&str; 3] = ["inputs.high", "inputs.low", "inputs.close"];
     for (offset, ((&h, &l), &c)) in high.iter().zip(low).zip(close).enumerate() {
         let value = kernel
-            .push([Some(h), Some(l), Some(c)], period, FIELDS)
+            .push(
+                [Some(h.into()), Some(l.into()), Some(c.into())],
+                period,
+                FIELDS,
+            )
             .map_err(|error| indexed(error, base_index + offset))?;
         output.push(value);
     }
@@ -371,9 +384,9 @@ fn atr_steady_ready(kernel: &AtrKernel, period: u64) -> bool {
     kernel.has_previous && kernel.seed_count == period && period >= 2
 }
 
-fn eval_atr_block(
+fn eval_atr_block<T: Copy + Into<f64>>(
     kernel: &mut AtrKernel,
-    [high, low, close]: [&[f64]; 3],
+    [high, low, close]: [&[T]; 3],
     block_start: usize,
     period: u64,
     tr_buf: &mut [f64; ATR_TILE],
@@ -402,9 +415,9 @@ fn eval_atr_block(
     Ok(())
 }
 
-fn eval_atr_warmup(
+fn eval_atr_warmup<T: Copy + Into<f64>>(
     kernel: &mut AtrKernel,
-    [high, low, close]: [&[f64]; 3],
+    [high, low, close]: [&[T]; 3],
     period: u64,
     output: &mut super::super::Output,
     check: &mut dyn FnMut() -> Result<()>,
@@ -432,9 +445,9 @@ fn eval_atr_warmup(
     Ok(warm)
 }
 
-fn evaluate_dense_f64(
+fn evaluate_dense<T: Copy + Into<f64>>(
     mut kernel: AtrKernel,
-    [high, low, close]: [&[f64]; 3],
+    [high, low, close]: [&[T]; 3],
     period: u64,
     output: &mut super::super::Output,
     check: &mut dyn FnMut() -> Result<()>,

@@ -5,7 +5,7 @@ use crate::Result;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum DType {
+pub(in crate::array) enum DType {
     Bool,
     Float32,
     Float64,
@@ -37,19 +37,19 @@ impl DType {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Input {
+pub(in crate::array) struct Input {
     pub name: String,
     pub dtype: DType,
     pub shape: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Assertion {
+pub(in crate::array) struct Assertion {
     pub dtype: DType,
     pub shape: Vec<Option<usize>>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Output {
+pub(in crate::array) struct Output {
     pub name: String,
     pub node: String,
     pub assertion: Option<Assertion>,
@@ -57,7 +57,7 @@ pub(super) struct Output {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Unary {
+pub(in crate::array) enum Unary {
     Neg,
     Abs,
     Sqrt,
@@ -68,7 +68,7 @@ pub(super) enum Unary {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Binary {
+pub(in crate::array) enum Binary {
     Add,
     Subtract,
     Multiply,
@@ -87,7 +87,7 @@ pub(super) enum Binary {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Reduce {
+pub(in crate::array) enum Reduce {
     Sum,
     Mean,
     Min,
@@ -126,7 +126,7 @@ pub(super) const fn one() -> u64 {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Node {
+pub(in crate::array) enum Node {
     Input {
         id: String,
         name: String,
@@ -247,7 +247,7 @@ impl Node {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Execution {
+pub(in crate::array) struct Execution {
     pub max_elements: usize,
     pub max_allocation_bytes: usize,
 }
@@ -269,7 +269,7 @@ impl Execution {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Program {
+pub(in crate::array) struct Program {
     pub ir_version: u8,
     pub inputs: Vec<Input>,
     pub nodes: Vec<Node>,

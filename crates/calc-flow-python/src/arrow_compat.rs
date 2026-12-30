@@ -8,7 +8,7 @@ use arrow_pyarrow::{FromPyArrow, IntoPyArrow, Table, ToPyArrow};
 use datafusion::arrow::{
     array::{Array, ArrayData, ArrayRef, StructArray, make_array},
     datatypes::{DataType, Field, Fields, Schema, SchemaRef, UnionFields},
-    record_batch::{RecordBatch, RecordBatchReader},
+    record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader},
 };
 use parking_lot::Mutex;
 use pyo3::{
@@ -114,16 +114,53 @@ fn materialize_arrow_capsule<'py>(export: &Bound<'py, PyAny>) -> PyResult<Bound<
         .call_method0(intern!(py, "read_all"))
 }
 
+fn is_repeatable_arrow_producer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if is_pyarrow_table_input(value)? {
+        return Ok(true);
+    }
+    let Ok(module) = value.get_type().module() else {
+        return Ok(false);
+    };
+    let Ok(name) = module.to_cow() else {
+        return Ok(false);
+    };
+    let root = name.split('.').next().unwrap_or("");
+    Ok(matches!(root, "polars" | "arro3" | "duckdb"))
+}
+
+fn has_clean_arrow_c_schema(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = value.py();
+    let Some(schema_export) = value.getattr_opt(intern!(py, "__arrow_c_schema__"))? else {
+        return Ok(false);
+    };
+    let wrapper = Bound::new(py, ArrowCapsuleExport(schema_export.unbind()))?;
+    match Schema::from_pyarrow_bound(wrapper.as_any()) {
+        Ok(schema) => Ok(!schema_has_reserved_metadata(&schema)),
+        Err(error)
+            if error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("invalid utf-8") =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn materialize_generic_stream<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = value.py();
-    if is_pyarrow_table_input(value)? {
+    if is_repeatable_arrow_producer(value)? {
         return Ok(None);
     }
     let Some(export) = value.getattr_opt(intern!(py, "__arrow_c_stream__"))? else {
         return Ok(None);
     };
+    if has_clean_arrow_c_schema(value)? {
+        return Ok(None);
+    }
     materialize_arrow_capsule(&export).map(Some)
 }
 
@@ -497,6 +534,36 @@ fn export_capsule_table(
         .call1((ArrowTableStream(Some(capsule.unbind())),))
 }
 
+pub(crate) fn export_batch_table_cached(
+    py: Python<'_>,
+    cache: &OutputSchemaCache,
+    name: &str,
+    batch: &calc_flow::Batch,
+) -> PyResult<Py<PyAny>> {
+    let table = batch
+        .table_payload()
+        .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
+    let schema = table.schema();
+    if schema_has_encoded_metadata(schema) {
+        let batches: Vec<_> = table.batches().to_vec();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            Arc::clone(schema),
+        ));
+        return export_table(py, reader).map(Bound::unbind);
+    }
+    if table.batches().is_empty() {
+        let pa_schema = cache.get_or_export(py, name, schema)?.into_bound(py);
+        let empty = PyList::empty(py);
+        return table_from_batches(py)?
+            .call1((empty, pa_schema))
+            .map(Bound::unbind);
+    }
+    let records = PyList::empty(py);
+    append_record_batches(py, cache, name, table.batches(), &records)?;
+    table_from_batches(py)?.call1((records,)).map(Bound::unbind)
+}
+
 pub(crate) fn export_table(
     py: Python<'_>,
     reader: Box<dyn RecordBatchReader + Send>,
@@ -825,5 +892,69 @@ mod tests {
             true,
         )]));
         assert!(!same_ffi_schema(&u1, &u2));
+    }
+
+    #[test]
+    fn p9_s35_zero_copy_c_stream_with_schema_skips_pyarrow_table_roundtrip() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            let setup = cr#"import pyarrow as pa
+table = pa.table({"x": pa.array([10, 20, 30], type=pa.int64())})
+
+class ZeroCopyProducer:
+    def __init__(self, source):
+        self.source = source
+        self.schema_calls = 0
+        self.stream_calls = 0
+
+    def __arrow_c_schema__(self):
+        self.schema_calls += 1
+        return self.source.schema.__arrow_c_schema__()
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.stream_calls += 1
+        return self.source.__arrow_c_stream__(requested_schema)
+
+class PolarsLikeFrame:
+    __module__ = "polars.dataframe.frame"
+
+    def __init__(self, source):
+        self.source = source
+        self.stream_calls = 0
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.stream_calls += 1
+        return self.source.__arrow_c_stream__(requested_schema)
+
+producer = ZeroCopyProducer(table)
+polars_like = PolarsLikeFrame(table)
+"#;
+            py.run(setup, Some(&locals), None).unwrap();
+            let producer = locals.get_item("producer").unwrap().unwrap();
+            assert!(
+                materialize_generic_stream(&producer).unwrap().is_none(),
+                "clean __arrow_c_schema__ + __arrow_c_stream__ must skip intermediate PyArrow Table materialization"
+            );
+            let (batches, schema) = import_table(&producer).unwrap();
+            assert_eq!(schema.fields().len(), 1);
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+            let stream_calls: usize = producer.getattr("stream_calls").unwrap().extract().unwrap();
+            assert_eq!(stream_calls, 1);
+
+            let polars_like = locals.get_item("polars_like").unwrap().unwrap();
+            assert!(
+                materialize_generic_stream(&polars_like).unwrap().is_none(),
+                "repeatable polars-module producers must skip intermediate PyArrow Table materialization"
+            );
+            let (batches, _) = import_table(&polars_like).unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+            let polars_calls: usize = polars_like
+                .getattr("stream_calls")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(polars_calls, 1);
+        });
     }
 }

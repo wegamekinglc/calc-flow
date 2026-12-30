@@ -351,9 +351,7 @@ pub fn rolling_std(
     options: RollingStdOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    if let Some(fast) =
-        super::stddev_fast::try_rolling_std_dense_f64(input, options, execution, None)
-    {
+    if let Some(fast) = super::stddev_fast::try_rolling_std_dense(input, options, execution, None) {
         return fast;
     }
     rolling_std_checked(input, options, execution, &mut || Ok(()))
@@ -366,7 +364,7 @@ pub(in crate::array) fn rolling_std_checked(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
     if let Some(fast) =
-        super::stddev_fast::try_rolling_std_dense_f64(input, options, execution, Some(check))
+        super::stddev_fast::try_rolling_std_dense(input, options, execution, Some(check))
     {
         return fast;
     }
@@ -481,6 +479,110 @@ mod tests {
         assert_eq!(
             nan_actual.as_arrow().as_ref(),
             nan_expected.as_arrow().as_ref()
+        );
+    }
+
+    #[test]
+    fn p9_s35_dense_f32_rolling_std_ewma_and_indicators_match_scalar_bits() {
+        let len = 10_000_usize;
+        let close_f32: Vec<f32> = (0..len)
+            .map(|i| f32::from(u16::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        let close_f64: Vec<f64> = close_f32.iter().map(|&v| f64::from(v)).collect();
+        let high_f32: Vec<f32> = close_f32.iter().map(|&v| v + 1.5).collect();
+        let low_f32: Vec<f32> = close_f32.iter().map(|&v| v - 1.5).collect();
+        let high_f64: Vec<f64> = high_f32.iter().map(|&v| f64::from(v)).collect();
+        let low_f64: Vec<f64> = low_f32.iter().map(|&v| f64::from(v)).collect();
+        let exec = ArrayExecutionOptions::default();
+
+        // rolling_std
+        let std_opts = RollingStdOptions::new(20, 5, 1).unwrap();
+        let std_f32 = rolling_std(
+            ArrayView::from_float(FloatView::from_f32(&close_f32)),
+            std_opts,
+            &exec,
+        )
+        .unwrap();
+        let std_f64 = rolling_std(
+            ArrayView::from_float(FloatView::from_f64(&close_f64)),
+            std_opts,
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(std_f32.as_arrow().as_ref(), std_f64.as_arrow().as_ref());
+
+        // ewma
+        let ewma_opts = crate::array::EwmaOptions::new(20)
+            .unwrap()
+            .with_min_periods(5)
+            .unwrap();
+        let ewma_f32 =
+            crate::array::ewma(FloatView::from_f32(&close_f32), ewma_opts, &exec).unwrap();
+        let ewma_f64 =
+            crate::array::ewma(FloatView::from_f64(&close_f64), ewma_opts, &exec).unwrap();
+        assert_eq!(ewma_f32.as_arrow().as_ref(), ewma_f64.as_arrow().as_ref());
+
+        // rsi
+        let rsi_opts = crate::array::RsiOptions::new(14).unwrap();
+        let rsi_f32 = crate::array::rsi(
+            ArrayView::from_float(FloatView::from_f32(&close_f32)),
+            rsi_opts,
+            &exec,
+        )
+        .unwrap();
+        let rsi_f64 = crate::array::rsi(
+            ArrayView::from_float(FloatView::from_f64(&close_f64)),
+            rsi_opts,
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(rsi_f32.as_arrow().as_ref(), rsi_f64.as_arrow().as_ref());
+
+        // atr
+        let atr_opts = crate::array::AtrOptions::new(14).unwrap();
+        let atr_f32 = crate::array::atr(
+            ArrayView::from_float(FloatView::from_f32(&high_f32)),
+            ArrayView::from_float(FloatView::from_f32(&low_f32)),
+            ArrayView::from_float(FloatView::from_f32(&close_f32)),
+            atr_opts,
+            &exec,
+        )
+        .unwrap();
+        let atr_f64 = crate::array::atr(
+            ArrayView::from_float(FloatView::from_f64(&high_f64)),
+            ArrayView::from_float(FloatView::from_f64(&low_f64)),
+            ArrayView::from_float(FloatView::from_f64(&close_f64)),
+            atr_opts,
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(atr_f32.as_arrow().as_ref(), atr_f64.as_arrow().as_ref());
+
+        // macd
+        let macd_opts = crate::array::MacdOptions::default();
+        let macd_f32 = crate::array::macd_components(
+            ArrayView::from_float(FloatView::from_f32(&close_f32)),
+            macd_opts,
+            &exec,
+        )
+        .unwrap();
+        let macd_f64 = crate::array::macd_components(
+            ArrayView::from_float(FloatView::from_f64(&close_f64)),
+            macd_opts,
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(
+            macd_f32.line().as_arrow().as_ref(),
+            macd_f64.line().as_arrow().as_ref()
+        );
+        assert_eq!(
+            macd_f32.signal().as_arrow().as_ref(),
+            macd_f64.signal().as_arrow().as_ref()
+        );
+        assert_eq!(
+            macd_f32.histogram().as_arrow().as_ref(),
+            macd_f64.histogram().as_arrow().as_ref()
         );
     }
 }

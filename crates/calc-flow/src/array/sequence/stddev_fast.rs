@@ -1,5 +1,5 @@
-//! Dense finite `Float64` fast paths and exact rebuild-boundary parallelism for
-//! `rolling_std`.
+//! Dense finite `Float64` and `Float32` fast paths and exact rebuild-boundary
+//! parallelism for `rolling_std`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,13 +15,43 @@ use crate::{
 
 const MIN_PARALLEL_LEN: usize = 131_072;
 
+trait StdSample: Copy + Sync {
+    fn to_f64(self) -> f64;
+    fn is_finite_sample(self) -> bool;
+}
+
+impl StdSample for f64 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+
+    #[inline]
+    fn is_finite_sample(self) -> bool {
+        const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+        (self.to_bits() & EXP_MASK) != EXP_MASK
+    }
+}
+
+impl StdSample for f32 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    #[inline]
+    fn is_finite_sample(self) -> bool {
+        const EXP_MASK: u32 = 0x7f80_0000;
+        (self.to_bits() & EXP_MASK) != EXP_MASK
+    }
+}
+
 #[inline]
-fn all_finite(values: &[f64]) -> bool {
-    const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+fn all_finite<T: StdSample>(values: &[T]) -> bool {
     for chunk in values.chunks(64) {
         let mut bad = false;
         for &value in chunk {
-            bad |= (value.to_bits() & EXP_MASK) == EXP_MASK;
+            bad |= !value.is_finite_sample();
         }
         if bad {
             return false;
@@ -53,11 +83,11 @@ impl DenseRuns {
         self.previous_run_end > position.saturating_sub(window)
     }
 
-    fn seed(values: &[f64], start: usize, window: usize) -> Self {
+    fn seed<T: StdSample>(values: &[T], start: usize, window: usize) -> Self {
         let mut runs = Self::default();
         let base = start - window;
         for (off, &v) in values[base..start].iter().enumerate() {
-            runs.observe(v, (base + off + 1) as u64);
+            runs.observe(v.to_f64(), (base + off + 1) as u64);
         }
         runs
     }
@@ -77,8 +107,8 @@ struct StdPlan {
     reason = "matches NumericAccumulator::stddev exact Float64 denominator conversion"
 )]
 #[inline]
-fn readout_finite(
-    values: &[f64],
+fn readout_finite<T: StdSample>(
+    values: &[T],
     win_start: usize,
     index: usize,
     count: u64,
@@ -95,7 +125,7 @@ fn readout_finite(
     if disp.requires_scaling() {
         let mut work = 0;
         return dispersion::collect(
-            values[win_start..=index].iter().copied().map(Some),
+            values[win_start..=index].iter().map(|&v| Some(v.to_f64())),
             true,
             Reduction::Stddev { ddof: plan.ddof },
             &mut work,
@@ -108,34 +138,35 @@ fn readout_finite(
 }
 
 #[inline]
-fn step_finite_row(
-    values: &[f64],
+fn step_finite_row<T: StdSample>(
+    values: &[T],
     index: usize,
     plan: StdPlan,
     disp: &mut DispersionFamily,
     runs: &mut DenseRuns,
     since_rebuild: &mut usize,
 ) -> f64 {
+    let cur = values[index].to_f64();
     if index < plan.window {
-        disp.add(values[index]);
+        disp.add(cur);
     } else {
-        disp.pair(values[index], values[index - plan.window]);
+        disp.pair(cur, values[index - plan.window].to_f64());
     }
     *since_rebuild += 1;
     let win_start = (index + 1).saturating_sub(plan.window);
     let count = (index + 1).min(plan.window) as u64;
     if *since_rebuild >= plan.cadence {
-        disp.rebuild(values[win_start..=index].iter().copied());
+        disp.rebuild(values[win_start..=index].iter().map(|&v| v.to_f64()));
         *since_rebuild = 0;
     } else if disp.is_non_finite() || disp.loses_dispersion(count) {
-        disp.rebuild(values[win_start..=index].iter().copied());
+        disp.rebuild(values[win_start..=index].iter().map(|&v| v.to_f64()));
     }
-    runs.observe(values[index], (index + 1) as u64);
+    runs.observe(cur, (index + 1) as u64);
     readout_finite(values, win_start, index, count, plan, disp, *runs)
 }
 
-fn eval_steady_block(
-    values: &[f64],
+fn eval_steady_block<T: StdSample>(
+    values: &[T],
     block_start: usize,
     block_end: usize,
     plan: StdPlan,
@@ -159,25 +190,26 @@ fn eval_steady_block(
     {
         let abs = block_start + offset;
         let win_start = abs + 1 - plan.window;
-        disp.pair(enter, leave);
+        let enter_f = enter.to_f64();
+        disp.pair(enter_f, leave.to_f64());
         if disp.is_non_finite() || disp.loses_dispersion(plan.window_u64) {
-            disp.rebuild(values[win_start..=abs].iter().copied());
+            disp.rebuild(values[win_start..=abs].iter().map(|&v| v.to_f64()));
         }
-        runs.observe(enter, (abs + 1) as u64);
+        runs.observe(enter_f, (abs + 1) as u64);
         *out = readout_finite(values, win_start, abs, plan.window_u64, plan, disp, *runs);
     }
     if is_full {
         let abs = block_end - 1;
         let win_start = abs + 1 - plan.window;
-        disp.rebuild(values[win_start..=abs].iter().copied());
-        runs.observe(values[abs], (abs + 1) as u64);
+        disp.rebuild(values[win_start..=abs].iter().map(|&v| v.to_f64()));
+        runs.observe(values[abs].to_f64(), (abs + 1) as u64);
         dst[plan.cadence - 1] =
             readout_finite(values, win_start, abs, plan.window_u64, plan, disp, *runs);
     }
 }
 
-fn eval_steady_aligned(
-    values: &[f64],
+fn eval_steady_aligned<T: StdSample>(
+    values: &[T],
     range: std::ops::Range<usize>,
     plan: StdPlan,
     dst: &mut [f64],
@@ -188,7 +220,11 @@ fn eval_steady_aligned(
         return false;
     }
     let mut disp = DispersionFamily::default();
-    disp.rebuild(values[start - plan.window..start].iter().copied());
+    disp.rebuild(
+        values[start - plan.window..start]
+            .iter()
+            .map(|&v| v.to_f64()),
+    );
     let mut runs = DenseRuns::seed(values, start, plan.window);
     let mut cursor = start;
     while cursor < end {
@@ -214,8 +250,8 @@ fn eval_steady_aligned(
     true
 }
 
-fn eval_prefix_range(
-    values: &[f64],
+fn eval_prefix_range<T: StdSample>(
+    values: &[T],
     end: usize,
     plan: StdPlan,
     dst: &mut [f64],
@@ -251,7 +287,11 @@ fn eval_prefix_range(
     true
 }
 
-fn eval_dense_parallel(values: &[f64], plan: StdPlan, lanes: usize) -> Option<Vec<f64>> {
+fn eval_dense_parallel<T: StdSample>(
+    values: &[T],
+    plan: StdPlan,
+    lanes: usize,
+) -> Option<Vec<f64>> {
     let len = values.len();
     let min_first = plan.window.div_ceil(plan.cadence) * plan.cadence;
     let target = len.div_ceil(lanes).div_ceil(plan.cadence) * plan.cadence;
@@ -283,8 +323,8 @@ fn eval_dense_parallel(values: &[f64], plan: StdPlan, lanes: usize) -> Option<Ve
     (!nonfinite.load(Ordering::Relaxed)).then_some(output)
 }
 
-fn eval_dense_checked(
-    values: &[f64],
+fn eval_dense_checked<T: StdSample>(
+    values: &[T],
     plan: StdPlan,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f64>> {
@@ -322,16 +362,6 @@ fn validate_budget(
     state.validate_dense_budget(len, execution)
 }
 
-fn dense_f64_values(input: ArrayView<'_>) -> Option<&[f64]> {
-    if input.shape().len() != 1 || input.is_empty() || input.has_nulls() {
-        return None;
-    }
-    let FloatValues::Float64(values) = input.packed_float()? else {
-        return None;
-    };
-    Some(values)
-}
-
 fn build_plan(options: RollingStdOptions, len: usize) -> Option<StdPlan> {
     let window = usize::try_from(options.window()).ok()?;
     let minimum = options.min_periods().max(u64::from(options.ddof()) + 1);
@@ -356,14 +386,30 @@ fn build_output(output: Vec<f64>, len: usize, minimum: u64) -> Result<NativeArra
     NativeArray::from_f64(output, vec![len], Some(validity))
 }
 
-pub(super) fn try_rolling_std_dense_f64(
+pub(super) fn try_rolling_std_dense(
     input: ArrayView<'_>,
     options: RollingStdOptions,
     execution: &ArrayExecutionOptions,
     check: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Option<Result<NativeArray>> {
-    let values = dense_f64_values(input)?;
-    let plan = build_plan(options, values.len())?;
+    if input.shape().len() != 1 || input.is_empty() || input.has_nulls() {
+        return None;
+    }
+    let packed = input.packed_float()?;
+    let plan = build_plan(options, input.len())?;
+    match packed {
+        FloatValues::Float64(values) => try_dense_slice(values, options, plan, execution, check),
+        FloatValues::Float32(values) => try_dense_slice(values, options, plan, execution, check),
+    }
+}
+
+fn try_dense_slice<T: StdSample>(
+    values: &[T],
+    options: RollingStdOptions,
+    plan: StdPlan,
+    execution: &ArrayExecutionOptions,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Option<Result<NativeArray>> {
     if let Some(cb) = check {
         if !all_finite(values) {
             return None;
@@ -374,8 +420,8 @@ pub(super) fn try_rolling_std_dense_f64(
     }
 }
 
-fn run_checked(
-    values: &[f64],
+fn run_checked<T: StdSample>(
+    values: &[T],
     options: RollingStdOptions,
     plan: StdPlan,
     execution: &ArrayExecutionOptions,
@@ -389,8 +435,8 @@ fn run_checked(
     control::finish(build_output(output, values.len(), plan.minimum), check)
 }
 
-fn run_unchecked(
-    values: &[f64],
+fn run_unchecked<T: StdSample>(
+    values: &[T],
     options: RollingStdOptions,
     plan: StdPlan,
     execution: &ArrayExecutionOptions,

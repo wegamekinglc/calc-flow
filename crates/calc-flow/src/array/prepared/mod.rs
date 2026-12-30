@@ -8,12 +8,12 @@ use super::{ArrayDType, ArrayExecutionOptions, NativeArray, invalid, provider::s
 use crate::Result;
 
 mod document;
-mod fused;
+pub(in crate::array) mod fused;
 mod operation;
 mod run;
 
 use document::{Document, Input, Node, Reference};
-use fused::FusedFloatGraph;
+pub(in crate::array) use fused::FusedFloatGraph;
 use operation::Operation;
 
 #[derive(Clone, Copy)]

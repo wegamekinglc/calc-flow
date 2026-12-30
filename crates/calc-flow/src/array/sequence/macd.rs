@@ -100,6 +100,27 @@ impl MacdState {
     ) -> Result<Prepared> {
         self.prepare(input, execution, captures, false, check)
     }
+    fn evaluate_input(
+        &self,
+        input: ArrayView<'_>,
+        buffers: &mut Buffers,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<MacdKernel> {
+        if !input.has_nulls()
+            && let Some(packed) = input.packed_float()
+        {
+            return match packed {
+                FloatValues::Float64(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options, buffers, check)
+                }
+                FloatValues::Float32(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options, buffers, check)
+                }
+            };
+        }
+        self.evaluate(input, |values| buffers.push(values), check)
+    }
+
     fn prepare(
         &self,
         input: ArrayView<'_>,
@@ -118,13 +139,7 @@ impl MacdState {
                 check,
             );
         }
-        let kernel = if !input.has_nulls()
-            && let Some(FloatValues::Float64(prices)) = input.packed_float()
-        {
-            evaluate_dense_f64(self.kernel, prices, self.options, &mut buffers, check)?
-        } else {
-            self.evaluate(input, |values| buffers.push(values), check)?
-        };
+        let kernel = self.evaluate_input(input, &mut buffers, check)?;
         let candidate = Some(Self {
             options: self.options,
             limits: self.limits,
@@ -264,14 +279,14 @@ fn macd_steady_ready(kernel: &MacdKernel, parameters: &MacdParameters) -> bool {
         && finite_macd_state(kernel)
 }
 
-fn eval_macd_scalar_slice(
+fn eval_macd_scalar_slice<T: Copy + Into<f64>>(
     kernel: &mut MacdKernel,
-    prices: &[f64],
+    prices: &[T],
     parameters: &MacdParameters,
     buffers: &mut Buffers,
 ) -> Result<()> {
-    for &price in prices {
-        buffers.push(kernel.push(Some(price), parameters)?);
+    for &raw in prices {
+        buffers.push(kernel.push(Some(raw.into()), parameters)?);
     }
     Ok(())
 }
@@ -284,20 +299,21 @@ struct MacdTile {
     hist: [f64; MACD_TILE],
 }
 
-fn fill_macd_tile(
-    prices: &[f64],
+fn fill_macd_tile<T: Copy + Into<f64>>(
+    prices: &[T],
     alphas: [f64; 3],
     fs: &mut [f64; 2],
     sig: &mut f64,
     tile: &mut MacdTile,
 ) -> bool {
-    if prices.iter().any(|v| !v.is_finite()) {
+    if prices.iter().any(|&v| !v.into().is_finite()) {
         return false;
     }
     let [af, aslow, asig] = alphas;
     let mut local_fs = *fs;
     let mut local_sig = *sig;
-    for (idx, &price) in prices.iter().enumerate() {
+    for (idx, &raw) in prices.iter().enumerate() {
+        let price: f64 = raw.into();
         let diff = [price - local_fs[0], price - local_fs[1]];
         local_fs = [local_fs[0] + af * diff[0], local_fs[1] + aslow * diff[1]];
         let line = local_fs[0] - local_fs[1];
@@ -314,9 +330,9 @@ fn fill_macd_tile(
     true
 }
 
-fn try_macd_steady_block(
+fn try_macd_steady_block<T: Copy + Into<f64>>(
     kernel: &mut MacdKernel,
-    prices: &[f64],
+    prices: &[T],
     block_start: usize,
     parameters: &MacdParameters,
     buffers: &mut Buffers,
@@ -361,9 +377,9 @@ fn try_macd_steady_block(
     true
 }
 
-fn eval_macd_warmup(
+fn eval_macd_warmup<T: Copy + Into<f64>>(
     kernel: &mut MacdKernel,
-    prices: &[f64],
+    prices: &[T],
     options: MacdOptions,
     parameters: &MacdParameters,
     buffers: &mut Buffers,
@@ -385,9 +401,9 @@ fn eval_macd_warmup(
     Ok(warm)
 }
 
-fn evaluate_dense_f64(
+fn evaluate_dense<T: Copy + Into<f64>>(
     mut kernel: MacdKernel,
-    prices: &[f64],
+    prices: &[T],
     options: MacdOptions,
     buffers: &mut Buffers,
     check: &mut dyn FnMut() -> Result<()>,

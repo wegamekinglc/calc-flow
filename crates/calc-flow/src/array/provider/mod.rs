@@ -11,8 +11,8 @@ use crate::{
 mod budget;
 mod document;
 mod execute;
-mod infer;
-mod ir;
+pub(in crate::array) mod infer;
+pub(in crate::array) mod ir;
 pub(super) mod preparation;
 mod schema;
 mod sequence_pending;

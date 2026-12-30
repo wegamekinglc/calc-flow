@@ -548,6 +548,11 @@ class StreamResults(Generic[T]):
             raise StopAsyncIteration
         self._next_busy = True
         try:
+            if self._native_queue is not None:
+                name, table = await self._next_native_pair()
+                return cast(
+                    T, table if self._table_output else StreamOutput(name, table)
+                )
             output = await self._next_output()
             return cast(T, output.table if self._table_output else output)
         except asyncio.CancelledError:
@@ -569,32 +574,38 @@ class StreamResults(Generic[T]):
             self._ready.clear()
         return self._queue.get_nowait()
 
-    async def _next_native_output(self) -> StreamOutput:
+    async def _next_native_pair(self) -> tuple[str, pa.Table]:
         queue = cast(_ArrowResultQueue, self._native_queue)
         waiter = cast(asyncio.Task[JobOutcome], self._waiter)
-        while True:
-            output = queue.try_next()
-            if output is not None:
-                name, batch = output
-                return StreamOutput(name, batch.to_pyarrow())
+        if isinstance(queue, _ArrowResultQueue):
+            item = queue.try_next_table()
+            if item is not None:
+                return item
             if waiter.done():
                 await self.aclose()
                 raise StopAsyncIteration
-            pending = asyncio.ensure_future(queue.next_async())
-            try:
-                done, _ = await asyncio.wait(
-                    (pending, waiter), return_when=asyncio.FIRST_COMPLETED
-                )
-            except asyncio.CancelledError:
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
-                raise
-            output = pending.result() if pending in done else await pending
-            if output is None:
+            item = await queue.next_table_async()
+            if item is None:
                 await self.aclose()
                 raise StopAsyncIteration
+            return item
+        output = queue.try_next()
+        if output is not None:
             name, batch = output
-            return StreamOutput(name, batch.to_pyarrow())
+            return name, batch.to_pyarrow()
+        if waiter.done():
+            await self.aclose()
+            raise StopAsyncIteration
+        output = await queue.next_async()
+        if output is None:
+            await self.aclose()
+            raise StopAsyncIteration
+        name, batch = output
+        return name, batch.to_pyarrow()
+
+    async def _next_native_output(self) -> StreamOutput:
+        name, table = await self._next_native_pair()
+        return StreamOutput(name, table)
 
     def _raise_failure(self, outcome: JobOutcome | None) -> None:
         if outcome is not None and outcome.state in ("failed", "recovery_required"):

@@ -99,7 +99,7 @@ pub fn rolling_mean(
     options: RollingMeanOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    if let Some(result) = fast::try_rolling_mean_dense_f64(input, options, execution, None) {
+    if let Some(result) = fast::try_rolling_mean_dense(input, options, execution, None) {
         return result;
     }
     rolling_mean_checked(input, options, execution, &mut || Ok(()))
@@ -111,7 +111,7 @@ pub(super) fn rolling_mean_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
-    if let Some(result) = fast::try_rolling_mean_dense_f64(input, options, execution, Some(check)) {
+    if let Some(result) = fast::try_rolling_mean_dense(input, options, execution, Some(check)) {
         return result;
     }
     check()?;
