@@ -494,31 +494,38 @@ fn validate_result_columns(columns: &[Column], schema: &SchemaRef) -> Result<()>
 fn wire_column_type(col: &Column) -> Option<DataType> {
     let ct = col.column_type();
     let unsigned = col.flags().contains(ColumnFlags::UNSIGNED_FLAG);
-    wire_int_type(ct, unsigned).or_else(|| wire_other_type(col, ct))
+    let int_type = if unsigned {
+        wire_unsigned_int_type(ct)
+    } else {
+        wire_signed_int_type(ct)
+    };
+    int_type
+        .or_else(|| wire_temporal_or_float_type(ct))
+        .or_else(|| wire_text_or_binary_type(col, ct))
 }
 
-fn wire_int_type(ct: ColumnType, unsigned: bool) -> Option<DataType> {
-    match (ct, unsigned) {
-        (ColumnType::MYSQL_TYPE_TINY, false) => Some(DataType::Int8),
-        (ColumnType::MYSQL_TYPE_TINY, true) => Some(DataType::UInt8),
-        (ColumnType::MYSQL_TYPE_SHORT, false) => Some(DataType::Int16),
-        (ColumnType::MYSQL_TYPE_SHORT, true) | (ColumnType::MYSQL_TYPE_YEAR, _) => {
-            Some(DataType::UInt16)
-        }
-        (ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG, false) => {
-            Some(DataType::Int32)
-        }
-        (ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG, true) => {
-            Some(DataType::UInt32)
-        }
-        (ColumnType::MYSQL_TYPE_LONGLONG, false) => Some(DataType::Int64),
-        (ColumnType::MYSQL_TYPE_LONGLONG, true) => Some(DataType::UInt64),
+fn wire_unsigned_int_type(ct: ColumnType) -> Option<DataType> {
+    match ct {
+        ColumnType::MYSQL_TYPE_TINY => Some(DataType::UInt8),
+        ColumnType::MYSQL_TYPE_SHORT | ColumnType::MYSQL_TYPE_YEAR => Some(DataType::UInt16),
+        ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG => Some(DataType::UInt32),
+        ColumnType::MYSQL_TYPE_LONGLONG => Some(DataType::UInt64),
         _ => None,
     }
 }
 
-fn wire_other_type(col: &Column, ct: ColumnType) -> Option<DataType> {
-    const BINARY_CHARSET: u16 = 63;
+fn wire_signed_int_type(ct: ColumnType) -> Option<DataType> {
+    match ct {
+        ColumnType::MYSQL_TYPE_TINY => Some(DataType::Int8),
+        ColumnType::MYSQL_TYPE_SHORT => Some(DataType::Int16),
+        ColumnType::MYSQL_TYPE_YEAR => Some(DataType::UInt16),
+        ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG => Some(DataType::Int32),
+        ColumnType::MYSQL_TYPE_LONGLONG => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
+fn wire_temporal_or_float_type(ct: ColumnType) -> Option<DataType> {
     match ct {
         ColumnType::MYSQL_TYPE_FLOAT => Some(DataType::Float32),
         ColumnType::MYSQL_TYPE_DOUBLE => Some(DataType::Float64),
@@ -526,6 +533,13 @@ fn wire_other_type(col: &Column, ct: ColumnType) -> Option<DataType> {
         ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => Some(
             DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
         ),
+        _ => None,
+    }
+}
+
+fn wire_text_or_binary_type(col: &Column, ct: ColumnType) -> Option<DataType> {
+    const BINARY_CHARSET: u16 = 63;
+    match ct {
         ColumnType::MYSQL_TYPE_BIT => Some(DataType::Binary),
         ColumnType::MYSQL_TYPE_TIME
         | ColumnType::MYSQL_TYPE_DECIMAL
