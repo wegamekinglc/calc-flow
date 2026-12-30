@@ -258,6 +258,22 @@ impl Run<'_> {
         Ok(None)
     }
 
+    #[inline]
+    fn eval_reused_binary(
+        &self,
+        function: Binary,
+        owned: elementwise::OwnedF64,
+        other_id: &str,
+        options: &ArrayExecutionOptions,
+        check: Check<'_>,
+    ) -> Result<NativeArray> {
+        check()?;
+        let other_view = operand(other_id, self.plan, &self.values)?.view();
+        let out = eval_binary_owned(function, owned, other_view, options)?;
+        check()?;
+        Ok(out)
+    }
+
     fn try_reuse_binary(
         &mut self,
         function: Binary,
@@ -278,11 +294,8 @@ impl Run<'_> {
         let Some(owned) = self.try_take_owned_f64(take_idx) else {
             return Ok(None);
         };
-        check()?;
-        let other_view = operand(other_id, self.plan, &self.values)?.view();
-        let out = eval_binary_owned(function, owned, other_view, options)?;
-        check()?;
-        Ok(Some(out))
+        self.eval_reused_binary(function, owned, other_id, options, check)
+            .map(Some)
     }
 
     fn try_evaluate_reusing(
