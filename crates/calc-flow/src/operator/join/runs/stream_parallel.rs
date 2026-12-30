@@ -1068,4 +1068,65 @@ mod tests {
         assert!(tight_out.drain("output").is_empty());
         owner.close_and_drain().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_join_left_semi_and_left_anti_parallel_match_serial() {
+        let (ls, left) = make_batch(36_000, 64, 1_000_000, 1_000, 0.5);
+        // Right side only covers half the keys (every even key) so both matched & unmatched paths run.
+        let (rs, right) = make_batch(18_000, 32, 1_000_000, 2_000, 1.25);
+        for join_type in [
+            crate::StreamJoinType::LeftSemi,
+            crate::StreamJoinType::LeftAnti,
+        ] {
+            let spec = StreamJoinSpec::new(
+                join_type,
+                ["sym"],
+                ["sym"],
+                "ts",
+                "ts",
+                JoinTimeBounds::new(Duration::from_millis(2), Duration::from_millis(2)).unwrap(),
+                JoinStateLimits::new(200_000, 128 * 1024 * 1024, 500_000).unwrap(),
+            )
+            .unwrap();
+            let owner = JobMorselOwner::new(51, 2, Arc::default());
+            owner.set_worker_limit_for_test(2);
+            let par_job =
+                StreamJobContext::new(51, "j", JsonMap::new(), None, CancellationToken::new())
+                    .with_morsel_owner(owner.clone());
+            let par_ctx =
+                StreamOperatorContext::new(&par_job, "j", None).with_task_id(Some(TaskId::new(1)));
+            let ser_job =
+                StreamJobContext::new(52, "j", JsonMap::new(), None, CancellationToken::new());
+            let ser_ctx = StreamOperatorContext::new(&ser_job, "j", None);
+
+            let mut par =
+                StreamJoinOperator::new("j", Arc::clone(&ls), Arc::clone(&rs), spec.clone())
+                    .unwrap();
+            let mut ser =
+                StreamJoinOperator::new("j", Arc::clone(&ls), Arc::clone(&rs), spec).unwrap();
+            par.enable_native_checkpoint().unwrap();
+            ser.enable_native_checkpoint().unwrap();
+
+            let mut par_out = EdgeCollector::new(par.output_ports().to_vec());
+            let mut ser_out = EdgeCollector::new(ser.output_ports().to_vec());
+            // Populate right first then stream left to exercise parallel left-semi/left-anti probing.
+            par.process_data("right", right.clone(), &par_ctx, &mut par_out)
+                .await
+                .unwrap();
+            ser.process_data("right", right.clone(), &ser_ctx, &mut ser_out)
+                .await
+                .unwrap();
+            par.process_data("left", left.clone(), &par_ctx, &mut par_out)
+                .await
+                .unwrap();
+            ser.process_data("left", left.clone(), &ser_ctx, &mut ser_out)
+                .await
+                .unwrap();
+            par.on_end(&par_ctx, &mut par_out).await.unwrap();
+            ser.on_end(&ser_ctx, &mut ser_out).await.unwrap();
+
+            assert_eq!(drain_records(&mut par_out), drain_records(&mut ser_out));
+            owner.close_and_drain().await.unwrap();
+        }
+    }
 }

@@ -6078,4 +6078,142 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].as_data().unwrap().num_rows(), 4);
     }
+
+    fn make_partitioned_f32_fixture(rows: usize) -> (SchemaRef, CrossSectionSpec, Batch) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("industry", DataType::Utf8, false),
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("f32_val", DataType::Float32, true),
+            Field::new("i64_val", DataType::Int64, true),
+        ]));
+        let mut spec = valid_spec();
+        spec.partition_by = vec!["industry".into()];
+        spec.allowed_lateness_micros = 500;
+        spec.outputs = vec![
+            CrossSectionOutputSpec::Winsorize {
+                primitive_version: 1,
+                input: "f32_val".into(),
+                output: "win32".into(),
+                min_samples: 1,
+                lower: 0.25,
+                upper: 0.75,
+            },
+            CrossSectionOutputSpec::MeanFill {
+                primitive_version: 1,
+                input: "f32_val".into(),
+                output: "fill32".into(),
+                min_samples: 1,
+            },
+            CrossSectionOutputSpec::Mean {
+                primitive_version: 1,
+                input: "i64_val".into(),
+                output: "mean64".into(),
+                min_samples: 1,
+            },
+        ];
+        let rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..rows).map(|i| i64::try_from(i / 60).unwrap() * 1_000 + 1_000),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("S{:03}", i % 60)),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("IND_{}", (i * 3) % 4)),
+                )),
+                Arc::new(UInt64Array::from_iter_values(
+                    (0..rows).map(|i| u64::try_from(i).unwrap()),
+                )),
+                Arc::new(
+                    (0..rows)
+                        .map(|i| {
+                            if i % 60 == 0 {
+                                Some(f32::NAN)
+                            } else if i % 19 == 0 {
+                                None
+                            } else {
+                                Some(f32::from(u16::try_from(i % 60).unwrap()) * 1.5_f32)
+                            }
+                        })
+                        .collect::<datafusion::arrow::array::Float32Array>(),
+                ),
+                Arc::new(
+                    (0..rows)
+                        .map(|i| (!i.is_multiple_of(17)).then(|| i64::try_from(i % 100).unwrap()))
+                        .collect::<datafusion::arrow::array::Int64Array>(),
+                ),
+            ],
+        )
+        .unwrap();
+        (
+            schema,
+            spec,
+            Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p9_s32_cross_section_parallel_partitioned_float32_winsorize_and_sync() {
+        use crate::CancellationToken;
+        use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+        let rows = 12_000_usize;
+        let (schema, spec, batch) = make_partitioned_f32_fixture(rows);
+
+        // 1. Batch parallel partitioned path preserves Float32 schema & NaN payloads.
+        let batch_op =
+            CrossSectionOperator::new("cs_par_b", Arc::clone(&schema), spec.clone()).unwrap();
+        let run = crate::RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+        let out_b = batch_op
+            .batch_records(
+                &BTreeMap::from([("input".into(), batch.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .unwrap();
+        assert_eq!(out_b.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        assert_eq!(out_b[0].schema().field(6).data_type(), &DataType::Float32);
+        assert_eq!(out_b[0].schema().field(7).data_type(), &DataType::Float32);
+
+        // 2. Async stream partitioned parallel path via morsel_pool.
+        let owner = JobMorselOwner::new(91, 2, Arc::default());
+        owner.set_worker_limit_for_test(2);
+        let job = crate::runtime::streaming::StreamJobContext::new(
+            91,
+            "cs",
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        )
+        .with_morsel_owner(owner.clone());
+        let ctx = StreamOperatorContext::new(&job, "cs_par_s", None)
+            .with_task_id(Some(crate::runtime::streaming::TaskId::new(1)));
+        let mut stream_op =
+            CrossSectionOperator::new("cs_par_s", Arc::clone(&schema), spec.clone()).unwrap();
+        let mut collector = crate::EdgeCollector::new(stream_op.output_ports().to_vec());
+        stream_op
+            .process_data("input", batch, &ctx, &mut collector)
+            .await
+            .unwrap();
+        stream_op
+            .on_watermark(EventTime::from_micros(300_000), &ctx, &mut collector)
+            .await
+            .unwrap();
+        let emitted: usize = collector
+            .drain("output")
+            .into_iter()
+            .map(|m| m.as_data().unwrap().num_rows())
+            .sum();
+        assert_eq!(emitted, rows);
+        owner.close_and_drain().await.unwrap();
+    }
 }

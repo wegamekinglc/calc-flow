@@ -2339,3 +2339,7 @@ pub(super) fn execute_multi_group_by(
     let (global_keys, merged) = merge_wide_parts(parts, spec)?;
     Some((vec![finalize_wide(spec, &global_keys, merged)], lanes))
 }
+
+#[cfg(test)]
+#[path = "group_by_multi_tests.rs"]
+mod tests;
