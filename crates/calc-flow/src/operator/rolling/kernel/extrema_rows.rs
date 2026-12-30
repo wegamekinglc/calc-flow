@@ -1,17 +1,95 @@
-//! Single Float64 Rows extrema, preserving each queue's tie and expiry rules.
+//! Single Float64 Rows extrema and unique scans, preserving tie and expiry rules.
+
+use datafusion::arrow::array::{ArrayRef, UInt64Array};
 
 use super::{
     Arc, DerivedBuilder, ExtremaValue, Float64Array, Float64Builder, FloatRowsExtrema,
-    OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork, ScanKind,
-    Statistic, TimedExtremaSample, TypedEntityState, TypedExtremaState, TypedFrame,
+    FloatRowsUnique, OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork,
+    ScanKind, Statistic, TimedExtremaSample, TypedEntityState, TypedExtremaState, TypedFrame,
     TypedGroupInput, TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState,
     UInt64Builder, append_float_extrema, internal_error, operator_error, valid_float64,
     visit_single_rows,
 };
 
+const STRIP: usize = 8;
+const PARALLEL_MIN_ROWS: usize = 65_536;
+
 #[cfg(test)]
 thread_local! {
     pub(super) static ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CycleMode {
+    Value,
+    Age,
+    Unique,
+}
+
+#[derive(Clone, Copy)]
+enum DirectScanKind {
+    Age { window: usize },
+    Unique { window: usize },
+}
+
+fn match_direct_scan<'a>(
+    plan: &RollingKernelPlan,
+    inputs: TypedRowInputs<'a>,
+    states_len: usize,
+) -> Option<(DirectScanKind, &'a Float64Array, u64)> {
+    let ([group], [output], [TypedGroupInput::Single(values)]) = (
+        plan.groups.as_slice(),
+        plan.outputs.as_slice(),
+        inputs.columns,
+    ) else {
+        return None;
+    };
+    if output.group != 0
+        || states_len > inputs.entity_ids.len() / 2
+        || output.storage != OutputStorage::Count
+    {
+        return None;
+    }
+    let kind = match (group, output.kind) {
+        (
+            TypedGroupPlan::Scan {
+                kind: ScanKind::Argmax | ScanKind::Argmin,
+                window,
+                storage: OutputStorage::Float64,
+                ..
+            },
+            TypedOutputKind::Scan(ScanKind::Argmax | ScanKind::Argmin),
+        ) => DirectScanKind::Age { window: *window },
+        (
+            TypedGroupPlan::Scan {
+                kind: ScanKind::UniqueCount,
+                window,
+                storage: OutputStorage::Float64,
+                ..
+            },
+            TypedOutputKind::Scan(ScanKind::UniqueCount),
+        ) => DirectScanKind::Unique { window: *window },
+        _ => return None,
+    };
+    Some((kind, values, output.min_periods))
+}
+
+/// Direct `UInt64Array` fast path for dense periodic `argmax`/`argmin`/`unique_count`
+/// scans, avoiding an unused `UInt64Builder` allocation on large batches.
+pub(super) fn try_fill_direct(
+    plan: &RollingKernelPlan,
+    inputs: TypedRowInputs<'_>,
+    states: &mut [Arc<TypedEntityState>],
+    observer: Option<&RollingMetricsRecorder>,
+) -> Option<ArrayRef> {
+    let (kind, values, minimum) = match_direct_scan(plan, inputs, states.len())?;
+    let (window, mode) = match kind {
+        DirectScanKind::Age { window } => (window, CycleMode::Age),
+        DirectScanKind::Unique { window } => (window, CycleMode::Unique),
+    };
+    let cycle = Cycle::prove(inputs, values, minimum, states, window, mode)?;
+    let out = cycle.eval_u64_direct(states, observer, mode);
+    Some(Arc::new(UInt64Array::new(out.into(), None)))
 }
 
 pub(super) fn try_fill(
@@ -60,6 +138,16 @@ pub(super) fn try_fill(
             TypedOutputKind::Scan(ScanKind::Argmax | ScanKind::Argmin),
             DerivedBuilder::Count(builder),
         ) => rows.fill_ages(*window, states, builder),
+        (
+            TypedGroupPlan::Scan {
+                kind: ScanKind::UniqueCount,
+                window,
+                storage: OutputStorage::Float64,
+                ..
+            },
+            TypedOutputKind::Scan(ScanKind::UniqueCount),
+            DerivedBuilder::Count(builder),
+        ) => rows.fill_unique(*window, states, builder),
         _ => Ok(false),
     }
 }
@@ -86,7 +174,8 @@ impl Rows<'_> {
             node,
             observer,
         } = self;
-        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, false) {
+        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, CycleMode::Value)
+        {
             let start = builder.values_slice().len();
             builder.append_value_n(0.0, values.len());
             let out = &mut builder.values_slice_mut()[start..];
@@ -128,17 +217,9 @@ impl Rows<'_> {
             node,
             observer,
         } = self;
-        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, true) {
-            let start = builder.values_slice().len();
-            builder.append_value_n(0, values.len());
-            let out = &mut builder.values_slice_mut()[start..];
-            return cycle.visit(states, observer, |id, group| {
-                let TypedWindowState::FloatRowsExtrema(state) = group else {
-                    unreachable!()
-                };
-                cycle.age_column(id, state, out);
-                Ok(())
-            });
+        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, CycleMode::Age) {
+            cycle.fill_u64_builder(states, builder, observer, CycleMode::Age);
+            return Ok(true);
         }
         visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
             #[cfg(test)]
@@ -161,6 +242,160 @@ impl Rows<'_> {
         })?;
         Ok(true)
     }
+
+    fn fill_unique(
+        self,
+        window: usize,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut UInt64Builder,
+    ) -> Result<bool> {
+        let Self {
+            inputs,
+            values,
+            minimum,
+            node,
+            observer,
+        } = self;
+        if let Some(cycle) =
+            Cycle::prove(inputs, values, minimum, states, window, CycleMode::Unique)
+        {
+            cycle.fill_u64_builder(states, builder, observer, CycleMode::Unique);
+            return Ok(true);
+        }
+        visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+            #[cfg(test)]
+            ROW_VISITS.set(ROW_VISITS.get() + 1);
+            let TypedWindowState::FloatRowsUnique(state) = group else {
+                return Err(internal_error("typed Float64 unique state mismatch"));
+            };
+            state.advance(valid_float64(values, row, false));
+            let count = (state.valid_count >= minimum).then(|| state.distinct_count());
+            builder.append_option(count);
+            Ok(())
+        })?;
+        Ok(true)
+    }
+}
+
+fn cycle_parallel_lanes(width: usize, rows: usize) -> usize {
+    if rows < PARALLEL_MIN_ROWS || width < 4 {
+        return 1;
+    }
+    let workers = tokio::runtime::Handle::try_current()
+        .map_or(1, |handle| handle.metrics().num_workers())
+        .min(8);
+    if workers < 2 {
+        return 1;
+    }
+    [8, 4, 2]
+        .into_iter()
+        .find(|&n| n <= workers && width.is_multiple_of(n) && rows / n >= 16_384)
+        .unwrap_or(1)
+}
+
+#[derive(Clone, Copy)]
+struct StripLayout<'a> {
+    values: &'a [f64],
+    width: usize,
+    ticks: usize,
+    j_start: usize,
+    out_stride: usize,
+    window_u64: u64,
+}
+
+fn eval_age_strip(
+    layout: StripLayout<'_>,
+    local_j: usize,
+    strip: &mut [Arc<TypedEntityState>],
+    out: &mut [u64],
+) {
+    let sw = strip.len();
+    let global_j = layout.j_start + local_j;
+    let mut states: Vec<&mut FloatRowsExtrema> = strip
+        .iter_mut()
+        .map(|entity| match &mut Arc::make_mut(entity).groups[0] {
+            TypedWindowState::FloatRowsExtrema(state) => state,
+            _ => unreachable!(),
+        })
+        .collect();
+    for tick in 0..layout.ticks {
+        let src = &layout.values[tick * layout.width + global_j..][..sw];
+        let dst = &mut out[tick * layout.out_stride + local_j..][..sw];
+        for ((state, &val), slot) in states.iter_mut().zip(src).zip(dst) {
+            *slot = state.advance_dense(val, layout.window_u64);
+        }
+    }
+}
+
+fn eval_unique_strip(
+    layout: StripLayout<'_>,
+    local_j: usize,
+    strip: &mut [Arc<TypedEntityState>],
+    out: &mut [u64],
+) {
+    let sw = strip.len();
+    let global_j = layout.j_start + local_j;
+    let mut states: Vec<&mut FloatRowsUnique> = strip
+        .iter_mut()
+        .map(|entity| match &mut Arc::make_mut(entity).groups[0] {
+            TypedWindowState::FloatRowsUnique(state) => state,
+            _ => unreachable!(),
+        })
+        .collect();
+    for tick in 0..layout.ticks {
+        let src = &layout.values[tick * layout.width + global_j..][..sw];
+        let dst = &mut out[tick * layout.out_stride + local_j..][..sw];
+        for ((state, &val), slot) in states.iter_mut().zip(src).zip(dst) {
+            *slot = state.advance_dense(val);
+        }
+    }
+}
+
+fn eval_u64_strips(
+    layout: StripLayout<'_>,
+    chunk: &mut [Arc<TypedEntityState>],
+    out: &mut [u64],
+    mode: CycleMode,
+) {
+    for local_j in (0..chunk.len()).step_by(STRIP) {
+        let sw = STRIP.min(chunk.len() - local_j);
+        let strip = &mut chunk[local_j..local_j + sw];
+        match mode {
+            CycleMode::Age => eval_age_strip(layout, local_j, strip, out),
+            CycleMode::Unique => eval_unique_strip(layout, local_j, strip, out),
+            CycleMode::Value => unreachable!("u64 strips handle Age and Unique only"),
+        }
+    }
+}
+
+fn interleave_u64_chunk(
+    dst: &mut [u64],
+    lanes: &[Vec<u64>],
+    stride: usize,
+    width: usize,
+    start_tick: usize,
+) {
+    let chunk_ticks = dst.len() / width;
+    for local_tick in 0..chunk_ticks {
+        let src_start = (start_tick + local_tick) * stride;
+        let dst_row = &mut dst[local_tick * width..(local_tick + 1) * width];
+        for (lane_idx, lane) in lanes.iter().enumerate() {
+            let off = lane_idx * stride;
+            dst_row[off..off + stride].copy_from_slice(&lane[src_start..src_start + stride]);
+        }
+    }
+}
+
+fn interleave_u64_parallel(lanes: &[Vec<u64>], stride: usize, width: usize, out: &mut [u64]) {
+    let ticks = out.len() / width;
+    let chunk_ticks = ticks.div_ceil(lanes.len());
+    let chunk_elems = chunk_ticks * width;
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst) in out.chunks_mut(chunk_elems).enumerate() {
+            let start_tick = chunk_idx * chunk_ticks;
+            scope.spawn(move || interleave_u64_chunk(dst, lanes, stride, width, start_tick));
+        }
+    });
 }
 
 struct Cycle<'a> {
@@ -178,7 +413,7 @@ impl<'a> Cycle<'a> {
         minimum: u64,
         states: &[Arc<TypedEntityState>],
         window: usize,
-        age: bool,
+        mode: CycleMode,
     ) -> Option<Self> {
         let width = states.len();
         let ids = inputs.entity_ids;
@@ -189,7 +424,7 @@ impl<'a> Cycle<'a> {
         // Keep row order whenever a counter might fail in the middle of a batch.
         if !states
             .iter()
-            .all(|entity| ready(entity, window, ticks, age))
+            .all(|entity| ready(entity, window, ticks, mode))
             || values.values().iter().any(|x| x.is_nan())
         {
             return None;
@@ -201,6 +436,98 @@ impl<'a> Cycle<'a> {
             ticks,
             window,
         })
+    }
+
+    fn prepare_entities(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        observer: Option<&RollingMetricsRecorder>,
+    ) {
+        let mut copied = 0;
+        for entity in states.iter_mut() {
+            copied += usize::from(Arc::strong_count(entity) > 1);
+            Arc::make_mut(entity).transition_count += self.ticks;
+        }
+        if let Some(recorder) = observer {
+            recorder.add(RollingWork::CopiedEntities, copied);
+            recorder.add(RollingWork::NumericRows, self.values.len());
+        }
+    }
+
+    fn eval_u64_into(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        out: &mut [u64],
+        observer: Option<&RollingMetricsRecorder>,
+        mode: CycleMode,
+    ) {
+        self.prepare_entities(states, observer);
+        let ticks = usize::try_from(self.ticks).expect("ticks fit usize");
+        let window_u64 = u64::try_from(self.window).expect("window fits u64");
+        let lanes = cycle_parallel_lanes(self.width, self.values.len());
+        if lanes <= 1 {
+            let layout = StripLayout {
+                values: self.values,
+                width: self.width,
+                ticks,
+                j_start: 0,
+                out_stride: self.width,
+                window_u64,
+            };
+            eval_u64_strips(layout, states, out, mode);
+            return;
+        }
+        let stride = self.width / lanes;
+        let lane_outs: Vec<Vec<u64>> = std::thread::scope(|scope| {
+            let handles = states
+                .chunks_mut(stride)
+                .enumerate()
+                .map(|(lane_idx, chunk)| {
+                    let layout = StripLayout {
+                        values: self.values,
+                        width: self.width,
+                        ticks,
+                        j_start: lane_idx * stride,
+                        out_stride: stride,
+                        window_u64,
+                    };
+                    scope.spawn(move || {
+                        let mut lane_out = vec![0_u64; ticks * stride];
+                        eval_u64_strips(layout, chunk, &mut lane_out, mode);
+                        lane_out
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("rolling scan lane worker panicked"))
+                .collect()
+        });
+        interleave_u64_parallel(&lane_outs, stride, self.width, out);
+    }
+
+    fn eval_u64_direct(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        observer: Option<&RollingMetricsRecorder>,
+        mode: CycleMode,
+    ) -> Vec<u64> {
+        let mut out = vec![0_u64; self.values.len()];
+        self.eval_u64_into(states, &mut out, observer, mode);
+        out
+    }
+
+    fn fill_u64_builder(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut UInt64Builder,
+        observer: Option<&RollingMetricsRecorder>,
+        mode: CycleMode,
+    ) {
+        let start = builder.values_slice().len();
+        builder.append_value_n(0, self.values.len());
+        let out = &mut builder.values_slice_mut()[start..];
+        self.eval_u64_into(states, out, observer, mode);
     }
 
     fn visit(
@@ -263,26 +590,22 @@ impl<'a> Cycle<'a> {
         state.values.pop_front();
         Ok(())
     }
-
-    fn age_column(&self, id: usize, state: &mut FloatRowsExtrema, out: &mut [u64]) {
-        for row in (id..out.len()).step_by(self.width) {
-            state.advance(state.position + 1, Some(self.values[row]));
-            out[row] = state.age().expect("dense sample leaves a candidate");
-        }
-    }
 }
 
-fn ready(entity: &TypedEntityState, window: usize, ticks: u64, age: bool) -> bool {
+fn ready(entity: &TypedEntityState, window: usize, ticks: u64, mode: CycleMode) -> bool {
     if entity.transition_count.checked_add(ticks).is_none() {
         return false;
     }
-    match (age, &*entity.groups) {
-        (true, [TypedWindowState::FloatRowsExtrema(state)]) => {
+    match (mode, &*entity.groups) {
+        (CycleMode::Age, [TypedWindowState::FloatRowsExtrema(state)]) => {
             state.window == window
                 && state.missing.is_empty()
                 && state.position.checked_add(ticks).is_some()
         }
-        (false, [TypedWindowState::Extrema(state)]) => value_queue_ready(state, window, ticks),
+        (CycleMode::Unique, [TypedWindowState::FloatRowsUnique(state)]) => state.window == window,
+        (CycleMode::Value, [TypedWindowState::Extrema(state)]) => {
+            value_queue_ready(state, window, ticks)
+        }
         _ => false,
     }
 }

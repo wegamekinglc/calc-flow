@@ -8,9 +8,9 @@ use datafusion::arrow::{
 };
 
 use super::{
-    EntityRow, TypedCumulativeState, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
-    TypedOutputPlan, column_base, ordered_error, read_atr, read_cumulative, read_macd, read_rsi,
-    write_atr, write_fields, write_macd, write_rsi,
+    EntityRow, TypedCumulativeState, TypedEwmaState, TypedGroupInput, TypedGroupPlan,
+    TypedOutputKind, TypedOutputPlan, column_base, ordered_error, read_atr, read_cumulative,
+    read_macd, read_rsi, save_ewma_states, write_atr, write_fields, write_macd, write_rsi,
 };
 use crate::{
     CalcFlowError, Result,
@@ -95,8 +95,48 @@ fn parallel_lanes(entities_len: usize, locals: &[usize], rows: usize) -> usize {
     parallel_lanes_min(entities_len, locals, rows, 65_536)
 }
 
+fn interleave_f64_chunk(
+    dst: &mut [f64],
+    lanes: &[&[f64]],
+    stride: usize,
+    width: usize,
+    start_tick: usize,
+) {
+    let chunk_ticks = dst.len() / width;
+    for local_tick in 0..chunk_ticks {
+        let src_start = (start_tick + local_tick) * stride;
+        let dst_row = &mut dst[local_tick * width..(local_tick + 1) * width];
+        for (lane_idx, src) in lanes.iter().enumerate() {
+            let off = lane_idx * stride;
+            dst_row[off..off + stride].copy_from_slice(&src[src_start..src_start + stride]);
+        }
+    }
+}
+
+fn interleave_f64_dense_parallel(lanes: &[&[f64]], stride: usize, total_rows: usize) -> ArrayRef {
+    let width = stride * lanes.len();
+    let ticks = total_rows / width;
+    let chunk_ticks = ticks.div_ceil(lanes.len());
+    let chunk_elems = chunk_ticks * width;
+    let mut values = vec![0.0_f64; total_rows];
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst) in values.chunks_mut(chunk_elems).enumerate() {
+            let start_tick = chunk_idx * chunk_ticks;
+            scope.spawn(move || interleave_f64_chunk(dst, lanes, stride, width, start_tick));
+        }
+    });
+    Arc::new(Float64Array::new(values.into(), None))
+}
+
 fn interleave_float_lanes(lane_outputs: &[FloatOut], stride: usize, total_rows: usize) -> ArrayRef {
     let any_nulls = lane_outputs.iter().any(|out| out.valid.is_some());
+    if !any_nulls && lane_outputs.len() >= 2 && total_rows >= 250_000 {
+        let slices: Vec<&[f64]> = lane_outputs
+            .iter()
+            .map(|out| out.values.as_slice())
+            .collect();
+        return interleave_f64_dense_parallel(&slices, stride, total_rows);
+    }
     let mut values = Vec::with_capacity(total_rows);
     let mut valid = any_nulls.then(|| BooleanBufferBuilder::new(total_rows));
     let ticks = lane_outputs[0].values.len() / stride;
@@ -175,12 +215,13 @@ pub(in super::super) fn try_fill_indicators_fast(
     table: &mut StateTable,
     args: &BatchFastArgs<'_>,
 ) -> Result<Option<Vec<ArrayRef>>> {
-    const HANDLERS: [FastHandler; 5] = [
+    const HANDLERS: [FastHandler; 6] = [
         try_fill_rsi,
         try_fill_atr,
         try_fill_macd,
         try_fill_lag1_f64,
         try_fill_cumulative_f64,
+        try_fill_ewma,
     ];
     for handler in HANDLERS {
         if let Some(cols) = handler(table, args)? {
@@ -679,6 +720,13 @@ fn run_macd_lane(
 
 fn interleave_float_refs(lane_outputs: &[&FloatOut], stride: usize, total_rows: usize) -> ArrayRef {
     let any_nulls = lane_outputs.iter().any(|out| out.valid.is_some());
+    if !any_nulls && lane_outputs.len() >= 2 && total_rows >= 250_000 {
+        let slices: Vec<&[f64]> = lane_outputs
+            .iter()
+            .map(|out| out.values.as_slice())
+            .collect();
+        return interleave_f64_dense_parallel(&slices, stride, total_rows);
+    }
     let mut values = Vec::with_capacity(total_rows);
     let mut valid = any_nulls.then(|| BooleanBufferBuilder::new(total_rows));
     let ticks = lane_outputs[0].values.len() / stride;
@@ -1093,6 +1141,315 @@ fn run_cum_lane(
     Ok(outs)
 }
 
+const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+#[inline]
+fn all_finite_f64(values: &[f64]) -> bool {
+    values
+        .iter()
+        .all(|v| (v.to_bits() & F64_EXP_MASK) != F64_EXP_MASK)
+}
+
+fn match_ewma_plan<'a>(args: &'a BatchFastArgs<'_>) -> Option<(TypedEwmaState, &'a Float64Array)> {
+    let [
+        TypedGroupPlan::Ewma {
+            alpha, cumulative, ..
+        },
+    ] = args.groups
+    else {
+        return None;
+    };
+    let [TypedGroupInput::Single(input)] = args.inputs else {
+        return None;
+    };
+    let ok = !args.outputs.is_empty()
+        && args.outputs.iter().all(|o| {
+            o.group == 0 && o.kind == TypedOutputKind::Ewma && o.storage == OutputStorage::Float64
+        });
+    ok.then(|| (TypedEwmaState::new(*alpha, *cumulative), input))
+}
+
+fn try_fill_ewma(
+    table: &mut StateTable,
+    args: &BatchFastArgs<'_>,
+) -> Result<Option<Vec<ArrayRef>>> {
+    let Some((seed, input)) = match_ewma_plan(args) else {
+        return Ok(None);
+    };
+    let mut states = args
+        .resolved
+        .iter()
+        .map(|&entity| seed.load(table, entity, 1))
+        .collect::<Result<Vec<_>>>()?;
+    let arrays = eval_ewma_dispatch(&mut states, args, input)?;
+    save_ewma_states(table, args.resolved, states)?;
+    Ok(Some(arrays))
+}
+
+fn eval_ewma_dispatch(
+    states: &mut [TypedEwmaState],
+    args: &BatchFastArgs<'_>,
+    input: &Float64Array,
+) -> Result<Vec<ArrayRef>> {
+    let lanes = parallel_lanes_min(args.resolved.len(), args.locals, args.input_rows, 250_000);
+    if lanes > 1 {
+        eval_ewma_parallel(states, args, input, lanes)
+    } else {
+        eval_ewma_serial(states, args, input)
+    }
+}
+
+fn ewma_dense_count(states: &[TypedEwmaState], min_periods: u64, ticks: usize) -> Option<u64> {
+    let first = states.first()?;
+    if first.valid_count == 0
+        || first.valid_count < min_periods
+        || first.alpha.to_bits() == 1.0_f64.to_bits()
+    {
+        return None;
+    }
+    let ticks_u64 = u64::try_from(ticks).ok()?;
+    first.valid_count.checked_add(ticks_u64)?;
+    let uniform_finite = states
+        .iter()
+        .all(|s| s.valid_count == first.valid_count && s.value.is_finite());
+    uniform_finite.then_some(first.valid_count)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "cumulative mean uses the released Float64 sample count conversion"
+)]
+#[inline]
+fn step_ewma_vals_tick(
+    vals: &mut [f64],
+    src: &[f64],
+    next_count: u64,
+    cumulative: bool,
+    alpha: f64,
+    out: &mut Vec<f64>,
+) {
+    if cumulative {
+        let denom = next_count as f64;
+        for (v, &sample) in vals.iter_mut().zip(src) {
+            let diff = sample - *v;
+            *v = if diff.is_finite() {
+                *v + diff / denom
+            } else {
+                let w = 1.0 / denom;
+                *v * (1.0 - w) + sample * w
+            };
+        }
+    } else {
+        for (v, &sample) in vals.iter_mut().zip(src) {
+            *v += alpha * (sample - *v);
+        }
+    }
+    out.extend_from_slice(vals);
+}
+
+fn run_ewma_dense_burst(
+    states: &mut [TypedEwmaState],
+    values: &[f64],
+    geom: (usize, usize, usize),
+    tick: &mut usize,
+    mut count: u64,
+    out: &mut Vec<f64>,
+) {
+    let (width, start, ticks) = geom;
+    let stride = states.len();
+    let alpha = states[0].alpha;
+    let cumulative = states[0].cumulative;
+    let mut vals: Vec<f64> = states.iter().map(|s| s.value).collect();
+    while *tick < ticks {
+        let src = &values[*tick * width + start..][..stride];
+        if !all_finite_f64(src) {
+            break;
+        }
+        count += 1;
+        step_ewma_vals_tick(&mut vals, src, count, cumulative, alpha, out);
+        *tick += 1;
+    }
+    for (state, val) in states.iter_mut().zip(vals) {
+        state.value = val;
+        state.valid_count = count;
+    }
+}
+
+fn step_ewma_scalar_tick(
+    states: &mut [TypedEwmaState],
+    input: &Float64Array,
+    row_base: usize,
+    outputs: &[TypedOutputPlan],
+    node_id: &str,
+    outs: &mut [FloatOut],
+) -> std::result::Result<(), (usize, CalcFlowError)> {
+    for (off, state) in states.iter_mut().enumerate() {
+        let row = row_base + off;
+        state
+            .update(valid_float64(input, row, false), node_id)
+            .map_err(|err| (row, err))?;
+        for (out, plan) in outs.iter_mut().zip(outputs) {
+            out.push_opt((state.valid_count >= plan.min_periods).then_some(state.value));
+        }
+    }
+    Ok(())
+}
+
+fn run_ewma_single_dense_lane(
+    states: &mut [TypedEwmaState],
+    input: &Float64Array,
+    width: usize,
+    start: usize,
+    ticks: usize,
+    output: TypedOutputPlan,
+    node_id: &str,
+) -> std::result::Result<FloatOut, (usize, CalcFlowError)> {
+    let stride = states.len();
+    let values = input.values();
+    let mut out = FloatOut::with_capacity(ticks * stride);
+    let mut tick = 0_usize;
+    while tick < ticks {
+        if out.valid.is_none()
+            && let Some(count) = ewma_dense_count(states, output.min_periods, ticks - tick)
+        {
+            run_ewma_dense_burst(
+                states,
+                values,
+                (width, start, ticks),
+                &mut tick,
+                count,
+                &mut out.values,
+            );
+            if tick == ticks {
+                break;
+            }
+        }
+        step_ewma_scalar_tick(
+            states,
+            input,
+            tick * width + start,
+            std::slice::from_ref(&output),
+            node_id,
+            std::slice::from_mut(&mut out),
+        )?;
+        tick += 1;
+    }
+    Ok(out)
+}
+
+fn run_ewma_lane(
+    states: &mut [TypedEwmaState],
+    input: &Float64Array,
+    outputs: &[TypedOutputPlan],
+    width: usize,
+    start: usize,
+    ticks: usize,
+    node_id: &str,
+) -> std::result::Result<Vec<FloatOut>, (usize, CalcFlowError)> {
+    if let [output] = outputs
+        && input.null_count() == 0
+    {
+        return run_ewma_single_dense_lane(states, input, width, start, ticks, *output, node_id)
+            .map(|out| vec![out]);
+    }
+    let stride = states.len();
+    let mut outs: Vec<FloatOut> = (0..outputs.len())
+        .map(|_| FloatOut::with_capacity(ticks * stride))
+        .collect();
+    for tick in 0..ticks {
+        step_ewma_scalar_tick(
+            states,
+            input,
+            tick * width + start,
+            outputs,
+            node_id,
+            &mut outs,
+        )?;
+    }
+    Ok(outs)
+}
+
+fn eval_ewma_periodic_serial(
+    states: &mut [TypedEwmaState],
+    args: &BatchFastArgs<'_>,
+    input: &Float64Array,
+) -> Result<Vec<ArrayRef>> {
+    let width = states.len();
+    let ticks = args.input_rows / width;
+    let rem = args.input_rows % width;
+    let mut outs = run_ewma_lane(states, input, args.outputs, width, 0, ticks, args.node_id)
+        .map_err(|(_, err)| err)?;
+    if rem > 0 {
+        step_ewma_scalar_tick(
+            &mut states[..rem],
+            input,
+            ticks * width,
+            args.outputs,
+            args.node_id,
+            &mut outs,
+        )
+        .map_err(|(_, err)| err)?;
+    }
+    Ok(outs.into_iter().map(FloatOut::finish).collect())
+}
+
+fn eval_ewma_serial(
+    states: &mut [TypedEwmaState],
+    args: &BatchFastArgs<'_>,
+    input: &Float64Array,
+) -> Result<Vec<ArrayRef>> {
+    let width = states.len();
+    if width > 0 && args.locals.len() == width && args.input_rows > width {
+        return eval_ewma_periodic_serial(states, args, input);
+    }
+    let mut outs: Vec<FloatOut> = (0..args.outputs.len())
+        .map(|_| FloatOut::with_capacity(args.input_rows))
+        .collect();
+    for (row, local) in args.row_locals().enumerate() {
+        let state = &mut states[local];
+        state.update(valid_float64(input, row, false), args.node_id)?;
+        for (out, plan) in outs.iter_mut().zip(args.outputs) {
+            out.push_opt((state.valid_count >= plan.min_periods).then_some(state.value));
+        }
+    }
+    Ok(outs.into_iter().map(FloatOut::finish).collect())
+}
+
+fn eval_ewma_parallel(
+    states: &mut [TypedEwmaState],
+    args: &BatchFastArgs<'_>,
+    input: &Float64Array,
+    lanes: usize,
+) -> Result<Vec<ArrayRef>> {
+    let width = states.len();
+    let stride = width / lanes;
+    let ticks = args.input_rows / width;
+    let lane_res =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(lanes);
+            for (lane_idx, chunk) in states.chunks_mut(stride).enumerate() {
+                let start = lane_idx * stride;
+                let outputs = args.outputs;
+                let node_id = args.node_id;
+                handles.push(scope.spawn(move || {
+                    run_ewma_lane(chunk, input, outputs, width, start, ticks, node_id)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("ewma lane worker panicked"))
+                .collect::<Vec<_>>()
+        });
+    let lane_vecs = pick_earliest_error(lane_res)?;
+    let arrays = (0..args.outputs.len())
+        .map(|col_idx| {
+            let col_lanes: Vec<&FloatOut> = lane_vecs.iter().map(|v| &v[col_idx]).collect();
+            interleave_float_refs(&col_lanes, stride, args.input_rows)
+        })
+        .collect();
+    Ok(arrays)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1274,6 +1631,14 @@ mod tests {
                 5,
                 json!({"kind":"cumulative_sum","primitive_version":1,"input":"px","output":"csum","min_periods":1}),
             ),
+            (
+                5,
+                json!({"kind":"cumulative_mean","primitive_version":1,"input":"px","output":"cmean","min_periods":1}),
+            ),
+            (
+                5,
+                json!({"kind":"ewma","primitive_version":1,"input":"px","output":"ema","span":5,"min_periods":1}),
+            ),
         ] {
             let spec = rolling_spec(&json!([output]), layout);
             let mut whole = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
@@ -1453,5 +1818,82 @@ mod tests {
             5,
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_ewma_and_average_match_serial_with_nulls_and_infs() {
+        assert_stream_matches_serial_warm(
+            &json!([{"kind":"cumulative_mean","primitive_version":1,"input":"px","output":"avg","min_periods":1}]),
+            5,
+            262_144,
+        )
+        .await;
+        assert_stream_matches_serial_warm(
+            &json!([{"kind":"cumulative_mean","primitive_version":1,"input":"px","output":"avg","min_periods":5}]),
+            5,
+            262_144,
+        )
+        .await;
+        assert_stream_matches_serial_warm(
+            &json!([{"kind":"ewma","primitive_version":1,"input":"px","output":"ema","span":9,"min_periods":1}]),
+            5,
+            262_144,
+        )
+        .await;
+        // Also verify dense finite periodic batches (no nulls) and infinities match serial bit-for-bit.
+        let schema = ohlc_schema();
+        for output in [
+            json!([{"kind":"cumulative_mean","primitive_version":1,"input":"px","output":"avg","min_periods":1}]),
+            json!([{"kind":"ewma","primitive_version":1,"input":"px","output":"ema","span":7,"min_periods":3}]),
+        ] {
+            let spec = rolling_spec(&output, 5);
+            let batches = vec![
+                ohlc_batch(
+                    &schema,
+                    BatchSpec {
+                        rows: 16,
+                        entities: 16,
+                        start_row: 0,
+                        with_nulls: false,
+                        infs: &[],
+                    },
+                ),
+                ohlc_batch(
+                    &schema,
+                    BatchSpec {
+                        rows: 262_144,
+                        entities: 16,
+                        start_row: 16,
+                        with_nulls: false,
+                        infs: &[1024],
+                    },
+                ),
+                ohlc_batch(
+                    &schema,
+                    BatchSpec {
+                        rows: 262_144,
+                        entities: 16,
+                        start_row: 262_160,
+                        with_nulls: false,
+                        infs: &[],
+                    },
+                ),
+            ];
+            let mut par_op = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
+            let mut ser_op = RollingOperator::new("r", Arc::clone(&schema), spec).unwrap();
+            let par_out = run_batches(&mut par_op, batches.clone(), 1).await.unwrap();
+            let ser_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let ser_out = tokio::task::spawn_blocking(move || {
+                ser_rt
+                    .block_on(run_batches(&mut ser_op, batches, 2))
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(par_out, ser_out, "{output}");
+        }
     }
 }

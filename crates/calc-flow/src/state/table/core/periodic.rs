@@ -2167,4 +2167,128 @@ mod tests {
             assert_dense_single_sum_case(case_name, mid_special, nan_as_value);
         }
     }
+
+    fn assert_exact_scaled_single_case(label: &str, values: &Float64Array) {
+        let (mut single_table, order) = warm_single_sum_fixture();
+        let mut single_ref = single_table.clone();
+        let ref_outs = eval_single_sum_reference(&mut single_ref, &order, values, false);
+        single_table.begin().unwrap();
+        let mut lanes = single_table
+            .split_numeric_cycle(&order, values, false, 2, |_| Ok(()))
+            .unwrap();
+        for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            let mut out = Vec::with_capacity(lane.row_count());
+            let mut nulls = vec![false; lane.row_count()];
+            lane.evaluate_single_sum(
+                1,
+                &mut out,
+                &mut |pos| nulls[pos] = true,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+            lane.install(&mut single_table);
+            assert_dual_lane_outputs(label, lane_idx, out, nulls, &ref_outs[lane_idx]);
+        }
+        single_table.commit().unwrap();
+        assert_eq!(
+            single_table.canonical_state_for_test(),
+            single_ref.canonical_state_for_test(),
+            "{label} single state mismatch"
+        );
+    }
+
+    fn warm_dual_mean_fixture() -> (StateTable, [crate::state::EntityId; 4], super::DualMeanSpec) {
+        let mut dual_table = StateTable::with_checkpointing(true);
+        let col = dual_table.add_numeric_rows_column("fast", 5);
+        assert_eq!(dual_table.add_numeric_window(col, 20), 1);
+        dual_table.begin().unwrap();
+        let order = [b"a", b"b", b"c", b"d"].map(|key| {
+            dual_table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let spec = super::DualMeanSpec {
+            left_group: 0,
+            left_min: 5,
+            right_group: 1,
+            right_min: 20,
+        };
+        let warm = Float64Array::from_iter_values((0..40).map(|i| f64::from(i % 7) * 0.5));
+        dual_table
+            .write_numeric_dual_mean_diff_fast(0, &order, &[0, 1, 2, 3], &warm, false, spec)
+            .unwrap();
+        dual_table.commit().unwrap();
+        (dual_table, order, spec)
+    }
+
+    fn assert_exact_scaled_dual_case(label: &str, values: &Float64Array) {
+        let (mut dual_table, dual_order, spec) = warm_dual_mean_fixture();
+        let mut dual_ref = dual_table.clone();
+        dual_ref.begin().unwrap();
+        let mut ref_lanes = dual_ref
+            .split_numeric_cycle(&dual_order, values, false, 2, |_| Ok(()))
+            .unwrap();
+        let mut dual_ref_outs = Vec::new();
+        for lane in &mut ref_lanes {
+            let mut out = Vec::with_capacity(lane.row_count());
+            lane.evaluate(
+                |_| Ok(()),
+                |stats| {
+                    let ok = stats[0].valid_count >= 5 && stats[1].valid_count >= 20;
+                    out.push(ok.then(|| stats[0].mean() - stats[1].mean()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            lane.install(&mut dual_ref);
+            dual_ref_outs.push(out);
+        }
+        dual_ref.commit().unwrap();
+
+        dual_table.begin().unwrap();
+        let mut dual_lanes = dual_table
+            .split_numeric_cycle(&dual_order, values, false, 2, |_| Ok(()))
+            .unwrap();
+        for (lane_idx, lane) in dual_lanes.iter_mut().enumerate() {
+            let mut out = Vec::with_capacity(lane.row_count());
+            let mut nulls = vec![false; lane.row_count()];
+            lane.evaluate_dual_mean_difference(
+                spec,
+                &mut out,
+                &mut |pos| nulls[pos] = true,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+            lane.install(&mut dual_table);
+            assert_dual_lane_outputs(label, lane_idx, out, nulls, &dual_ref_outs[lane_idx]);
+        }
+        dual_table.commit().unwrap();
+        assert_eq!(
+            dual_table.canonical_state_for_test(),
+            dual_ref.canonical_state_for_test(),
+            "{label} dual state mismatch"
+        );
+    }
+
+    #[test]
+    fn exact_scaled_single_and_dual_mean_match_compensated_reference() {
+        let exact_vals = Float64Array::from_iter_values((0..640).map(|i| match i % 29 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => -12.5,
+            3 => 1024.0 + 0.000_976_562_5, // 1/1024
+            _ => f64::from(i % 100) * 0.25 - 10.0,
+        }));
+        let mixed_vals = Float64Array::from_iter_values((0..640).map(|i| {
+            if i == 320 {
+                1.0 / 3.0 // non-exact triggers compensated fallback mid-batch
+            } else {
+                f64::from(i % 64) * 0.125
+            }
+        }));
+        for (label, values) in [("exact", exact_vals), ("mixed", mixed_vals)] {
+            assert_exact_scaled_single_case(label, &values);
+            assert_exact_scaled_dual_case(label, &values);
+        }
+    }
 }

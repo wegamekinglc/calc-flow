@@ -10,6 +10,8 @@ thread_local! {
     pub(super) static UTF8_LAG_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+const PARALLEL_PROOF_MIN_ROWS: usize = 262_144;
+
 /// Callers validate time and sequence nulls and check record boundaries.
 /// Strictly increasing entities break every time tie inside a cycle. Time
 /// must advance at each wrap, including the start of a partial final cycle.
@@ -25,7 +27,67 @@ pub(super) fn proves_periodic_order(times: &[i64], entities: &StringArray) -> bo
     let Some(period) = ordered_period_candidate(entities) else {
         return false;
     };
+    if let Some(proven) = try_prove_periodic_order_parallel(times, entities, period) {
+        return proven;
+    }
     times_follow_cycles(times, period) && keys_repeat(entities, period)
+}
+
+fn periodic_proof_lanes(rows: usize, period: usize) -> usize {
+    if rows < PARALLEL_PROOF_MIN_ROWS {
+        return 1;
+    }
+    let workers = tokio::runtime::Handle::try_current()
+        .map_or(1, |handle| handle.metrics().num_workers())
+        .min(4);
+    let cycles = rows / period;
+    workers.min(cycles / 64)
+}
+
+fn prove_periodic_tail(times: &[i64], entities: &StringArray, period: usize, full: usize) -> bool {
+    if full == times.len() {
+        return true;
+    }
+    times[full - 1] < times[full]
+        && times[full..].is_sorted()
+        && (full..times.len()).all(|row| entities.value(row) == entities.value(row - period))
+}
+
+fn try_prove_periodic_order_parallel(
+    times: &[i64],
+    entities: &StringArray,
+    period: usize,
+) -> Option<bool> {
+    let lanes = periodic_proof_lanes(times.len(), period);
+    if lanes < 2 {
+        return None;
+    }
+    let offsets = entities.value_offsets();
+    let displacement = offsets[period] - offsets[0];
+    let cycles = times.len() / period;
+    let chunk_cycles = cycles.div_ceil(lanes);
+    #[cfg(test)]
+    UTF8_LAG_CHECKS.set(UTF8_LAG_CHECKS.get() + 1);
+    let all_ok = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let c_start = lane * chunk_cycles;
+            let c_end = ((lane + 1) * chunk_cycles).min(cycles);
+            if c_start >= c_end {
+                continue;
+            }
+            let start = c_start * period;
+            let end = c_end * period;
+            handles.push(scope.spawn(move || {
+                let boundary_ok = start == 0 || times[start - 1] < times[start];
+                boundary_ok
+                    && times_follow_cycles(&times[start..end], period)
+                    && verify_utf8_period_slice(entities, period, displacement, start..end)
+            }));
+        }
+        handles.into_iter().all(|h| h.join().unwrap_or(false))
+    });
+    Some(all_ok && prove_periodic_tail(times, entities, period, cycles * period))
 }
 
 // The caller has checked the first pair. Reject a changed final group
@@ -230,5 +292,37 @@ mod tests {
             disp,
             512..1_024
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_proves_periodic_order_matches_serial_and_catches_faults() {
+        use super::proves_periodic_order;
+
+        let period = 64_usize;
+        let base: Vec<String> = (0..period).map(|i| format!("S{i:03}")).collect();
+        let rows = 262_144 + 17;
+        let mut times: Vec<i64> = (0..rows)
+            .map(|r| i64::try_from(r / period).unwrap() * 10)
+            .collect();
+        let keys: Vec<&str> = (0..rows).map(|r| base[r % period].as_str()).collect();
+        let arr = StringArray::from_iter_values(keys.iter().copied());
+        assert!(proves_periodic_order(&times, &arr));
+
+        // Fault on chunk boundary (equal timestamp across cycle boundary).
+        let boundary = (rows / period / 4) * period;
+        times[boundary] = times[boundary - 1];
+        assert!(!proves_periodic_order(&times, &arr));
+        times[boundary] = times[boundary - 1] + 10;
+
+        // Fault inside trailing partial cycle.
+        times[rows - 1] = times[rows - 2] - 1;
+        assert!(!proves_periodic_order(&times, &arr));
+        times[rows - 1] = times[rows - 2];
+
+        // Fault in entity payload inside a middle chunk.
+        let mut bad_keys = keys;
+        bad_keys[boundary + 3] = "ZZZ";
+        let bad_arr = StringArray::from_iter_values(bad_keys);
+        assert!(!proves_periodic_order(&times, &bad_arr));
     }
 }

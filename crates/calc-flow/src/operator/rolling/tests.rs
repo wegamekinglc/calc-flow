@@ -4136,8 +4136,8 @@ fn incremental_scan_memory_estimate_covers_allocated_capacity() {
     let IncrementalScanState::UniqueFloat64 { state, .. } = &unique else {
         unreachable!()
     };
-    let unique_minimum = state.recent.capacity() * size_of::<u64>()
-        + state.counts.capacity() * size_of::<(u64, usize)>();
+    let unique_minimum = state.heap_bytes();
+    assert!(unique_minimum >= size_of::<SmallFloatUnique>());
     assert!(unique.estimated_bytes() >= unique_minimum);
 }
 

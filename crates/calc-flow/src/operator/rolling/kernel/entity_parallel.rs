@@ -925,7 +925,13 @@ fn retained_aux_group_work(state: &TypedWindowState) -> Option<usize> {
         TypedWindowState::Count(state) => Some(state.samples.len()),
         TypedWindowState::ValueExtrema(state) => Some(state.values.len()),
         TypedWindowState::FloatRowsExtrema(state) => Some(state.retained_rows),
-        TypedWindowState::FloatRowsUnique(state) => Some(state.recent.len()),
+        TypedWindowState::FloatRowsUnique(state) => Some(state.retained_len()),
+        _ => retained_scan_or_lag_work(state),
+    }
+}
+
+fn retained_scan_or_lag_work(state: &TypedWindowState) -> Option<usize> {
+    match state {
         TypedWindowState::Scan(state) => Some(state.recent.len()),
         TypedWindowState::ValueScan(state) => Some(state.values.len()),
         TypedWindowState::Lag(state) => Some(state.history.len()),
