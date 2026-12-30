@@ -218,6 +218,15 @@ class _IsolatedValuesView(_IsolatedMappingView, ValuesView[Any]):
             yield self._mapping[key]
 
 
+_IMMUTABLE_JSON_SCALARS = (type(None), bool, int, float, str)
+
+
+def _isolate_json_value(value: Any) -> Any:
+    if type(value) in _IMMUTABLE_JSON_SCALARS:
+        return value
+    return deepcopy(value)
+
+
 class _IsolatedJsonMapping(Mapping[str, Any]):
     """Own a normalized JSON tree and isolate every value read."""
 
@@ -227,12 +236,12 @@ class _IsolatedJsonMapping(Mapping[str, Any]):
         self._data = data
 
     def __getitem__(self, key: str) -> Any:
-        return deepcopy(self._data[key])
+        return _isolate_json_value(self._data[key])
 
     def get(self, key: str, default: Any = None) -> Any:
         missing = object()
         value = self._data.get(key, missing)
-        return default if value is missing else deepcopy(value)
+        return default if value is missing else _isolate_json_value(value)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._data)
@@ -259,7 +268,7 @@ class _IsolatedJsonMapping(Mapping[str, Any]):
         return _IsolatedValuesView(MappingProxyType(self))
 
     def copy(self) -> dict[str, Any]:
-        return dict(self)
+        return {key: _isolate_json_value(value) for key, value in self._data.items()}
 
     def __or__(self, other: Any) -> Any:
         return self.copy() | other
@@ -602,6 +611,9 @@ class SourceBinding:
         await self.source.close()
 
 
+_ORIGINAL_SOURCE_NATIVE_NEXT = SourceBinding._native_next
+
+
 def _arrow_source_binding(
     data: TableData,
     budget: EdgeBudget,
@@ -746,6 +758,9 @@ class SinkBinding:
 
     async def _native_close(self) -> None:
         await self.sink.close()
+
+
+_ORIGINAL_SINK_NATIVE_WRITE = SinkBinding._native_write
 
 
 @dataclass(frozen=True, slots=True)

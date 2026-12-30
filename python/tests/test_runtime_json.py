@@ -99,6 +99,44 @@ def test_proxy_snapshots_preserve_union_precedence_and_isolation(
         [] | mapping
 
 
+def test_isolated_json_mapping_avoids_deepcopy_for_immutable_scalars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import calc_flow.runtime as runtime_module
+
+    original_deepcopy = runtime_module.deepcopy
+    copied_values: list[object] = []
+
+    def tracking_deepcopy(value: object) -> object:
+        copied_values.append(value)
+        return original_deepcopy(value)
+
+    cursor = Cursor(
+        b"1",
+        {
+            "rows": 1024,
+            "flag": True,
+            "ratio": 1.5,
+            "name": "quote",
+            "empty": None,
+            "nested": {"items": [1, 2]},
+        },
+    )
+    monkeypatch.setattr(runtime_module, "deepcopy", tracking_deepcopy)
+    assert cursor.payload["rows"] == 1024
+    assert cursor.payload.get("flag") is True
+    assert cursor.payload["ratio"] == 1.5
+    assert cursor.payload["name"] == "quote"
+    assert cursor.payload["empty"] is None
+    assert copied_values == []
+
+    nested = cursor.payload["nested"]
+    assert nested == {"items": [1, 2]}
+    assert len(copied_values) == 1
+    nested["items"].append(3)
+    assert cursor.payload["nested"] == {"items": [1, 2]}
+
+
 @pytest.mark.parametrize("view_name", ("keys", "items", "values"))
 @pytest.mark.parametrize("empty", (False, True))
 def test_json_views_preserve_forward_and_reverse_order(

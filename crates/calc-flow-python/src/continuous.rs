@@ -16,14 +16,17 @@ use pyo3::{
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{PyAny, PyBool, PyCFunction, PyDict, PyDictMethods, PyList, PyTuple, PyType},
+    types::{PyAny, PyBool, PyBytes, PyCFunction, PyDict, PyDictMethods, PyList, PyTuple, PyType},
 };
 
 use crate::{
     batch::PyBatch,
     config::PythonRoot,
     pipeline::PyStreamExecutionPlan,
-    runtime::{PythonAsyncContext, PythonAwaitRegistry, call_python_in_context, python_json},
+    runtime::{
+        PythonAsyncContext, PythonAwaitRegistry, call_python_in_context, call_python_on_loop,
+        python_json, python_json_mapping,
+    },
 };
 
 const SAFE_EXCEPTION_STORAGE: &str = "_calc_flow_safe_fields";
@@ -418,17 +421,227 @@ fn source_event_from_tuple(
     }
 }
 
+fn decode_source_event_bound(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+) -> calc_flow::Result<Option<calc_flow::SourceEvent>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    let value = value
+        .cast::<PyTuple>()
+        .map_err(|_| connector_error("source.next", "invalid source event"))?;
+    source_event_from_tuple(py, value).map(Some)
+}
+
 fn decode_source_event(value: &Py<PyAny>) -> calc_flow::Result<Option<calc_flow::SourceEvent>> {
-    Python::attach(|py| {
-        let value = value.bind(py);
-        if value.is_none() {
-            return Ok(None);
-        }
-        let value = value
-            .cast::<PyTuple>()
-            .map_err(|_| connector_error("source.next", "invalid source event"))?;
-        source_event_from_tuple(py, value).map(Some)
-    })
+    Python::attach(|py| decode_source_event_bound(py, value.bind(py)))
+}
+
+struct SourceEventTypes {
+    data: Arc<PythonRoot>,
+    watermark: Arc<PythonRoot>,
+    idle: Arc<PythonRoot>,
+    datetime_micros: Arc<PythonRoot>,
+}
+
+#[derive(Clone)]
+struct DirectSourceHooks {
+    source: Arc<PythonRoot>,
+    types: Arc<SourceEventTypes>,
+}
+
+fn decode_direct_cursor(
+    py: Python<'_>,
+    cursor: &Bound<'_, PyAny>,
+) -> calc_flow::Result<calc_flow::Cursor> {
+    let source_id = cursor
+        .getattr(intern!(py, "source_id"))
+        .and_then(|item| item.extract::<Option<String>>())
+        .map_err(|error| connector_error("source.next", error))?;
+    let order = cursor
+        .getattr(intern!(py, "order"))
+        .map_err(|error| connector_error("source.next", error))?
+        .cast::<PyBytes>()
+        .map_err(|error| connector_error("source.next", error))?
+        .as_bytes()
+        .to_vec();
+    let payload_obj = cursor
+        .getattr(intern!(py, "payload"))
+        .map_err(|error| connector_error("source.next", error))?;
+    let payload = python_json_mapping(&payload_obj, "source.next cursor")?;
+    match source_id {
+        Some(source_id) => calc_flow::Cursor::new(source_id, order, payload),
+        None => calc_flow::Cursor::unbound(order, payload),
+    }
+}
+
+fn decode_direct_data_event(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+) -> calc_flow::Result<calc_flow::SourceEvent> {
+    let batch = value
+        .getattr(intern!(py, "batch"))
+        .and_then(|item| item.extract::<PyRef<'_, PyBatch>>().map_err(PyErr::from))
+        .map_err(|error| connector_error("source.next", error))?
+        .clone_inner()
+        .and_then(|batch| crate::batch::rehome_python_payload(py, batch))
+        .map_err(|error| connector_error("source.next", error))?;
+    let cursor_obj = value
+        .getattr(intern!(py, "cursor"))
+        .map_err(|error| connector_error("source.next", error))?;
+    let cursor = decode_direct_cursor(py, &cursor_obj)?;
+    Ok(calc_flow::SourceEvent::Data { batch, cursor })
+}
+
+fn decode_direct_watermark_event(
+    py: Python<'_>,
+    types: &SourceEventTypes,
+    value: &Bound<'_, PyAny>,
+) -> calc_flow::Result<calc_flow::SourceEvent> {
+    let at = value
+        .getattr(intern!(py, "at"))
+        .map_err(|error| connector_error("source.next", error))?;
+    let micros: i64 = types
+        .datetime_micros
+        .object()
+        .bind(py)
+        .call1((at,))
+        .and_then(|item| item.extract())
+        .map_err(|error| connector_error("source.next", error))?;
+    Ok(calc_flow::SourceEvent::Watermark(
+        calc_flow::EventTime::from_micros(micros),
+    ))
+}
+
+fn decode_direct_source_event(
+    py: Python<'_>,
+    types: &SourceEventTypes,
+    value: &Bound<'_, PyAny>,
+) -> calc_flow::Result<Option<calc_flow::SourceEvent>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value
+        .is_instance(types.data.object().bind(py))
+        .map_err(|error| connector_error("source.next", error))?
+    {
+        return decode_direct_data_event(py, value).map(Some);
+    }
+    if value
+        .is_instance(types.watermark.object().bind(py))
+        .map_err(|error| connector_error("source.next", error))?
+    {
+        return decode_direct_watermark_event(py, types, value).map(Some);
+    }
+    if value
+        .is_instance(types.idle.object().bind(py))
+        .map_err(|error| connector_error("source.next", error))?
+    {
+        return Ok(Some(calc_flow::SourceEvent::Idle));
+    }
+    Err(connector_error(
+        "source.next",
+        PyTypeError::new_err("source.next() must return Data, Watermark, Idle, or None"),
+    ))
+}
+
+fn unmodified_binding_method(
+    py: Python<'_>,
+    binding: &Bound<'_, PyAny>,
+    class_name: &str,
+    original_name: &str,
+    method_name: &str,
+) -> PyResult<bool> {
+    let Ok(runtime_mod) = py.import(intern!(py, "calc_flow.runtime")) else {
+        return Ok(false);
+    };
+    let expected_cls = runtime_mod.getattr(class_name)?;
+    if !binding.get_type().is(&expected_cls) {
+        return Ok(false);
+    }
+    let current = expected_cls.getattr(method_name)?;
+    let original = runtime_mod.getattr(original_name)?;
+    Ok(current.is(&original))
+}
+
+impl SourceEventTypes {
+    fn load(
+        runtime_mod: &Bound<'_, PyModule>,
+        roots: &mut Vec<Arc<PythonRoot>>,
+    ) -> PyResult<Arc<Self>> {
+        let py = runtime_mod.py();
+        let data = Arc::new(PythonRoot::new(
+            runtime_mod.getattr(intern!(py, "Data"))?.unbind(),
+        ));
+        let watermark = Arc::new(PythonRoot::new(
+            runtime_mod.getattr(intern!(py, "Watermark"))?.unbind(),
+        ));
+        let idle = Arc::new(PythonRoot::new(
+            runtime_mod.getattr(intern!(py, "Idle"))?.unbind(),
+        ));
+        let datetime_micros = Arc::new(PythonRoot::new(
+            runtime_mod
+                .getattr(intern!(py, "_datetime_micros"))?
+                .unbind(),
+        ));
+        roots.extend([
+            Arc::clone(&data),
+            Arc::clone(&watermark),
+            Arc::clone(&idle),
+            Arc::clone(&datetime_micros),
+        ]);
+        Ok(Arc::new(Self {
+            data,
+            watermark,
+            idle,
+            datetime_micros,
+        }))
+    }
+}
+
+fn build_direct_source_hooks(
+    binding: &Bound<'_, PyAny>,
+    roots: &mut Vec<Arc<PythonRoot>>,
+) -> PyResult<Option<DirectSourceHooks>> {
+    let py = binding.py();
+    if !unmodified_binding_method(
+        py,
+        binding,
+        "SourceBinding",
+        "_ORIGINAL_SOURCE_NATIVE_NEXT",
+        "_native_next",
+    )? {
+        return Ok(None);
+    }
+    let runtime_mod = py.import(intern!(py, "calc_flow.runtime"))?;
+    let source = Arc::new(PythonRoot::new(
+        binding.getattr(intern!(py, "source"))?.unbind(),
+    ));
+    roots.push(Arc::clone(&source));
+    let types = SourceEventTypes::load(&runtime_mod, roots)?;
+    Ok(Some(DirectSourceHooks { source, types }))
+}
+
+fn build_direct_sink_hook(
+    binding: &Bound<'_, PyAny>,
+    roots: &mut Vec<Arc<PythonRoot>>,
+) -> PyResult<Option<Arc<PythonRoot>>> {
+    let py = binding.py();
+    if !unmodified_binding_method(
+        py,
+        binding,
+        "SinkBinding",
+        "_ORIGINAL_SINK_NATIVE_WRITE",
+        "_native_write",
+    )? {
+        return Ok(None);
+    }
+    let sink = Arc::new(PythonRoot::new(
+        binding.getattr(intern!(py, "sink"))?.unbind(),
+    ));
+    roots.push(Arc::clone(&sink));
+    Ok(Some(sink))
 }
 
 fn json_map(value: &Bound<'_, PyAny>, label: &str) -> calc_flow::Result<calc_flow::JsonMap> {
@@ -439,6 +652,7 @@ fn json_map(value: &Bound<'_, PyAny>, label: &str) -> calc_flow::Result<calc_flo
 struct PythonContinuousSource {
     descriptor: std::sync::OnceLock<(calc_flow::SourceCapabilities, calc_flow::SourceBoundedness)>,
     binding: Arc<PythonRoot>,
+    direct: Option<DirectSourceHooks>,
     awaits: Arc<PythonAwaitRegistry>,
     capability_error: Arc<Mutex<Option<String>>>,
     context: Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
@@ -585,6 +799,41 @@ impl calc_flow::StreamSource for PythonContinuousSource {
     }
 
     async fn next(&mut self) -> calc_flow::Result<Option<calc_flow::SourceEvent>> {
+        if let Some(direct) = &self.direct {
+            let context = self.context.lock().clone().ok_or_else(|| {
+                connector_error("source.next", "Python event loop is unavailable")
+            })?;
+            let binding = Arc::clone(&self.binding);
+            let source = Arc::clone(&direct.source);
+            let types = Arc::clone(&direct.types);
+            return call_python_on_loop(
+                move |py, has_factory| {
+                    let result = if has_factory {
+                        binding
+                            .object()
+                            .bind(py)
+                            .call_method0(intern!(py, "_native_next"))
+                    } else {
+                        source.object().bind(py).call_method0(intern!(py, "next"))
+                    };
+                    result
+                        .map(Bound::unbind)
+                        .map_err(|error| connector_error("source.next", error))
+                },
+                move |py, has_factory, outcome| {
+                    let value = outcome.map_err(|error| connector_error("source.next", error))?;
+                    if has_factory {
+                        decode_source_event_bound(py, &value)
+                    } else {
+                        decode_direct_source_event(py, &types, &value)
+                    }
+                },
+                "source.next",
+                &self.awaits,
+                &context,
+            )
+            .await;
+        }
         let value = call_connector(
             |py| {
                 self.binding
@@ -623,6 +872,7 @@ impl calc_flow::StreamSource for PythonContinuousSource {
 
 struct PythonContinuousSink {
     binding: Arc<PythonRoot>,
+    direct_sink: Option<Arc<PythonRoot>>,
     awaits: Arc<PythonAwaitRegistry>,
     context: Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
     _ownership: ConnectorOwnershipLease,
@@ -665,6 +915,43 @@ impl PythonContinuousSink {
     }
 
     async fn write_batch(&self, batch: &calc_flow::Batch) -> calc_flow::Result<()> {
+        if let Some(direct_sink) = &self.direct_sink {
+            let context = self.context.lock().clone().ok_or_else(|| {
+                connector_error("_native_write", "Python event loop is unavailable")
+            })?;
+            let binding = Arc::clone(&self.binding);
+            let sink = Arc::clone(direct_sink);
+            let owned_batch = batch.clone();
+            return call_python_on_loop(
+                move |py, has_factory| {
+                    let py_batch = PyBatch::from_inner_python(py, owned_batch)
+                        .and_then(|batch| Py::new(py, batch))
+                        .map_err(|error| connector_error("sink.write", error))?;
+                    let result = if has_factory {
+                        binding
+                            .object()
+                            .bind(py)
+                            .call_method1(intern!(py, "_native_write"), (py_batch,))
+                    } else {
+                        sink.object()
+                            .bind(py)
+                            .call_method1(intern!(py, "write"), (py_batch,))
+                    };
+                    result
+                        .map(Bound::unbind)
+                        .map_err(|error| connector_error("_native_write", error))
+                },
+                |_py, _has_factory, outcome| {
+                    outcome
+                        .map(|_| ())
+                        .map_err(|error| connector_error("_native_write", error))
+                },
+                "_native_write",
+                &self.awaits,
+                &context,
+            )
+            .await;
+        }
         call_connector(
             |py| {
                 let batch = PyBatch::from_inner_python(py, batch.clone())
@@ -983,10 +1270,12 @@ fn build_sources(
             );
             continue;
         }
+        let direct = build_direct_source_hooks(&binding, &mut roots)?;
         let root = Arc::new(PythonRoot::new(binding.unbind()));
         let source = PythonContinuousSource {
             descriptor: std::sync::OnceLock::new(),
             binding: Arc::clone(&root),
+            direct,
             awaits: Arc::clone(awaits),
             capability_error: Arc::new(Mutex::new(None)),
             context: Arc::clone(context),
@@ -1048,38 +1337,73 @@ fn native_sink_binding(
     binding.map_err(crate::error::to_py_err)
 }
 
+fn try_native_arrow_result_sink(
+    binding: &Bound<'_, PyAny>,
+    kind: &str,
+    sink_id: &str,
+) -> PyResult<Option<(calc_flow::SinkBinding, Vec<Arc<PythonRoot>>)>> {
+    let Ok(sink) = binding.getattr("sink").and_then(|sink| {
+        sink.extract::<PyRef<'_, crate::stream_results::PyArrowResultSink>>()
+            .map_err(Into::into)
+    }) else {
+        return Ok(None);
+    };
+    if kind != "ordinary" {
+        return Err(PyTypeError::new_err(
+            "native Arrow result sinks support only ordinary delivery",
+        ));
+    }
+    let root = Arc::new(PythonRoot::new(binding.clone().unbind()));
+    let native = calc_flow::SinkBinding::ordinary(sink_id, sink.native())
+        .map_err(crate::error::to_py_err)?;
+    Ok(Some((native, vec![root])))
+}
+
+fn build_python_sink(
+    binding: Bound<'_, PyAny>,
+    kind: &str,
+    descriptor: &Bound<'_, PyDict>,
+    sink_id: &str,
+    awaits: &Arc<PythonAwaitRegistry>,
+    context: &Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
+    ownership: &Arc<ConnectorOwnership>,
+) -> PyResult<(calc_flow::SinkBinding, Vec<Arc<PythonRoot>>)> {
+    let mut extra_roots = Vec::new();
+    let direct_sink = build_direct_sink_hook(&binding, &mut extra_roots)?;
+    let root = Arc::new(PythonRoot::new(binding.unbind()));
+    let sink = PythonContinuousSink {
+        binding: Arc::clone(&root),
+        direct_sink,
+        awaits: Arc::clone(awaits),
+        context: Arc::clone(context),
+        _ownership: ownership.retain(),
+    };
+    let native = native_sink_binding(kind, descriptor, sink_id, sink)?;
+    extra_roots.push(root);
+    Ok((native, extra_roots))
+}
+
 fn build_one_sink(
     binding: Bound<'_, PyAny>,
     awaits: &Arc<PythonAwaitRegistry>,
     context: &Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
     ownership: &Arc<ConnectorOwnership>,
-) -> PyResult<(calc_flow::SinkBinding, Arc<PythonRoot>)> {
+) -> PyResult<(calc_flow::SinkBinding, Vec<Arc<PythonRoot>>)> {
     let descriptor = sink_descriptor(&binding)?;
     let kind = required_item(&descriptor, "kind")?.extract::<String>()?;
     let sink_id = binding.getattr("sink_id")?.extract::<String>()?;
-    if let Ok(sink) = binding.getattr("sink").and_then(|sink| {
-        sink.extract::<PyRef<'_, crate::stream_results::PyArrowResultSink>>()
-            .map_err(Into::into)
-    }) {
-        if kind != "ordinary" {
-            return Err(PyTypeError::new_err(
-                "native Arrow result sinks support only ordinary delivery",
-            ));
-        }
-        let root = Arc::new(PythonRoot::new(binding.unbind()));
-        let binding = calc_flow::SinkBinding::ordinary(&sink_id, sink.native())
-            .map_err(crate::error::to_py_err)?;
-        return Ok((binding, root));
+    if let Some(native) = try_native_arrow_result_sink(&binding, &kind, &sink_id)? {
+        return Ok(native);
     }
-    let root = Arc::new(PythonRoot::new(binding.unbind()));
-    let sink = PythonContinuousSink {
-        binding: Arc::clone(&root),
-        awaits: Arc::clone(awaits),
-        context: Arc::clone(context),
-        _ownership: ownership.retain(),
-    };
-    let binding = native_sink_binding(&kind, &descriptor, &sink_id, sink)?;
-    Ok((binding, root))
+    build_python_sink(
+        binding,
+        &kind,
+        &descriptor,
+        &sink_id,
+        awaits,
+        context,
+        ownership,
+    )
 }
 
 fn build_sinks(
@@ -1105,9 +1429,9 @@ fn build_sinks(
         };
         let mut output_bindings = Vec::new();
         for binding in bindings {
-            let (binding, root) = build_one_sink(binding, awaits, context, ownership)?;
+            let (binding, sink_roots) = build_one_sink(binding, awaits, context, ownership)?;
             output_bindings.push(binding);
-            roots.push(root);
+            roots.extend(sink_roots);
         }
         native.insert(output_id, output_bindings);
     }
@@ -3858,6 +4182,7 @@ mod tests {
             binding: Arc::new(crate::config::PythonRoot::new(
                 locals.get_item(name).unwrap().unwrap().unbind(),
             )),
+            direct: None,
             awaits: Arc::clone(&awaits),
             capability_error: Arc::new(super::Mutex::new(None)),
             context: Arc::clone(&context),

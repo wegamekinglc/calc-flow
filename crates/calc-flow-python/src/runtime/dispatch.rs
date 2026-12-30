@@ -3,32 +3,163 @@
 //! The managed runtime bounds outstanding calls by its source/operator/sink
 //! tasks. This queue does not prefetch source events or bypass edge backpressure.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use parking_lot::Mutex;
 use pyo3::{PyTraverseError, PyVisit, exceptions::PyRuntimeError, prelude::*};
 
-use super::PythonAwaitScheduler;
+use super::{PythonAsyncContext, PythonAsyncTools, PythonAwaitScheduler};
 
 const DISPATCH_BUDGET: usize = 64;
 
+pub(super) trait DispatchEntry: Send {
+    fn run(self: Box<Self>, py: Python<'_>, tools: &PythonAsyncTools);
+    fn fail(self: Box<Self>, py: Python<'_>, error: PyErr);
+    fn clear(self: Box<Self>);
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError>;
+}
+
+enum DispatchItem {
+    Legacy(Py<PythonAwaitScheduler>),
+    Entry(Box<dyn DispatchEntry>),
+}
+
+impl DispatchItem {
+    fn fail(self, py: Python<'_>, error: PyErr) {
+        match self {
+            Self::Legacy(scheduler) => {
+                let mut scheduler = scheduler.borrow_mut(py);
+                scheduler.completion.send(Err(error));
+                scheduler.__clear__();
+            }
+            Self::Entry(entry) => entry.fail(py, error),
+        }
+    }
+
+    fn clear(self) {
+        match self {
+            Self::Legacy(scheduler) => drop(scheduler),
+            Self::Entry(entry) => entry.clear(),
+        }
+    }
+
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self {
+            Self::Legacy(scheduler) => visit.call(scheduler),
+            Self::Entry(entry) => entry.traverse(visit),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DispatchQueue {
-    pending: VecDeque<Py<PythonAwaitScheduler>>,
+    pending: VecDeque<DispatchItem>,
     scheduled: bool,
+    cleared: bool,
+}
+
+#[derive(Default)]
+pub(super) struct DispatchState {
+    queue: Mutex<DispatchQueue>,
+}
+
+impl DispatchState {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn enqueue(&self, item: DispatchItem) -> Result<bool, DispatchItem> {
+        let mut queue = self.queue.lock();
+        if queue.cleared {
+            return Err(item);
+        }
+        queue.pending.push_back(item);
+        if queue.scheduled {
+            return Ok(false);
+        }
+        queue.scheduled = true;
+        Ok(true)
+    }
+
+    pub(super) fn submit_entry(
+        context: &PythonAsyncContext,
+        entry: Box<dyn DispatchEntry>,
+    ) -> PyResult<()> {
+        let needs_wakeup = match context.dispatch_state.enqueue(DispatchItem::Entry(entry)) {
+            Ok(needs_wakeup) => needs_wakeup,
+            Err(item) => {
+                item.clear();
+                return Err(PyRuntimeError::new_err(
+                    "Python await dispatcher was cleared",
+                ));
+            }
+        };
+        if !needs_wakeup {
+            return Ok(());
+        }
+        Python::attach(|py| {
+            let dispatcher = context.dispatcher.object().bind(py);
+            let event_loop = context.tools.event_loop.object().bind(py);
+            if let Err(error) =
+                event_loop.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (dispatcher,))
+            {
+                context.dispatch_state.fail_pending(py, &error);
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
+    fn fail_pending(&self, py: Python<'_>, error: &PyErr) {
+        let pending = {
+            let mut queue = self.queue.lock();
+            queue.scheduled = false;
+            std::mem::take(&mut queue.pending)
+        };
+        for item in pending {
+            item.fail(py, error.clone_ref(py));
+        }
+    }
+
+    fn clear_pending(&self) {
+        let pending = {
+            let mut queue = self.queue.lock();
+            queue.scheduled = false;
+            queue.cleared = true;
+            std::mem::take(&mut queue.pending)
+        };
+        for item in pending {
+            item.clear();
+        }
+    }
 }
 
 #[pyclass]
 pub(super) struct PythonAwaitDispatcher {
     event_loop: Option<Py<PyAny>>,
-    queue: Mutex<DispatchQueue>,
+    tools: Option<Arc<PythonAsyncTools>>,
+    state: Arc<DispatchState>,
 }
 
 impl PythonAwaitDispatcher {
+    #[cfg(test)]
     pub(super) fn new(event_loop: Py<PyAny>) -> Self {
         Self {
             event_loop: Some(event_loop),
-            queue: Mutex::new(DispatchQueue::default()),
+            tools: None,
+            state: Arc::new(DispatchState::new()),
+        }
+    }
+
+    pub(super) fn with_shared(
+        event_loop: Py<PyAny>,
+        tools: Arc<PythonAsyncTools>,
+        state: Arc<DispatchState>,
+    ) -> Self {
+        Self {
+            event_loop: Some(event_loop),
+            tools: Some(tools),
+            state,
         }
     }
 
@@ -39,18 +170,22 @@ impl PythonAwaitDispatcher {
         let owner = dispatcher.borrow();
         let py = dispatcher.py();
         let event_loop = owner.event_loop(py)?;
-        {
-            let mut queue = owner.queue.lock();
-            queue.pending.push_back(scheduler);
-            if queue.scheduled {
-                return Ok(());
+        let needs_wakeup = match owner.state.enqueue(DispatchItem::Legacy(scheduler)) {
+            Ok(needs_wakeup) => needs_wakeup,
+            Err(item) => {
+                item.clear();
+                return Err(PyRuntimeError::new_err(
+                    "Python await dispatcher was cleared",
+                ));
             }
-            queue.scheduled = true;
+        };
+        if !needs_wakeup {
+            return Ok(());
         }
         if let Err(error) =
             event_loop.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (dispatcher,))
         {
-            owner.fail_pending(py, &error);
+            owner.state.fail_pending(py, &error);
             return Err(error);
         }
         Ok(())
@@ -62,17 +197,40 @@ impl PythonAwaitDispatcher {
             .map(|event_loop| event_loop.bind(py).clone())
             .ok_or_else(|| PyRuntimeError::new_err("Python await dispatcher was cleared"))
     }
+}
 
-    fn fail_pending(&self, py: Python<'_>, error: &PyErr) {
-        let pending = {
-            let mut queue = self.queue.lock();
-            queue.scheduled = false;
-            std::mem::take(&mut queue.pending)
-        };
-        for scheduler in pending {
-            let mut scheduler = scheduler.borrow_mut(py);
-            scheduler.completion.send(Err(error.clone_ref(py)));
-            scheduler.__clear__();
+fn dispatch_legacy(py: Python<'_>, scheduler: &Py<PythonAwaitScheduler>) {
+    let context = scheduler
+        .borrow(py)
+        .context
+        .as_ref()
+        .map(|context| context.clone_ref(py));
+    let result = if let Some(context) = context {
+        context
+            .bind(py)
+            .call_method1(pyo3::intern!(py, "run"), (scheduler,))
+    } else {
+        scheduler.bind(py).call0()
+    };
+    if let Err(error) = result {
+        let mut scheduler = scheduler.borrow_mut(py);
+        scheduler.completion.send(Err(error));
+        scheduler.__clear__();
+    }
+}
+
+fn dispatch_item(py: Python<'_>, tools: Option<&PythonAsyncTools>, item: DispatchItem) {
+    match item {
+        DispatchItem::Legacy(scheduler) => dispatch_legacy(py, &scheduler),
+        DispatchItem::Entry(entry) => {
+            if let Some(tools) = tools {
+                entry.run(py, tools);
+            } else {
+                entry.fail(
+                    py,
+                    PyRuntimeError::new_err("Python await dispatcher was cleared"),
+                );
+            }
         }
     }
 }
@@ -215,7 +373,7 @@ proxy = LoopProxy()
             let failed = receivers[DISPATCH_BUDGET].try_recv().unwrap().unwrap_err();
             assert!(failed.value(py).is(error.value(py)));
             assert_eq!(registry.pending.load(Ordering::Acquire), 0);
-            assert!(!dispatcher.borrow().queue.lock().scheduled);
+            assert!(!dispatcher.borrow().state.queue.lock().scheduled);
             proxy.setattr("callback", py.None()).unwrap();
             event_loop.call_method0("close").unwrap();
         });
@@ -284,49 +442,122 @@ proxy = LoopProxy()
             event_loop.call_method0("close").unwrap();
         });
     }
+
+    struct CounterEntry {
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        failed: Arc<std::sync::atomic::AtomicUsize>,
+        cleared: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DispatchEntry for CounterEntry {
+        fn run(self: Box<Self>, _py: Python<'_>, _tools: &PythonAsyncTools) {
+            self.hits.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn fail(self: Box<Self>, _py: Python<'_>, _error: PyErr) {
+            self.failed.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn clear(self: Box<Self>) {
+            self.cleared.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn traverse(&self, _visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pure_rust_entries_batch_without_extra_wakeups_and_clear_cleanly() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = fixture(py);
+            let event_loop = locals.get_item("event_loop").unwrap().unwrap();
+            let proxy = locals.get_item("proxy").unwrap().unwrap();
+            let context = PythonAsyncContext::capture_for_loop(py, proxy.clone().unbind()).unwrap();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for _ in 0..3 {
+                DispatchState::submit_entry(
+                    &context,
+                    Box::new(CounterEntry {
+                        hits: Arc::clone(&hits),
+                        failed: Arc::clone(&failed),
+                        cleared: Arc::clone(&cleared),
+                    }),
+                )
+                .unwrap();
+            }
+            assert!(context.dispatch_state.queue.lock().scheduled);
+            context.dispatcher.object().bind(py).call0().unwrap();
+            assert_eq!(hits.load(Ordering::Acquire), 3);
+            assert!(!context.dispatch_state.queue.lock().scheduled);
+
+            DispatchState::submit_entry(
+                &context,
+                Box::new(CounterEntry {
+                    hits: Arc::clone(&hits),
+                    failed: Arc::clone(&failed),
+                    cleared: Arc::clone(&cleared),
+                }),
+            )
+            .unwrap();
+            context
+                .dispatcher
+                .object()
+                .bind(py)
+                .cast::<PythonAwaitDispatcher>()
+                .unwrap()
+                .borrow_mut()
+                .__clear__();
+            assert_eq!(cleared.load(Ordering::Acquire), 1);
+            let err = DispatchState::submit_entry(
+                &context,
+                Box::new(CounterEntry {
+                    hits: Arc::clone(&hits),
+                    failed: Arc::clone(&failed),
+                    cleared: Arc::clone(&cleared),
+                }),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("dispatcher was cleared"));
+            assert_eq!(cleared.load(Ordering::Acquire), 2);
+            proxy.setattr("callback", py.None()).unwrap();
+            event_loop.call_method0("close").unwrap();
+        });
+    }
 }
 
 #[pymethods]
 impl PythonAwaitDispatcher {
     fn __call__(dispatcher: &Bound<'_, Self>) -> PyResult<()> {
         let py = dispatcher.py();
-        let owner = dispatcher.borrow();
+        let (state, tools) = {
+            let owner = dispatcher.borrow();
+            (Arc::clone(&owner.state), owner.tools.clone())
+        };
         // No queue lock is held while Python user code or finalizers can run.
         for _ in 0..DISPATCH_BUDGET {
-            let scheduler = owner.queue.lock().pending.pop_front();
-            let Some(scheduler) = scheduler else {
+            let item = state.queue.lock().pending.pop_front();
+            let Some(item) = item else {
                 break;
             };
-            let context = scheduler
-                .borrow(py)
-                .context
-                .as_ref()
-                .map(|context| context.clone_ref(py));
-            let result = if let Some(context) = context {
-                context
-                    .bind(py)
-                    .call_method1(pyo3::intern!(py, "run"), (&scheduler,))
-            } else {
-                scheduler.bind(py).call0()
-            };
-            if let Err(error) = result {
-                let mut scheduler = scheduler.borrow_mut(py);
-                scheduler.completion.send(Err(error));
-                scheduler.__clear__();
-            }
+            dispatch_item(py, tools.as_deref(), item);
         }
         {
-            let mut queue = owner.queue.lock();
+            let mut queue = state.queue.lock();
             if queue.pending.is_empty() {
                 queue.scheduled = false;
                 return Ok(());
             }
         }
         // Yield after a bounded group so unrelated loop tasks remain runnable.
-        if let Err(error) = owner.event_loop(py).and_then(|event_loop| {
+        let event_loop = dispatcher.borrow().event_loop(py);
+        if let Err(error) = event_loop.and_then(|event_loop| {
             event_loop.call_method1(pyo3::intern!(py, "call_soon"), (dispatcher,))
         }) {
-            owner.fail_pending(py, &error);
+            state.fail_pending(py, &error);
             return Err(error);
         }
         Ok(())
@@ -337,20 +568,19 @@ impl PythonAwaitDispatcher {
         if let Some(event_loop) = &self.event_loop {
             visit.call(event_loop)?;
         }
-        for scheduler in &self.queue.lock().pending {
-            visit.call(scheduler)?;
+        if let Some(tools) = &self.tools {
+            tools.traverse(&visit)?;
+        }
+        for item in &self.state.queue.lock().pending {
+            item.traverse(&visit)?;
         }
         Ok(())
     }
 
     fn __clear__(&mut self) {
         // Drop Python references after releasing the queue lock.
-        let pending = {
-            let mut queue = self.queue.lock();
-            queue.scheduled = false;
-            std::mem::take(&mut queue.pending)
-        };
-        drop(pending);
+        self.state.clear_pending();
+        self.tools.take();
         self.event_loop.take();
     }
 }

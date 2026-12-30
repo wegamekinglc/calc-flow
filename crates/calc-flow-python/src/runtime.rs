@@ -14,7 +14,7 @@ use pyo3::{
 use crate::config::PythonRoot;
 
 mod dispatch;
-use dispatch::PythonAwaitDispatcher;
+use dispatch::{DispatchEntry, DispatchState, PythonAwaitDispatcher};
 mod profile;
 use profile::{CallbackProbe, CallbackProfile, CallbackTrace};
 
@@ -33,12 +33,50 @@ pub(crate) struct PythonAwaitRegistry {
     profile: OnceLock<Arc<CallbackProfile>>,
 }
 
+pub(crate) struct PythonAsyncTools {
+    pub(super) event_loop: Arc<PythonRoot>,
+    pub(super) context: Arc<PythonRoot>,
+    pub(super) is_awaitable: Arc<PythonRoot>,
+    pub(super) coroutine_type: Arc<PythonRoot>,
+    pub(super) asyncio_task: Arc<PythonRoot>,
+    pub(super) asyncio_ensure_future: Arc<PythonRoot>,
+}
+
+fn import_root(py: Python<'_>, module: &str, attr: &str) -> PyResult<Arc<PythonRoot>> {
+    Ok(Arc::new(PythonRoot::new(
+        py.import(module)?.getattr(attr)?.unbind(),
+    )))
+}
+
+impl PythonAsyncTools {
+    fn capture(py: Python<'_>, event_loop: Py<PyAny>) -> PyResult<Self> {
+        let context = py
+            .import(pyo3::intern!(py, "contextvars"))?
+            .call_method0(pyo3::intern!(py, "copy_context"))?;
+        Ok(Self {
+            event_loop: Arc::new(PythonRoot::new(event_loop)),
+            context: Arc::new(PythonRoot::new(context.unbind())),
+            is_awaitable: import_root(py, "inspect", "isawaitable")?,
+            coroutine_type: import_root(py, "types", "CoroutineType")?,
+            asyncio_task: import_root(py, "asyncio", "Task")?,
+            asyncio_ensure_future: import_root(py, "asyncio", "ensure_future")?,
+        })
+    }
+
+    pub(super) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.event_loop.object())?;
+        visit.call(self.context.object())?;
+        visit.call(self.is_awaitable.object())?;
+        visit.call(self.coroutine_type.object())?;
+        visit.call(self.asyncio_task.object())?;
+        visit.call(self.asyncio_ensure_future.object())
+    }
+}
+
 pub(crate) struct PythonAsyncContext {
-    event_loop: Arc<PythonRoot>,
-    context: Arc<PythonRoot>,
+    tools: Arc<PythonAsyncTools>,
     dispatcher: Arc<PythonRoot>,
-    is_awaitable: Arc<PythonRoot>,
-    coroutine_type: Arc<PythonRoot>,
+    dispatch_state: Arc<DispatchState>,
 }
 
 impl PythonAsyncContext {
@@ -46,31 +84,30 @@ impl PythonAsyncContext {
         let event_loop = py
             .import(pyo3::intern!(py, "asyncio"))?
             .call_method0(pyo3::intern!(py, "get_running_loop"))?;
-        let context = py
-            .import(pyo3::intern!(py, "contextvars"))?
-            .call_method0(pyo3::intern!(py, "copy_context"))?;
-        let dispatcher = Py::new(py, PythonAwaitDispatcher::new(event_loop.clone().unbind()))?;
-        let is_awaitable = py
-            .import(pyo3::intern!(py, "inspect"))?
-            .getattr(pyo3::intern!(py, "isawaitable"))?;
-        let coroutine_type = py
-            .import(pyo3::intern!(py, "types"))?
-            .getattr(pyo3::intern!(py, "CoroutineType"))?;
+        Self::capture_for_loop(py, event_loop.unbind())
+    }
+
+    pub(super) fn capture_for_loop(py: Python<'_>, event_loop: Py<PyAny>) -> PyResult<Self> {
+        let tools = Arc::new(PythonAsyncTools::capture(py, event_loop.clone_ref(py))?);
+        let dispatch_state = Arc::new(DispatchState::new());
+        let dispatcher = Py::new(
+            py,
+            PythonAwaitDispatcher::with_shared(
+                event_loop,
+                Arc::clone(&tools),
+                Arc::clone(&dispatch_state),
+            ),
+        )?;
         Ok(Self {
-            event_loop: Arc::new(PythonRoot::new(event_loop.unbind())),
-            context: Arc::new(PythonRoot::new(context.unbind())),
+            tools,
             dispatcher: Arc::new(PythonRoot::new(dispatcher.into_any())),
-            is_awaitable: Arc::new(PythonRoot::new(is_awaitable.unbind())),
-            coroutine_type: Arc::new(PythonRoot::new(coroutine_type.unbind())),
+            dispatch_state,
         })
     }
 
     pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(self.event_loop.object())?;
-        visit.call(self.context.object())?;
-        visit.call(self.dispatcher.object())?;
-        visit.call(self.is_awaitable.object())?;
-        visit.call(self.coroutine_type.object())
+        self.tools.traverse(visit)?;
+        visit.call(self.dispatcher.object())
     }
 }
 
@@ -136,10 +173,14 @@ struct PythonAwaitState {
 
 impl PythonAwaitState {
     fn new(event_loop: Py<PyAny>) -> Self {
+        Self::new_from_root(Arc::new(PythonRoot::new(event_loop)))
+    }
+
+    fn new_from_root(event_loop: Arc<PythonRoot>) -> Self {
         Self {
             native_owner: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
-            event_loop: Arc::new(PythonRoot::new(event_loop)),
+            event_loop,
             task: Mutex::new(None),
         }
     }
@@ -459,9 +500,9 @@ type PythonAwaitReceiver = tokio::sync::oneshot::Receiver<PyResult<Py<PyAny>>>;
 fn is_python_awaitable(
     py: Python<'_>,
     value: &Py<PyAny>,
-    context: &PythonAsyncContext,
+    tools: &PythonAsyncTools,
 ) -> PyResult<bool> {
-    context
+    tools
         .is_awaitable
         .object()
         .bind(py)
@@ -474,14 +515,483 @@ fn python_async_context(
     context: &PythonAsyncContext,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     Ok((
-        context.event_loop.object().clone_ref(py),
+        context.tools.event_loop.object().clone_ref(py),
         context
+            .tools
             .context
             .object()
             .bind(py)
             .call_method0(pyo3::intern!(py, "copy"))?
             .unbind(),
     ))
+}
+
+fn supports_task_context(py: Python<'_>) -> bool {
+    #[cfg(any(feature = "legacy-python", not(Py_3_13)))]
+    {
+        static SUPPORTS_TASK_CONTEXT: OnceLock<bool> = OnceLock::new();
+        *SUPPORTS_TASK_CONTEXT.get_or_init(|| py.version_info() >= (3, 11))
+    }
+    #[cfg(all(not(feature = "legacy-python"), Py_3_13))]
+    {
+        let _ = py;
+        true
+    }
+}
+
+fn supports_eager_start(py: Python<'_>) -> bool {
+    #[cfg(any(feature = "legacy-python", not(Py_3_13)))]
+    {
+        static SUPPORTS_EAGER_START: OnceLock<bool> = OnceLock::new();
+        *SUPPORTS_EAGER_START.get_or_init(|| py.version_info() >= (3, 12))
+    }
+    #[cfg(all(not(feature = "legacy-python"), Py_3_13))]
+    {
+        let _ = py;
+        true
+    }
+}
+
+struct TypedCompletion<T> {
+    sender: Mutex<Option<tokio::sync::oneshot::Sender<calc_flow::Result<T>>>>,
+    lease: Mutex<Option<PythonAwaitLease>>,
+    trace: Option<Arc<CallbackTrace>>,
+}
+
+impl<T> TypedCompletion<T> {
+    fn send(&self, result: calc_flow::Result<T>) {
+        let sender = self.sender.lock().take();
+        let lease = self.lease.lock().take();
+        drop(lease);
+        if let Some(sender) = sender {
+            if let Some(trace) = &self.trace {
+                trace.completed();
+            }
+            let _ = sender.send(result);
+        }
+    }
+
+    fn clear(&self) {
+        let sender = self.sender.lock().take();
+        let lease = self.lease.lock().take();
+        drop(sender);
+        drop(lease);
+    }
+}
+
+type TypedTaskFinisher =
+    Box<dyn FnOnce(Python<'_>, &PythonAsyncTools, PyResult<Bound<'_, PyAny>>) + Send>;
+
+#[pyclass]
+struct TypedAwaitCompleter {
+    state: Option<Arc<PythonAwaitState>>,
+    tools: Option<Arc<PythonAsyncTools>>,
+    finish: Mutex<Option<TypedTaskFinisher>>,
+}
+
+#[pymethods]
+impl TypedAwaitCompleter {
+    fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        let py = task.py();
+        let result = task.call_method0(pyo3::intern!(py, "result"));
+        if let Some(state) = self.state.take() {
+            state.clear_task();
+        }
+        let tools = self.tools.take();
+        let finish = self.finish.lock().take();
+        if let (Some(tools), Some(finish)) = (tools, finish) {
+            finish(py, &tools, result);
+        }
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(state) = &self.state {
+            state.traverse(&visit)?;
+        }
+        if let Some(tools) = &self.tools {
+            tools.traverse(&visit)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.finish.lock().take();
+        self.tools.take();
+        if let Some(state) = self.state.take() {
+            state.request_cancel();
+        }
+    }
+}
+
+fn create_eager_task_in_context<'py>(
+    py: Python<'py>,
+    awaitable: Py<PyAny>,
+    tools: &PythonAsyncTools,
+    state: &PythonAwaitState,
+    copied_ctx: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(pyo3::intern!(py, "loop"), tools.event_loop.object())?;
+    if supports_eager_start(py) {
+        kwargs.set_item(
+            pyo3::intern!(py, "eager_start"),
+            !state.cancel_requested.load(Ordering::Acquire),
+        )?;
+    }
+    if supports_task_context(py) {
+        kwargs.set_item(pyo3::intern!(py, "context"), copied_ctx)?;
+        return tools
+            .asyncio_task
+            .object()
+            .bind(py)
+            .call((awaitable,), Some(&kwargs));
+    }
+    copied_ctx.call_method(
+        pyo3::intern!(py, "run"),
+        (tools.asyncio_task.object(), awaitable),
+        Some(&kwargs),
+    )
+}
+
+fn create_task_in_context<'py>(
+    py: Python<'py>,
+    awaitable: Py<PyAny>,
+    tools: &PythonAsyncTools,
+    state: &PythonAwaitState,
+    is_coroutine: bool,
+    has_task_factory: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let copied_ctx = tools
+        .context
+        .object()
+        .bind(py)
+        .call_method0(pyo3::intern!(py, "copy"))?;
+    if !is_coroutine || has_task_factory {
+        return copied_ctx.call_method1(
+            pyo3::intern!(py, "run"),
+            (tools.asyncio_ensure_future.object(), awaitable),
+        );
+    }
+    create_eager_task_in_context(py, awaitable, tools, state, &copied_ctx)
+}
+
+struct DirectDispatchCall<T, F, D> {
+    callback_name: &'static str,
+    invoke: F,
+    decode: D,
+    state: Arc<PythonAwaitState>,
+    tools: Arc<PythonAsyncTools>,
+    completion: Arc<TypedCompletion<T>>,
+}
+
+struct DirectDispatchTail<T, D> {
+    callback_name: &'static str,
+    decode: D,
+    state: Arc<PythonAwaitState>,
+    tools: Arc<PythonAsyncTools>,
+    completion: Arc<TypedCompletion<T>>,
+}
+
+impl<T, D> DirectDispatchTail<T, D>
+where
+    T: Send + 'static,
+    D: FnOnce(Python<'_>, bool, PyResult<Bound<'_, PyAny>>) -> calc_flow::Result<T>
+        + Send
+        + 'static,
+{
+    fn install_completer(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        state: &Arc<PythonAwaitState>,
+        tools: Arc<PythonAsyncTools>,
+        completion: Arc<TypedCompletion<T>>,
+        has_factory: bool,
+        decode: D,
+    ) -> PyResult<()> {
+        let finish: TypedTaskFinisher = Box::new(move |py, _tools, outcome| {
+            completion.send(decode(py, has_factory, outcome));
+        });
+        let completer = Py::new(
+            py,
+            TypedAwaitCompleter {
+                state: Some(Arc::clone(state)),
+                tools: Some(tools),
+                finish: Mutex::new(Some(finish)),
+            },
+        );
+        let completer = match completer {
+            Ok(completer) => completer,
+            Err(error) => {
+                state.request_cancel();
+                return Err(error);
+            }
+        };
+        if let Err(error) = task.call_method1(pyo3::intern!(py, "add_done_callback"), (completer,))
+        {
+            state.request_cancel();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn dispatch_value(
+        self,
+        py: Python<'_>,
+        tools: &PythonAsyncTools,
+        value: Py<PyAny>,
+        has_factory: bool,
+    ) {
+        let is_coroutine = match classify_awaitable(py, &value, tools) {
+            Ok(Some(is_coroutine)) => is_coroutine,
+            Ok(None) => {
+                let decoded = (self.decode)(py, has_factory, Ok(value.into_bound(py)));
+                self.completion.send(decoded);
+                return;
+            }
+            Err(error) => {
+                self.completion
+                    .send(Err(provider_error(self.callback_name, error)));
+                return;
+            }
+        };
+        self.drive_task(py, tools, value, is_coroutine, has_factory);
+    }
+
+    fn drive_task(
+        self,
+        py: Python<'_>,
+        tools: &PythonAsyncTools,
+        value: Py<PyAny>,
+        is_coroutine: bool,
+        has_factory: bool,
+    ) {
+        let task = match create_task_in_context(
+            py,
+            value,
+            tools,
+            &self.state,
+            is_coroutine,
+            has_factory,
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                self.state.request_cancel();
+                self.completion
+                    .send(Err(provider_error(self.callback_name, error)));
+                return;
+            }
+        };
+        match finish_or_cancel_task(&task, &self.state) {
+            Ok(Some(outcome)) => self
+                .completion
+                .send((self.decode)(py, has_factory, outcome)),
+            Ok(None) => self.attach_completer(py, &task, has_factory),
+            Err(error) => {
+                self.state.request_cancel();
+                self.completion
+                    .send(Err(provider_error(self.callback_name, error)));
+            }
+        }
+    }
+
+    fn attach_completer(self, py: Python<'_>, task: &Bound<'_, PyAny>, has_factory: bool) {
+        self.state.register_task(task.clone().unbind());
+        if let Err(error) = Self::install_completer(
+            py,
+            task,
+            &self.state,
+            self.tools,
+            Arc::clone(&self.completion),
+            has_factory,
+            self.decode,
+        ) {
+            self.completion
+                .send(Err(provider_error(self.callback_name, error)));
+        }
+    }
+}
+
+impl<T, F, D> DirectDispatchCall<T, F, D>
+where
+    T: Send + 'static,
+    F: FnOnce(Python<'_>, bool) -> calc_flow::Result<Py<PyAny>> + Send + 'static,
+    D: FnOnce(Python<'_>, bool, PyResult<Bound<'_, PyAny>>) -> calc_flow::Result<T>
+        + Send
+        + 'static,
+{
+    fn execute(self, py: Python<'_>, tools: &PythonAsyncTools) {
+        let Self {
+            callback_name,
+            invoke,
+            decode,
+            state,
+            tools: owned_tools,
+            completion,
+        } = self;
+        let has_factory = match has_task_factory(py, tools) {
+            Ok(flag) => flag,
+            Err(error) => {
+                completion.send(Err(provider_error(callback_name, error)));
+                return;
+            }
+        };
+        let value = match invoke(py, has_factory) {
+            Ok(value) => value,
+            Err(error) => {
+                completion.send(Err(error));
+                return;
+            }
+        };
+        DirectDispatchTail {
+            callback_name,
+            decode,
+            state,
+            tools: owned_tools,
+            completion,
+        }
+        .dispatch_value(py, tools, value, has_factory);
+    }
+}
+
+fn has_task_factory(py: Python<'_>, tools: &PythonAsyncTools) -> PyResult<bool> {
+    Ok(!tools
+        .event_loop
+        .object()
+        .bind(py)
+        .call_method0(pyo3::intern!(py, "get_task_factory"))?
+        .is_none())
+}
+
+fn classify_awaitable(
+    py: Python<'_>,
+    value: &Py<PyAny>,
+    tools: &PythonAsyncTools,
+) -> PyResult<Option<bool>> {
+    if value
+        .bind(py)
+        .get_type()
+        .is(tools.coroutine_type.object().bind(py))
+    {
+        return Ok(Some(true));
+    }
+    if is_python_awaitable(py, value, tools)? {
+        return Ok(Some(false));
+    }
+    Ok(None)
+}
+
+fn finish_or_cancel_task<'py>(
+    task: &Bound<'py, PyAny>,
+    state: &PythonAwaitState,
+) -> PyResult<Option<PyResult<Bound<'py, PyAny>>>> {
+    let py = task.py();
+    if state.cancel_requested.load(Ordering::Acquire) {
+        task.call_method0(pyo3::intern!(py, "cancel"))?;
+    }
+    if task.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+        return Ok(Some(task.call_method0(pyo3::intern!(py, "result"))));
+    }
+    Ok(None)
+}
+
+impl<T, F, D> DispatchEntry for DirectDispatchCall<T, F, D>
+where
+    T: Send + 'static,
+    F: FnOnce(Python<'_>, bool) -> calc_flow::Result<Py<PyAny>> + Send + 'static,
+    D: FnOnce(Python<'_>, bool, PyResult<Bound<'_, PyAny>>) -> calc_flow::Result<T>
+        + Send
+        + 'static,
+{
+    fn run(self: Box<Self>, py: Python<'_>, tools: &PythonAsyncTools) {
+        if let Some(trace) = &self.completion.trace {
+            trace.dispatched();
+        }
+        if self.state.cancel_requested.load(Ordering::Acquire) {
+            self.completion.clear();
+            return;
+        }
+        (*self).execute(py, tools);
+    }
+
+    fn fail(self: Box<Self>, _py: Python<'_>, error: PyErr) {
+        self.state.request_cancel();
+        self.completion
+            .send(Err(provider_error(self.callback_name, error)));
+    }
+
+    fn clear(self: Box<Self>) {
+        self.state.request_cancel();
+        self.completion.clear();
+    }
+
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.state.traverse(visit)?;
+        self.tools.traverse(visit)
+    }
+}
+
+/// Submits a Python async call onto the event loop without acquiring the GIL
+/// on the caller thread while the dispatcher is already scheduled, and decodes
+/// the resolved value directly on the Python thread.
+pub(crate) async fn call_python_on_loop<T, F, D>(
+    invoke: F,
+    decode: D,
+    callback_name: &'static str,
+    awaits: &Arc<PythonAwaitRegistry>,
+    context: &PythonAsyncContext,
+) -> calc_flow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Python<'_>, bool) -> calc_flow::Result<Py<PyAny>> + Send + 'static,
+    D: FnOnce(Python<'_>, bool, PyResult<Bound<'_, PyAny>>) -> calc_flow::Result<T>
+        + Send
+        + 'static,
+{
+    let mut probe = CallbackProbe::new(awaits.profile.get(), callback_name);
+    let state = Arc::new(PythonAwaitState::new_from_root(Arc::clone(
+        &context.tools.event_loop,
+    )));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let completion = Arc::new(TypedCompletion {
+        sender: Mutex::new(Some(sender)),
+        lease: Mutex::new(Some(awaits.retain())),
+        trace: probe.trace.clone(),
+    });
+    if let Some(trace) = &probe.trace {
+        trace.attached();
+        trace.queued();
+    }
+    let mut cancellation = PythonAwaitCancelGuard::new(Arc::clone(&state));
+    let entry = DirectDispatchCall {
+        callback_name,
+        invoke,
+        decode,
+        state,
+        tools: Arc::clone(&context.tools),
+        completion,
+    };
+    if let Err(error) = DispatchState::submit_entry(context, Box::new(entry)) {
+        cancellation.disarm();
+        probe.finish("failed");
+        return Err(provider_error(callback_name, error));
+    }
+    let result = if let Ok(result) = receiver.await {
+        cancellation.disarm();
+        result
+    } else {
+        cancellation.cancel();
+        Err(provider_error(
+            callback_name,
+            "Python awaitable completion channel closed unexpectedly",
+        ))
+    };
+    probe.finish(if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    });
+    result
 }
 
 fn schedule_python_await(
@@ -558,12 +1068,13 @@ pub(crate) async fn call_python_in_context(
         // Native coroutine objects have an immutable exact type. Classify once
         // at the bridge and retain the result through dispatch; other awaitables
         // keep inspect/asyncio's existing policy.
-        let is_coroutine = value
-            .bind(py)
-            .get_type()
-            .is(context.coroutine_type.object().bind(py));
+        let is_coroutine = value.bind(py).get_type().is(context
+            .tools
+            .coroutine_type
+            .object()
+            .bind(py));
         if !is_coroutine
-            && !is_python_awaitable(py, &value, context)
+            && !is_python_awaitable(py, &value, &context.tools)
                 .map_err(|error| provider_error(callback_name, error))?
         {
             return Ok(PreparedPythonCall::Ready(value));
@@ -704,6 +1215,71 @@ fn direct_python_json(
         return Ok(Some(value));
     }
     direct_json_container(value, depth)
+}
+
+fn insert_direct_json_entry(
+    map: &mut calc_flow::JsonMap,
+    key: &Bound<'_, PyAny>,
+    item: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<bool> {
+    let Ok(name) = key.extract::<String>() else {
+        return Ok(false);
+    };
+    let Some(item) = direct_python_json(item, depth)? else {
+        return Ok(false);
+    };
+    Ok(map.insert(name, item).is_none())
+}
+
+fn direct_json_pydict(
+    dict: &Bound<'_, PyDict>,
+    depth: usize,
+) -> PyResult<Option<calc_flow::JsonMap>> {
+    let mut map = calc_flow::JsonMap::new();
+    for (key, item) in dict.iter() {
+        if !insert_direct_json_entry(&mut map, &key, &item, depth)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(map))
+}
+
+fn direct_json_iterable_mapping(
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<Option<calc_flow::JsonMap>> {
+    let Ok(iter) = value.try_iter() else {
+        return Ok(None);
+    };
+    let mut map = calc_flow::JsonMap::new();
+    for key in iter {
+        let key = key?;
+        let item = value.get_item(&key)?;
+        if !insert_direct_json_entry(&mut map, &key, &item, depth)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(map))
+}
+
+pub(crate) fn python_json_mapping(
+    value: &Bound<'_, PyAny>,
+    label: &str,
+) -> calc_flow::Result<calc_flow::JsonMap> {
+    let direct = if value.is_instance_of::<PyDict>() {
+        value
+            .cast::<PyDict>()
+            .ok()
+            .and_then(|dict| direct_json_pydict(dict, 1).ok().flatten())
+    } else {
+        direct_json_iterable_mapping(value, 1).ok().flatten()
+    };
+    if let Some(map) = direct {
+        return Ok(map);
+    }
+    let fallback = python_json(value, label)?;
+    serde_json::from_value(fallback).map_err(|error| provider_error(label, error))
 }
 
 pub(crate) fn python_json(
@@ -1075,10 +1651,11 @@ asyncio.run(exercise())
         let awaits = Arc::new(PythonAwaitRegistry::new());
         for _ in 0..count {
             let value = callback.call0()?.unbind();
-            let is_coroutine = value
-                .bind(py)
-                .get_type()
-                .is(context.coroutine_type.object().bind(py));
+            let is_coroutine = value.bind(py).get_type().is(context
+                .tools
+                .coroutine_type
+                .object()
+                .bind(py));
             let (_receiver, mut cancellation) =
                 schedule_python_await(py, value, &awaits, &context, None, is_coroutine)?;
             cancellation.disarm();
