@@ -4,10 +4,10 @@ use std::{borrow::Cow, cmp::Ordering, ops::Range, sync::Arc};
 use datafusion::arrow::array::{BooleanBuilder, Float64Builder};
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, Float32Array, Float64Array, Int64Array, StringArray,
+        Array, ArrayRef, BooleanBufferBuilder, Float32Array, Float64Array, Int64Array, StringArray,
         TimestampMicrosecondArray, UInt32Array, UInt64Array,
     },
-    buffer::ScalarBuffer,
+    buffer::{NullBuffer, ScalarBuffer},
     compute::{concat_batches, take_record_batch},
     datatypes::{DataType, Field, Schema, SchemaRef},
     record_batch::RecordBatch,
@@ -88,6 +88,68 @@ pub(super) fn prepare_f64_eval_record<'a>(
     Cow::Owned(
         RecordBatch::try_new(eval_schema, cols).expect("coerced Float64 eval record is valid"),
     )
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "matches float_scalar_like Float64-to-Float32 conversion"
+)]
+fn narrow_f32_output(f64_arr: &Float64Array, orig: &Float32Array, start: usize) -> ArrayRef {
+    let mut vals = Vec::with_capacity(f64_arr.len());
+    let mut valid = BooleanBufferBuilder::new(f64_arr.len());
+    let mut any_null = false;
+    for row in 0..f64_arr.len() {
+        let src_row = start + row;
+        if orig.is_valid(src_row) && orig.value(src_row).is_nan() {
+            vals.push(orig.value(src_row));
+            valid.append(true);
+        } else if f64_arr.is_valid(row) {
+            vals.push(f64_arr.value(row) as f32);
+            valid.append(true);
+        } else {
+            vals.push(0.0_f32);
+            valid.append(false);
+            any_null = true;
+        }
+    }
+    let nulls = any_null.then(|| NullBuffer::new(valid.finish()));
+    Arc::new(Float32Array::new(ScalarBuffer::from(vals), nulls))
+}
+
+/// Preserves `Float32` output types (including original `Float32` NaN payloads)
+/// for `winsorize` and `mean_fill` after monomorphic `f64` kernel evaluation.
+pub(super) fn finalize_derived_outputs(
+    orig_input: &RecordBatch,
+    range: &Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    derived: Vec<ArrayRef>,
+) -> Vec<ArrayRef> {
+    if !compiled
+        .outputs
+        .iter()
+        .any(|o| o.data_type == DataType::Float32)
+    {
+        return derived;
+    }
+    derived
+        .into_iter()
+        .zip(&compiled.outputs)
+        .map(|(arr, out)| {
+            if out.data_type != DataType::Float32 {
+                return arr;
+            }
+            let f64_arr = arr
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("Float32 cross-section output originates as Float64");
+            let orig = orig_input
+                .column(out.input_index)
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .expect("Float32 cross-section output has Float32 input");
+            narrow_f32_output(f64_arr, orig, range.start)
+        })
+        .collect()
 }
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
@@ -474,8 +536,10 @@ pub(super) fn build_record(
 ) -> Result<RecordBatch> {
     let eval_input = prepare_f64_eval_record(input, compiled);
     let times = times(input, compiled).values();
+    let range = 0..times.len();
     let derived =
-        fast_ops::eval_slice_columns(&eval_input, times, 0..times.len(), compiled, &|| Ok(()))?;
+        fast_ops::eval_slice_columns(&eval_input, times, range.clone(), compiled, &|| Ok(()))?;
+    let derived = finalize_derived_outputs(input, &range, compiled, derived);
     let columns = input.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))
@@ -684,13 +748,10 @@ pub(super) fn eval_partitioned_slice(
     let keys = partition_keys(&ordered, partition);
     let stamps = times(&ordered, compiled).values();
     let group_ids = partition_group_ids(stamps, keys);
-    let derived = fast_ops::eval_slice_columns(
-        &eval_input,
-        &group_ids,
-        0..ordered.num_rows(),
-        compiled,
-        &|| Ok(()),
-    )?;
+    let range = 0..ordered.num_rows();
+    let derived =
+        fast_ops::eval_slice_columns(&eval_input, &group_ids, range.clone(), compiled, &|| Ok(()))?;
+    let derived = finalize_derived_outputs(&ordered, &range, compiled, derived);
     let columns = ordered.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))

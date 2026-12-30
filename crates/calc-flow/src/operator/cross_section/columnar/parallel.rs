@@ -336,6 +336,8 @@ impl ColumnarSliceWork {
             &self.compiled,
             &|| lease.check(),
         )?;
+        let derived =
+            super::finalize_derived_outputs(&self.input, &self.range, &self.compiled, derived);
         assemble_slice_record(
             &self.input,
             &self.range,
@@ -433,6 +435,7 @@ fn run_batch_slice(
         col_workers,
         &|| Ok(()),
     )?;
+    let derived = super::finalize_derived_outputs(input, &range, compiled, derived);
     assemble_slice_record(input, &range, derived, output_schema, node_id)
 }
 
@@ -614,13 +617,15 @@ fn run_partitioned_single_stamp(
     let group_ids = super::partition_group_ids(stamps, keys);
     let Some(cuts) = plan_time_group_cuts(&group_ids, workers) else {
         let eval_input = super::prepare_f64_eval_record(&ordered, compiled);
+        let range = 0..ordered.num_rows();
         let derived = super::fast_ops::eval_slice_columns(
             &eval_input,
             &group_ids,
-            0..ordered.num_rows(),
+            range.clone(),
             compiled,
             &|| Ok(()),
         )?;
+        let derived = super::finalize_derived_outputs(&ordered, &range, compiled, derived);
         let columns = ordered.columns().iter().cloned().chain(derived).collect();
         return RecordBatch::try_new(Arc::clone(output_schema), columns)
             .map(|record| vec![record])
