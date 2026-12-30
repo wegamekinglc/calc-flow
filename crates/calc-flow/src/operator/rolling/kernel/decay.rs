@@ -649,6 +649,31 @@ fn resolve_entity_rows<'a>(
     std::borrow::Cow::Owned(rows)
 }
 
+#[derive(Clone, Copy)]
+struct DecayCacheTarget<'a> {
+    ordinal: usize,
+    transitions: u64,
+    entity_id: usize,
+    row_info: super::EntityRow,
+    entity_ids: &'a [usize],
+    entity_rows: &'a [super::EntityRow],
+    columns: &'a [TypedGroupInput],
+}
+
+fn build_entity_row_indices(
+    entity_ids: &[usize],
+    entity_rows: &[super::EntityRow],
+) -> Vec<Vec<usize>> {
+    let mut grouped: Vec<Vec<usize>> = entity_rows
+        .iter()
+        .map(|info| Vec::with_capacity(info.count))
+        .collect();
+    for (row, &eid) in entity_ids.iter().enumerate() {
+        grouped[eid].push(row);
+    }
+    grouped
+}
+
 impl DecayInputPreparation<'_> {
     fn prepare(&mut self, fill: &mut PreparedTypedFill) -> Result<()> {
         let entity_rows = resolve_entity_rows(
@@ -664,17 +689,16 @@ impl DecayInputPreparation<'_> {
             let entity = Arc::make_mut(&mut fill.stream.state.states[entity_id]);
             for (ordinal, group) in entity.groups.iter_mut().enumerate() {
                 if let TypedWindowState::Decay(cache) = group {
-                    self.prepare_cache(
-                        cache,
+                    let target = DecayCacheTarget {
                         ordinal,
-                        entity.transition_count,
+                        transitions: entity.transition_count,
                         entity_id,
-                        *row_info,
-                        &fill.stream.entity_ids,
-                        entity_rows.as_ref(),
-                        &mut lazy_indices,
-                        &fill.columns,
-                    )?;
+                        row_info: *row_info,
+                        entity_ids: &fill.stream.entity_ids,
+                        entity_rows: entity_rows.as_ref(),
+                        columns: &fill.columns,
+                    };
+                    self.prepare_cache(cache, target, &mut lazy_indices)?;
                 }
             }
         }
@@ -684,28 +708,18 @@ impl DecayInputPreparation<'_> {
         finish_references(fill, std::mem::take(&mut self.references))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "lazy entity-row index construction avoids per-batch BTreeMap allocation on the fast cache path"
-    )]
     fn prepare_cache(
         &mut self,
         cache: &mut Option<Arc<OwnedDecay>>,
-        ordinal: usize,
-        transitions: u64,
-        entity_id: usize,
-        row_info: super::EntityRow,
-        entity_ids: &[usize],
-        entity_rows: &[super::EntityRow],
+        target: DecayCacheTarget<'_>,
         lazy_indices: &mut Option<Vec<Vec<usize>>>,
-        columns: &[TypedGroupInput],
     ) -> Result<()> {
         let TypedGroupPlan::Scan {
             input_index,
             window,
             kind: ScanKind::Decay,
             ..
-        } = self.plan.groups[ordinal]
+        } = self.plan.groups[target.ordinal]
         else {
             return Err(internal_error("typed decay cache has no matching plan"));
         };
@@ -713,16 +727,20 @@ impl DecayInputPreparation<'_> {
         let state_stage = self
             .observer
             .map(|recorder| recorder.stage(RollingStage::StatePreparation));
-        let history = if previous.is_none() {
-            Some(self.history_values(row_info.first, input_index, window, transitions)?)
-        } else {
-            None
+        let history = match previous {
+            None => Some(self.history_values(
+                target.row_info.first,
+                input_index,
+                window,
+                target.transitions,
+            )?),
+            Some(_) => None,
         };
         let owned = prepare_owned_cache(
             previous.as_deref(),
             history.as_ref(),
             window,
-            row_info.count,
+            target.row_info.count,
             self.pool,
         );
         *cache = owned.map(|mut owned| {
@@ -730,30 +748,42 @@ impl DecayInputPreparation<'_> {
             Arc::new(owned)
         });
         drop(state_stage);
-        let needs_output = self.plan.outputs.iter().any(|output| {
-            output.group == ordinal && output.kind == TypedOutputKind::Scan(ScanKind::Decay)
-        });
-        if cache.is_none() && needs_output {
-            let all_indices = lazy_indices.get_or_insert_with(|| {
-                let mut grouped: Vec<Vec<usize>> = entity_rows
-                    .iter()
-                    .map(|info| Vec::with_capacity(info.count))
-                    .collect();
-                for (row, &eid) in entity_ids.iter().enumerate() {
-                    grouped[eid].push(row);
-                }
-                grouped
-            });
-            self.prepare_reference(
-                columns,
-                ordinal,
+        if cache.is_none() && self.needs_decay_output(target.ordinal) {
+            self.prepare_fallback_reference(
+                &target,
                 previous.as_deref(),
                 history,
-                &all_indices[entity_id],
                 window,
+                lazy_indices,
             )?;
         }
         Ok(())
+    }
+
+    fn prepare_fallback_reference(
+        &mut self,
+        target: &DecayCacheTarget<'_>,
+        previous: Option<&OwnedDecay>,
+        history: Option<VecDeque<Option<f64>>>,
+        window: usize,
+        lazy_indices: &mut Option<Vec<Vec<usize>>>,
+    ) -> Result<()> {
+        let all_indices = lazy_indices
+            .get_or_insert_with(|| build_entity_row_indices(target.entity_ids, target.entity_rows));
+        self.prepare_reference(
+            target.columns,
+            target.ordinal,
+            previous,
+            history,
+            &all_indices[target.entity_id],
+            window,
+        )
+    }
+
+    fn needs_decay_output(&self, ordinal: usize) -> bool {
+        self.plan.outputs.iter().any(|output| {
+            output.group == ordinal && output.kind == TypedOutputKind::Scan(ScanKind::Decay)
+        })
     }
 
     fn history_values(

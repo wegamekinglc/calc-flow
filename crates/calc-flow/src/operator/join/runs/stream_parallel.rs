@@ -321,6 +321,15 @@ fn probe_left_semi_checked(
     if opposite_side.buckets.is_empty() {
         return Ok(Probe::default());
     }
+    probe_left_semi_scan(opposite_side, incoming, bounds, lease)
+}
+
+fn probe_left_semi_scan(
+    opposite_side: &Side,
+    incoming: &Incoming,
+    bounds: JoinTimeBounds,
+    lease: &MorselLease,
+) -> Result<Probe> {
     let mut probe = Probe::default();
     let buckets = BucketLookup::new(&opposite_side.buckets, incoming.len());
     let mut cursors = ProbeCursors::default();

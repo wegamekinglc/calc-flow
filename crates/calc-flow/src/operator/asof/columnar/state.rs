@@ -2190,32 +2190,19 @@ fn identity_prefix_len(
     expired
 }
 
-fn payload_prefix_len(
+struct ThresholdBoundary {
+    visible: usize,
+    last_le: Option<(usize, i128)>,
+    first_gt: Option<(usize, i128)>,
+}
+
+fn search_threshold_boundary(
     rows: LocatorSlice<'_>,
     threshold: i128,
-    tolerance: u64,
-    next_threshold: &mut i128,
-    time: impl Fn(RowLocator) -> i64,
-) -> usize {
-    let tolerance = i128::from(tolerance);
-    let len = rows.len();
-    match len {
-        0 => return 0,
-        1 => {
-            let t0 = i128::from(time(rows.index(0)));
-            if t0 + tolerance >= threshold {
-                *next_threshold = (*next_threshold).min(t0 + tolerance + 1);
-                return 0;
-            }
-            return 1;
-        }
-        _ => {}
-    }
-    // Binary-search for the first row strictly after `threshold`, caching the
-    // boundary timestamps read during the search so updating `next_threshold`
-    // incurs zero extra timestamp lookups on long histories.
+    time: &impl Fn(RowLocator) -> i64,
+) -> ThresholdBoundary {
     let mut lo = 0_usize;
-    let mut hi = len;
+    let mut hi = rows.len();
     let mut last_le: Option<(usize, i128)> = None;
     let mut first_gt: Option<(usize, i128)> = None;
     while lo < hi {
@@ -2229,32 +2216,80 @@ fn payload_prefix_len(
             hi = mid;
         }
     }
-    let visible = lo;
-    let (expired, surviving_t0, surviving_t1) = if let Some(last) = visible.checked_sub(1) {
-        let t_last = match last_le {
-            Some((idx, t)) if idx == last => t,
-            _ => i128::from(time(rows.index(last))),
-        };
+    ThresholdBoundary {
+        visible: lo,
+        last_le,
+        first_gt,
+    }
+}
+
+fn update_bucket_next_threshold(
+    rows: LocatorSlice<'_>,
+    expired: usize,
+    tolerance: i128,
+    surviving: (Option<i128>, Option<i128>),
+    next_threshold: &mut i128,
+    time: &impl Fn(RowLocator) -> i64,
+) {
+    let len = rows.len();
+    if expired >= len {
+        return;
+    }
+    let t0 = surviving
+        .0
+        .unwrap_or_else(|| i128::from(time(rows.index(expired))));
+    let mut bucket_next = t0 + tolerance + 1;
+    if expired + 1 < len {
+        let t1 = surviving
+            .1
+            .unwrap_or_else(|| i128::from(time(rows.index(expired + 1))));
+        bucket_next = bucket_next.min(t1);
+    }
+    *next_threshold = (*next_threshold).min(bucket_next);
+}
+
+fn payload_prefix_len(
+    rows: LocatorSlice<'_>,
+    threshold: i128,
+    tolerance: u64,
+    next_threshold: &mut i128,
+    time: impl Fn(RowLocator) -> i64,
+) -> usize {
+    let tolerance = i128::from(tolerance);
+    if rows.is_empty() {
+        return 0;
+    }
+    if rows.len() == 1 {
+        let t0 = i128::from(time(rows.index(0)));
+        if t0 + tolerance >= threshold {
+            *next_threshold = (*next_threshold).min(t0 + tolerance + 1);
+            return 0;
+        }
+        return 1;
+    }
+    // Binary-search for the first row strictly after `threshold`, caching the
+    // boundary timestamps read during the search so updating `next_threshold`
+    // incurs zero extra timestamp lookups on long histories.
+    let ThresholdBoundary {
+        visible,
+        last_le,
+        first_gt,
+    } = search_threshold_boundary(rows, threshold, &time);
+    let (expired, surviving) = if let Some(last) = visible.checked_sub(1) {
+        let t_last = last_le
+            .filter(|&(idx, _)| idx == last)
+            .map_or_else(|| i128::from(time(rows.index(last))), |(_, t)| t);
+        let t_vis = first_gt.filter(|&(idx, _)| idx == visible).map(|(_, t)| t);
         if t_last + tolerance < threshold {
-            let t0 = first_gt.filter(|&(idx, _)| idx == visible).map(|(_, t)| t);
-            (visible, t0, None)
+            (visible, (t_vis, None))
         } else {
-            let t1 = first_gt.filter(|&(idx, _)| idx == visible).map(|(_, t)| t);
-            (last, Some(t_last), t1)
+            (last, (Some(t_last), t_vis))
         }
     } else {
         let t0 = first_gt.filter(|&(idx, _)| idx == 0).map(|(_, t)| t);
-        (0, t0, None)
+        (0, (t0, None))
     };
-    if expired < len {
-        let t0 = surviving_t0.unwrap_or_else(|| i128::from(time(rows.index(expired))));
-        let mut bucket_next = t0 + tolerance + 1;
-        if expired + 1 < len {
-            let t1 = surviving_t1.unwrap_or_else(|| i128::from(time(rows.index(expired + 1))));
-            bucket_next = bucket_next.min(t1);
-        }
-        *next_threshold = (*next_threshold).min(bucket_next);
-    }
+    update_bucket_next_threshold(rows, expired, tolerance, surviving, next_threshold, &time);
     expired
 }
 

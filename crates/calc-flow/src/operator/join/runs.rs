@@ -2124,6 +2124,42 @@ impl RunState {
         Ok(matches)
     }
 
+    async fn prepare_morsels_stream_parallel(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        join_type: StreamJoinType,
+        lanes: usize,
+        context: &crate::StreamOperatorContext<'_>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        match join_type {
+            StreamJoinType::Inner => {
+                stream_parallel::prepare_inner_stream_parallel(
+                    self,
+                    incoming_side,
+                    incoming,
+                    matches,
+                    lanes,
+                    context,
+                )
+                .await
+            }
+            StreamJoinType::LeftSemi => {
+                stream_parallel::prepare_left_semi_stream_parallel(
+                    self, incoming, matches, lanes, context,
+                )
+                .await
+            }
+            StreamJoinType::LeftAnti => {
+                stream_parallel::prepare_left_anti_stream_parallel(
+                    self, incoming, matches, lanes, context,
+                )
+                .await
+            }
+        }
+    }
+
     async fn prepare_morsels_async(
         &mut self,
         incoming_side: JoinSide,
@@ -2144,31 +2180,16 @@ impl RunState {
             1
         };
         if lanes >= 2 {
-            return match output.join_type {
-                StreamJoinType::Inner => {
-                    stream_parallel::prepare_inner_stream_parallel(
-                        self,
-                        incoming_side,
-                        incoming,
-                        matches,
-                        lanes,
-                        context,
-                    )
-                    .await
-                }
-                StreamJoinType::LeftSemi => {
-                    stream_parallel::prepare_left_semi_stream_parallel(
-                        self, incoming, matches, lanes, context,
-                    )
-                    .await
-                }
-                StreamJoinType::LeftAnti => {
-                    stream_parallel::prepare_left_anti_stream_parallel(
-                        self, incoming, matches, lanes, context,
-                    )
-                    .await
-                }
-            };
+            return self
+                .prepare_morsels_stream_parallel(
+                    incoming_side,
+                    incoming,
+                    output.join_type,
+                    lanes,
+                    context,
+                    matches,
+                )
+                .await;
         }
         if self.can_parallel_prepare_inner(&incoming, output.join_type) {
             return finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, matches);
@@ -3232,6 +3253,48 @@ fn expiration_target_capacity(rows: usize) -> Result<usize> {
         .ok_or_else(|| run_error("state expiration capacity overflowed"))
 }
 
+fn plan_append_expiration(
+    side: &Side,
+    incoming: Vec<LocatorEntry>,
+) -> Result<(ExpirationUpdate, usize, usize)> {
+    #[cfg(test)]
+    MERGE_VISITS.with(|count| count.set(count.get() + incoming.len()));
+    let needed_active = side
+        .live_expiration_len()
+        .checked_add(incoming.len())
+        .ok_or_else(|| run_error("state expiration length overflowed"))?;
+    let cap = side.expiration.capacity();
+    if side.expiration.len().saturating_add(incoming.len()) <= cap {
+        let update = ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap: cap,
+            compact_in_place: false,
+        };
+        return Ok((update, 0, 0));
+    }
+    if side.expiration_head > 0 && needed_active <= cap {
+        let update = ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap: cap,
+            compact_in_place: true,
+        };
+        return Ok((update, 0, 0));
+    }
+    let target_cap = expiration_target_capacity(needed_active)?;
+    let new_bytes = target_cap
+        .checked_mul(size_of::<LocatorEntry>())
+        .ok_or_else(|| run_error("state expiration charge overflowed"))?;
+    Ok((
+        ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap,
+            compact_in_place: false,
+        },
+        new_bytes,
+        side.expiration_charge(),
+    ))
+}
+
 fn plan_expiration_update(
     side: &Side,
     incoming: Vec<LocatorEntry>,
@@ -3251,48 +3314,7 @@ fn plan_expiration_update(
         .live_expiration_last()
         .is_none_or(|old| old.identity() <= incoming[0].identity())
     {
-        #[cfg(test)]
-        MERGE_VISITS.with(|count| count.set(count.get() + incoming.len()));
-        let active = side.live_expiration_len();
-        let needed_active = active
-            .checked_add(incoming.len())
-            .ok_or_else(|| run_error("state expiration length overflowed"))?;
-        let cap = side.expiration.capacity();
-        if side.expiration.len().saturating_add(incoming.len()) <= cap {
-            return Ok((
-                ExpirationUpdate::Append {
-                    entries: incoming,
-                    target_cap: cap,
-                    compact_in_place: false,
-                },
-                0,
-                0,
-            ));
-        }
-        if side.expiration_head > 0 && needed_active <= cap {
-            return Ok((
-                ExpirationUpdate::Append {
-                    entries: incoming,
-                    target_cap: cap,
-                    compact_in_place: true,
-                },
-                0,
-                0,
-            ));
-        }
-        let target_cap = expiration_target_capacity(needed_active)?;
-        let new_bytes = target_cap
-            .checked_mul(size_of::<LocatorEntry>())
-            .ok_or_else(|| run_error("state expiration charge overflowed"))?;
-        return Ok((
-            ExpirationUpdate::Append {
-                entries: incoming,
-                target_cap,
-                compact_in_place: false,
-            },
-            new_bytes,
-            side.expiration_charge(),
-        ));
+        return plan_append_expiration(side, incoming);
     }
     let merged = merge_expiration(side, incoming)?;
     let new_bytes = merged

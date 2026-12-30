@@ -1328,40 +1328,44 @@ impl WindowAggregateOperator {
         )
     }
 
+    fn mark_materialized_entries(&mut self, entries: &[(WindowKey, AccumulatorRow)]) {
+        self.state.checkpoint_marks.reserve(entries.len());
+        for (key, _) in entries {
+            if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
+                mark.closed_group_values = None;
+            } else {
+                self.state.checkpoint_marks.insert(
+                    key.clone(),
+                    CheckpointMark {
+                        created: true,
+                        closed_group_values: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn has_retained_segments(&self) -> bool {
+        !self.state.retained_inventory.segments().is_empty()
+            || !self.state.prepared_segments.is_empty()
+    }
+
     pub(super) fn materialize_periodic_slab(&mut self, checkpointing: bool) {
         let Some(slab) = self.state.periodic_slab.take() else {
             return;
         };
         let slab_dirty = std::mem::take(&mut self.state.slab_dirty_since_checkpoint);
         let entries = slab.into_materialized();
-        if checkpointing
-            && (!self.state.retained_inventory.segments().is_empty()
-                || !self.state.prepared_segments.is_empty())
-        {
+        if checkpointing && slab_dirty && self.has_retained_segments() {
             // A previous checkpoint captured slab state directly; supersede it
             // with a clean base snapshot once fallback materializes to BTreeMap.
-            if slab_dirty {
-                self.state.replace_retained_on_checkpoint = true;
-            }
+            self.state.replace_retained_on_checkpoint = true;
         }
         if entries.is_empty() {
             return;
         }
         if checkpointing && !self.state.replace_retained_on_checkpoint {
-            self.state.checkpoint_marks.reserve(entries.len());
-            for (key, _) in &entries {
-                if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
-                    mark.closed_group_values = None;
-                } else {
-                    self.state.checkpoint_marks.insert(
-                        key.clone(),
-                        CheckpointMark {
-                            created: true,
-                            closed_group_values: None,
-                        },
-                    );
-                }
-            }
+            self.mark_materialized_entries(&entries);
         }
         let batch: WindowMap = entries.into_iter().collect();
         merge_accumulators(&mut self.state.accumulators, batch);

@@ -480,7 +480,11 @@ fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
         let per_lane = (rows - first).checked_div(lanes)?;
         return lanes.checked_mul(mask_bytes(per_lane)?);
     }
-    let ticks = (rows - first).checked_div(first)?;
+    variable_lane_mask_bytes(rows - first, first, lanes)
+}
+
+fn variable_lane_mask_bytes(tail_rows: usize, first: usize, lanes: usize) -> Option<usize> {
+    let ticks = tail_rows.checked_div(first)?;
     let base = first / lanes;
     let rem = first % lanes;
     let wide = rem.checked_mul(mask_bytes(ticks.checked_mul(base + 1)?)?)?;
@@ -648,6 +652,39 @@ fn interleave_variable_nullable_prefix(
     }
 }
 
+fn interleave_uniform_body(
+    values: &mut Vec<f64>,
+    validity: &mut Option<BooleanBufferBuilder>,
+    results: &[Lane],
+    index: usize,
+    stride: usize,
+    null_ticks: usize,
+    width: usize,
+) {
+    let lane_len = results[0].columns[index].values.len();
+    let null_prefix = null_ticks * stride;
+    interleave_nullable_prefix(values, validity, results, index, stride, null_prefix);
+    if null_prefix < lane_len {
+        let slices = results
+            .iter()
+            .map(|lane| &lane.columns[index].values[null_prefix..])
+            .collect::<Vec<_>>();
+        interleave_dense_suffix(values, &slices, stride, width);
+    }
+}
+
+fn max_lane_null_ticks(results: &[Lane], index: usize) -> usize {
+    results
+        .iter()
+        .map(|lane| {
+            lane.columns[index]
+                .last_null_end
+                .div_ceil(lane.work.entity_count())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn interleave(
     first: &mut Column,
     results: &mut [Lane],
@@ -661,15 +698,7 @@ fn interleave(
     let uniform = results
         .iter()
         .all(|lane| lane.work.entity_count() == first_stride);
-    let null_ticks = results
-        .iter()
-        .map(|lane| {
-            lane.columns[index]
-                .last_null_end
-                .div_ceil(lane.work.entity_count())
-        })
-        .max()
-        .unwrap_or(0);
+    let null_ticks = max_lane_null_ticks(results, index);
     let mut values = Vec::with_capacity(total_rows);
     let mut validity =
         (null_ticks > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));
@@ -679,24 +708,15 @@ fn interleave(
     }
     first.values = Vec::new();
     if uniform {
-        let stride = first_stride;
-        let lane_len = results[0].columns[index].values.len();
-        let null_prefix = null_ticks * stride;
-        interleave_nullable_prefix(
+        interleave_uniform_body(
             &mut values,
             &mut validity,
             results,
             index,
-            stride,
-            null_prefix,
+            first_stride,
+            null_ticks,
+            width,
         );
-        if null_prefix < lane_len {
-            let slices = results
-                .iter()
-                .map(|lane| &lane.columns[index].values[null_prefix..])
-                .collect::<Vec<_>>();
-            interleave_dense_suffix(&mut values, &slices, stride, width);
-        }
     } else {
         interleave_variable_nullable_prefix(&mut values, &mut validity, results, index, null_ticks);
         if null_ticks < total_ticks {

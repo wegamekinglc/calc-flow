@@ -505,6 +505,19 @@ pub(super) async fn forward_control(
     .await
 }
 
+fn begin_session_metrics(
+    inputs: &mut OperatorTaskInputs,
+    message: &StreamMessage,
+) -> Result<Option<crate::runtime::streaming::metrics::MetricsTimer>> {
+    if !inputs.metrics.is_recording() {
+        return Ok(None);
+    }
+    let cost = EnvelopeCost::of_message(message)?;
+    inputs.metrics.record_input(cost)?;
+    inputs.progress.record_input()?;
+    Ok(Some(inputs.metrics.timer()))
+}
+
 pub(super) fn data_session(
     inputs: &mut OperatorTaskInputs,
     ingress: usize,
@@ -515,15 +528,7 @@ pub(super) fn data_session(
         .as_data()
         .expect("session data message carries a batch")
         .clone();
-    let recording = inputs.metrics.is_recording();
-    let timer = if recording {
-        let cost = EnvelopeCost::of_message(message)?;
-        inputs.metrics.record_input(cost)?;
-        inputs.progress.record_input()?;
-        Some(inputs.metrics.timer())
-    } else {
-        None
-    };
+    let timer = begin_session_metrics(inputs, message)?;
     let callback = inputs.progress.begin_rolling(
         crate::operator::rolling_metrics::RollingCallback::Data,
         inputs.context.job().cancellation(),
@@ -542,7 +547,7 @@ pub(super) fn data_session(
     if let Some(callback) = callback {
         callback.complete(&result);
     }
-    if recording {
+    if timer.is_some() {
         inputs
             .progress
             .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());

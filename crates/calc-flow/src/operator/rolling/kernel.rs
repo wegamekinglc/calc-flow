@@ -1927,32 +1927,58 @@ impl RollingKernelPlan {
         })
     }
 
-    /// Generic typed transitions; returns columns and kernel/output times.
-    fn single_decay_source<'a>(&self, inputs: &'a TypedRowInputs<'a>) -> Option<&'a Float64Array> {
-        if self.decay_pool.is_none()
-            || self.groups.len() != 1
-            || self.outputs.len() != 1
-            || !matches!(
-                self.groups[0],
-                TypedGroupPlan::Scan {
+    fn is_single_decay_plan(&self) -> bool {
+        self.decay_pool.is_some()
+            && matches!(
+                self.groups.as_slice(),
+                [TypedGroupPlan::Scan {
                     kind: ScanKind::Decay,
                     ..
-                }
+                }]
             )
-        {
-            return None;
-        }
-        let output = self.outputs[0];
-        if output.group != 0
-            || output.kind != TypedOutputKind::Scan(ScanKind::Decay)
-            || output.storage != OutputStorage::Float64
-        {
+            && matches!(
+                self.outputs.as_slice(),
+                [TypedOutputPlan {
+                    group: 0,
+                    kind: TypedOutputKind::Scan(ScanKind::Decay),
+                    storage: OutputStorage::Float64,
+                    ..
+                }]
+            )
+    }
+
+    /// Generic typed transitions; returns columns and kernel/output times.
+    fn single_decay_source<'a>(&self, inputs: &'a TypedRowInputs<'a>) -> Option<&'a Float64Array> {
+        if !self.is_single_decay_plan() {
             return None;
         }
         match &inputs.columns[0] {
             TypedGroupInput::Single(source) => Some(source),
             _ => None,
         }
+    }
+
+    fn prepare_one_decay_slot<'a>(
+        slot: &'a mut Arc<TypedEntityState>,
+        count: usize,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<&'a mut decay::OwnedDecay> {
+        let copied = observer.is_some() && Arc::strong_count(slot) > 1;
+        let entity = Arc::make_mut(slot);
+        if copied && let Some(recorder) = observer {
+            recorder.add(RollingWork::CopiedEntities, 1);
+        }
+        let delta = u64::try_from(count)
+            .map_err(|_| operator_error(node_id, "rolling entity transition count overflowed"))?;
+        entity.transition_count = entity
+            .transition_count
+            .checked_add(delta)
+            .ok_or_else(|| operator_error(node_id, "rolling entity transition count overflowed"))?;
+        let Some(TypedWindowState::Decay(Some(cache))) = entity.groups.first_mut() else {
+            unreachable!("verified decay cache presence above");
+        };
+        Ok(Arc::get_mut(cache).expect("decay cache is privately admitted before fill"))
     }
 
     fn prepare_single_decay_states<'a>(
@@ -1968,25 +1994,68 @@ impl RollingKernelPlan {
                 decays.push(None);
                 continue;
             }
-            let copied = observer.is_some() && Arc::strong_count(slot) > 1;
-            let entity = Arc::make_mut(slot);
-            if copied && let Some(recorder) = observer {
-                recorder.add(RollingWork::CopiedEntities, 1);
-            }
-            let delta = u64::try_from(count).map_err(|_| {
-                operator_error(node_id, "rolling entity transition count overflowed")
-            })?;
-            entity.transition_count =
-                entity.transition_count.checked_add(delta).ok_or_else(|| {
-                    operator_error(node_id, "rolling entity transition count overflowed")
-                })?;
-            let Some(TypedWindowState::Decay(Some(cache))) = entity.groups.first_mut() else {
-                unreachable!("verified decay cache presence above");
-            };
-            let owned = Arc::get_mut(cache).expect("decay cache is privately admitted before fill");
-            decays.push(Some(owned));
+            decays.push(Some(Self::prepare_one_decay_slot(
+                slot, count, node_id, observer,
+            )?));
         }
         Ok(decays)
+    }
+
+    #[inline]
+    fn fill_single_decay_rows(
+        source: &Float64Array,
+        entity_ids: &[usize],
+        decays: &mut [Option<&mut decay::OwnedDecay>],
+        min_periods: u64,
+        row_count: usize,
+    ) -> (
+        Vec<f64>,
+        Option<datafusion::arrow::array::BooleanBufferBuilder>,
+    ) {
+        let mut values = Vec::with_capacity(row_count);
+        let mut validity: Option<datafusion::arrow::array::BooleanBufferBuilder> = None;
+        let dense = (source.null_count() == 0).then(|| source.values().as_ref());
+        for (row_index, &entity_id) in entity_ids.iter().enumerate() {
+            let sample = match dense {
+                Some(slice) => {
+                    let raw = slice[row_index];
+                    (!raw.is_nan()).then_some(raw)
+                }
+                None => valid_float64(source, row_index, false),
+            };
+            let decay = decays[entity_id]
+                .as_deref_mut()
+                .expect("touched entity has decay cache");
+            decay.advance(sample);
+            if decay.valid_count() >= min_periods
+                && let Some(value) = decay.latest
+            {
+                values.push(value);
+            } else {
+                let mask = validity.get_or_insert_with(|| {
+                    let mut builder =
+                        datafusion::arrow::array::BooleanBufferBuilder::new(row_count);
+                    builder.append_n(row_count, true);
+                    builder
+                });
+                mask.set_bit(row_index, false);
+                values.push(0.0);
+            }
+        }
+        (values, validity)
+    }
+
+    fn all_touched_entities_have_decay(
+        states: &[Arc<TypedEntityState>],
+        count_for: &impl Fn(usize) -> usize,
+    ) -> bool {
+        states.iter().enumerate().all(|(eid, entity)| {
+            count_for(eid) == 0
+                || matches!(
+                    entity.groups.first(),
+                    Some(TypedWindowState::Decay(Some(_)))
+                )
+        })
     }
 
     fn try_fill_single_decay(
@@ -2013,48 +2082,19 @@ impl RollingKernelPlan {
                 .as_ref()
                 .map_or_else(|| entity_rows[eid].count, |c| c[eid])
         };
-        if !states.iter().enumerate().all(|(eid, entity)| {
-            count_for(eid) == 0
-                || matches!(
-                    entity.groups.first(),
-                    Some(TypedWindowState::Decay(Some(_)))
-                )
-        }) {
+        if !Self::all_touched_entities_have_decay(states, &count_for) {
             return Ok(None);
         }
         let kernel_start = Instant::now();
         let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
         let mut decays = Self::prepare_single_decay_states(states, &count_for, node_id, observer)?;
-        let mut values = Vec::with_capacity(row_count);
-        let mut validity: Option<datafusion::arrow::array::BooleanBufferBuilder> = None;
-        let min_periods = self.outputs[0].min_periods;
-        let dense = (source.null_count() == 0).then(|| source.values().as_ref());
-        for (row_index, &entity_id) in inputs.entity_ids.iter().enumerate() {
-            let sample = if let Some(slice) = dense {
-                let raw = slice[row_index];
-                (!raw.is_nan()).then_some(raw)
-            } else {
-                valid_float64(source, row_index, false)
-            };
-            let decay = decays[entity_id]
-                .as_deref_mut()
-                .expect("touched entity has decay cache");
-            decay.advance(sample);
-            if decay.valid_count() >= min_periods
-                && let Some(value) = decay.latest
-            {
-                values.push(value);
-            } else {
-                let mask = validity.get_or_insert_with(|| {
-                    let mut builder =
-                        datafusion::arrow::array::BooleanBufferBuilder::new(row_count);
-                    builder.append_n(row_count, true);
-                    builder
-                });
-                mask.set_bit(row_index, false);
-                values.push(0.0);
-            }
-        }
+        let (values, validity) = Self::fill_single_decay_rows(
+            source,
+            inputs.entity_ids,
+            &mut decays,
+            self.outputs[0].min_periods,
+            row_count,
+        );
         if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, row_count);
         }
