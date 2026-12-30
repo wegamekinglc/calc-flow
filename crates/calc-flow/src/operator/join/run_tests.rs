@@ -2160,3 +2160,123 @@ async fn deferred_utf8_gather_uses_live_right_offsets_after_expiry() {
         assert_eq!(column.value(0), expected);
     }
 }
+
+#[test]
+fn p9_s31_monotonic_expiration_append_is_linear_not_quadratic() {
+    let mut state = RunState::new(
+        "p9-s31-exp-linear",
+        JoinStateLimits::new(100_000, 1 << 30, 1_000_000).unwrap(),
+        JoinTimeBounds::from_micros(5_000_000, 5_000_000).unwrap(),
+    )
+    .unwrap();
+    let batch_rows = 256usize;
+    let batches = 6usize;
+    let schema = output_schema();
+    for b in 0..batches {
+        let start = b * batch_rows;
+        let ids: Vec<i64> = (0..batch_rows)
+            .map(|i| i64::try_from(i % 16).unwrap())
+            .collect();
+        let vals: Vec<i64> = (0..batch_rows)
+            .map(|i| i64::try_from(start + i).unwrap())
+            .collect();
+        let record = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(ids)) as ArrayRef,
+                Arc::new(Int64Array::from(vals)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let groups: Vec<GroupId> = (0..batch_rows)
+            .map(|i| GroupId::new(i % 16).unwrap())
+            .collect();
+        let times: Vec<i64> = (0..batch_rows)
+            .map(|i| i64::try_from(start + i).unwrap() * 10)
+            .collect();
+        let row_ids: Vec<u64> = (0..batch_rows).map(|i| (start + i) as u64).collect();
+        let inc = incoming(
+            &record,
+            groups,
+            &times,
+            &row_ids,
+            vec![true; batch_rows],
+            (start + batch_rows) as u64,
+        );
+        if b == batches - 1 {
+            reset_merge_visits();
+        }
+        state
+            .apply(JoinSide::Left, inc, &schema, None, 2, EdgeBudget::default())
+            .unwrap();
+    }
+    // Bucket merges visit previous bucket rows (5*256 + 256 = 1536),
+    // while monotonic expiration append must NOT re-copy all 5*256 previous rows.
+    // On main, expiration alone adds another 1536 visits (total 3072).
+    assert!(
+        merge_visits() <= 2_100,
+        "expected linear monotonic expiration append, got {} total merge visits",
+        merge_visits()
+    );
+}
+
+#[test]
+fn p9_s31_dense_dimension_and_lookup_exceed_4096_keys() {
+    let mut state = RunState::new(
+        "p9-s31-dense-dim",
+        JoinStateLimits::new(100_000, 1 << 30, 1_000_000).unwrap(),
+        JoinTimeBounds::from_micros(5_000_000, 5_000_000).unwrap(),
+    )
+    .unwrap();
+    let total_rows = 8_192usize;
+    for chunk in 0..2usize {
+        let start = chunk * MORSEL_ROWS;
+        let keys: Vec<i64> = (start..start + MORSEL_ROWS)
+            .map(|i| i64::try_from(i).unwrap())
+            .collect();
+        let vals: Vec<i64> = (start..start + MORSEL_ROWS)
+            .map(|i| i64::try_from(i * 2).unwrap())
+            .collect();
+        let record = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(keys)) as ArrayRef,
+                Arc::new(Int64Array::from(vals)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let groups: Vec<GroupId> = (start..start + MORSEL_ROWS)
+            .map(|i| GroupId::new(i).unwrap())
+            .collect();
+        let times = vec![0i64; MORSEL_ROWS];
+        let row_ids: Vec<u64> = (start..start + MORSEL_ROWS).map(|i| i as u64).collect();
+        let right = incoming(
+            &record,
+            groups,
+            &times,
+            &row_ids,
+            vec![true; MORSEL_ROWS],
+            (start + MORSEL_ROWS) as u64,
+        );
+        state
+            .apply(
+                JoinSide::Right,
+                right,
+                &output_schema(),
+                None,
+                2,
+                EdgeBudget::default(),
+            )
+            .unwrap();
+    }
+    assert!(
+        state.bucket_lookup_is_dense_for_test(JoinSide::Right, total_rows),
+        "BucketLookup should remain dense for 8,192 keys instead of falling back to BTreeMap"
+    );
+}

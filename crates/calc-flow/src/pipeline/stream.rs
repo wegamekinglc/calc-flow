@@ -703,14 +703,19 @@ impl CompiledStreamOperator {
                 .operator_mut()
                 .capture_native_pages(epoch, operator_id, job)
                 .map(|capture| capture.map(ManagedOperatorCapture::Rolling)),
+            Self::Rolling(operator) => operator
+                .capture_native_pages(epoch, operator_id, job)
+                .map(|capture| capture.map(ManagedOperatorCapture::Rolling)),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             _ => Ok(None),
         }
     }
 
     pub(crate) fn abort_native_checkpoint(&mut self, epoch: crate::Epoch) -> Result<()> {
-        if let Self::SyncRolling(node) = self {
-            node.operator_mut().abort_native_pages(epoch)?;
+        match self {
+            Self::SyncRolling(node) => node.operator_mut().abort_native_pages(epoch)?,
+            Self::Rolling(operator) => operator.abort_native_pages(epoch)?,
+            _ => {}
         }
         Ok(())
     }

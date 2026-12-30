@@ -103,18 +103,6 @@ impl RightExpiry {
     };
 }
 
-struct SingletonMinimum {
-    earliest: i64,
-    multiple_rows: bool,
-}
-
-impl SingletonMinimum {
-    const EMPTY: Self = Self {
-        earliest: i64::MAX,
-        multiple_rows: false,
-    };
-}
-
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IndexCapacities {
@@ -515,8 +503,13 @@ impl ColumnarState {
         self.index_bytes = self.index_bytes - before + after;
     }
 
+    fn key_ranks_bytes(&self) -> usize {
+        self.key_ranks.capacity() * size_of::<u32>()
+    }
+
     fn sync_reservation(&self) {
-        self.reservation.resize(self.run_bytes + self.index_bytes);
+        self.reservation
+            .resize(self.run_bytes + self.index_bytes + self.key_ranks_bytes());
     }
 
     fn state_limit(&self) -> crate::CalcFlowError {
@@ -550,12 +543,6 @@ impl ColumnarState {
             } => (payloads.len(), identities.len()),
         };
         let mut projected = self.index_bytes;
-        if self.key_ranks.len() != self.keys.len() {
-            projected = projected
-                .checked_sub(self.key_ranks.capacity() * size_of::<u32>())
-                .and_then(|bytes| bytes.checked_add(self.keys.len() * size_of::<u32>()))
-                .ok_or_else(|| self.state_limit())?;
-        }
         if side == 0 && identity_rows != 0 {
             projected = projected
                 .checked_sub(self.pending.capacity_bytes())
@@ -739,7 +726,9 @@ impl ColumnarState {
             Err(error) => {
                 self.keys.rollback(cut);
                 self.key_ranks.clear();
-                self.rebuild_key_order()?;
+                if !self.left_runs.is_empty() {
+                    self.rebuild_key_order()?;
+                }
                 self.reservation.resize(reserved);
                 Err(error)
             }
@@ -913,12 +902,12 @@ impl ColumnarState {
         }
         let projected = self.projected_charge(side, &run, &IncomingIndexRows::Fresh)?;
         self.reserve_charge(projected)?;
-        self.rebuild_key_order()?;
         self.left_by_key
             .resize_with(self.keys.len(), LocatorColumn::default);
         self.right_by_key
             .resize_with(self.keys.len(), RightBucket::default);
         if side == 0 {
+            self.rebuild_key_order()?;
             self.run_bytes += run.charge();
             self.left_runs.insert(run_id, run);
             let pending_sorted =
@@ -1262,7 +1251,6 @@ impl ColumnarState {
                 return Err(self.duplicate_identity());
             }
         }
-        self.rebuild_key_order()?;
         self.left_by_key
             .resize_with(self.keys.len(), LocatorColumn::default);
         self.right_by_key
@@ -1317,6 +1305,9 @@ impl ColumnarState {
             },
         )?;
         self.reserve_charge(projected)?;
+        if side == 0 {
+            self.rebuild_key_order()?;
+        }
         self.run_bytes += run.charge();
         if side == 0 {
             self.left_runs.insert(run_id, run);
@@ -1367,10 +1358,7 @@ impl ColumnarState {
         for (rank, group) in key_order.iter().enumerate() {
             key_ranks[group.index()] = u32::try_from(rank).expect("shared key count fits u32");
         }
-        let before = self.key_ranks.capacity() * size_of::<u32>();
         self.key_ranks = key_ranks;
-        let after = self.key_ranks.capacity() * size_of::<u32>();
-        self.adjust_index(before, after);
         Ok(())
     }
 
@@ -1806,12 +1794,12 @@ impl ColumnarState {
 
     fn retire_right_identity_prefixes(&mut self, bound: i128) -> (u64, i128) {
         let mut retired = 0;
-        let mut minimum = SingletonMinimum::EMPTY;
+        let mut next_bound = i128::MAX;
         for bucket in &mut self.right_by_key {
             #[cfg(test)]
             count_prefix_bucket_visit(0);
             let rows = bucket.identities.view();
-            let identity_count = identity_prefix_len(rows, bound, &mut minimum, |locator| {
+            let identity_count = identity_prefix_len(rows, bound, &mut next_bound, |locator| {
                 self.right_runs[&locator.run].time(locator)
             });
             if identity_count == 0 && !rows.is_empty() {
@@ -1830,23 +1818,18 @@ impl ColumnarState {
             let (before, after) = bucket.identities.drop_prefix(identity_count);
             self.index_bytes = self.index_bytes - before + after;
         }
-        let earliest = if minimum.multiple_rows {
-            i64::MIN
-        } else {
-            minimum.earliest
-        };
-        (retired, i128::from(earliest) + 1)
+        (retired, next_bound)
     }
 
     fn retire_right_payload_prefixes(&mut self, threshold: i128, tolerance: u64) -> (u64, i128) {
         let mut retired = 0;
-        let mut minimum = SingletonMinimum::EMPTY;
+        let mut next_threshold = i128::MAX;
         for bucket in &mut self.right_by_key {
             #[cfg(test)]
             count_prefix_bucket_visit(1);
             let rows = bucket.payloads.view();
             let payload_count =
-                payload_prefix_len(rows, threshold, tolerance, &mut minimum, |locator| {
+                payload_prefix_len(rows, threshold, tolerance, &mut next_threshold, |locator| {
                     self.right_runs[&locator.run].time(locator)
                 });
             if payload_count == 0 && !rows.is_empty() {
@@ -1864,13 +1847,7 @@ impl ColumnarState {
             let (before, after) = bucket.payloads.drop_prefix(payload_count);
             self.index_bytes = self.index_bytes - before + after;
         }
-        // A longer column may lose a dominated row before its tolerance expires.
-        let next = if minimum.multiple_rows {
-            i128::from(i64::MIN)
-        } else {
-            i128::from(minimum.earliest) + i128::from(tolerance) + 1
-        };
-        (retired, next)
+        (retired, next_threshold)
     }
 
     // Per-key columns are in event-time order, including after restore.
@@ -2141,10 +2118,7 @@ impl ColumnarState {
             .chain(capacities.left.iter().copied())
             .chain(capacities.right_payloads.iter().copied())
             .chain(capacities.right_identities.iter().copied())
-            .try_fold(
-                (self.key_ranks.capacity() * size_of::<u32>()) as u64,
-                u64::checked_add,
-            )
+            .try_fold(0_u64, u64::checked_add)
             .and_then(|bytes| usize::try_from(bytes).ok())
             .ok_or_else(|| self.state_limit())?;
         if target > self.index_bytes {
@@ -2187,54 +2161,136 @@ impl ColumnarState {
 fn identity_prefix_len(
     rows: LocatorSlice<'_>,
     bound: i128,
-    minimum: &mut SingletonMinimum,
+    next_bound: &mut i128,
     time: impl Fn(RowLocator) -> i64,
 ) -> usize {
-    match rows.len() {
-        0 => 0,
+    let expired = match rows.len() {
+        0 => return 0,
         1 => {
-            let time = time(rows.index(0));
-            let expired = i128::from(time) < bound;
-            if !expired {
-                minimum.earliest = minimum.earliest.min(time);
+            let t0 = i128::from(time(rows.index(0)));
+            if t0 >= bound {
+                *next_bound = (*next_bound).min(t0 + 1);
+                return 0;
             }
-            usize::from(expired)
+            return 1;
         }
         _ => {
-            minimum.multiple_rows = true;
+            let t0 = i128::from(time(rows.index(0)));
+            if t0 >= bound {
+                *next_bound = (*next_bound).min(t0 + 1);
+                return 0;
+            }
             rows.partition_point(|locator| i128::from(time(locator)) < bound)
         }
+    };
+    if expired < rows.len() {
+        let surviving = i128::from(time(rows.index(expired)));
+        *next_bound = (*next_bound).min(surviving + 1);
     }
+    expired
+}
+
+struct ThresholdBoundary {
+    visible: usize,
+    last_le: Option<(usize, i128)>,
+    first_gt: Option<(usize, i128)>,
+}
+
+fn search_threshold_boundary(
+    rows: LocatorSlice<'_>,
+    threshold: i128,
+    time: &impl Fn(RowLocator) -> i64,
+) -> ThresholdBoundary {
+    let mut lo = 0_usize;
+    let mut hi = rows.len();
+    let mut last_le: Option<(usize, i128)> = None;
+    let mut first_gt: Option<(usize, i128)> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let t = i128::from(time(rows.index(mid)));
+        if t <= threshold {
+            last_le = Some((mid, t));
+            lo = mid + 1;
+        } else {
+            first_gt = Some((mid, t));
+            hi = mid;
+        }
+    }
+    ThresholdBoundary {
+        visible: lo,
+        last_le,
+        first_gt,
+    }
+}
+
+fn update_bucket_next_threshold(
+    rows: LocatorSlice<'_>,
+    expired: usize,
+    tolerance: i128,
+    surviving: (Option<i128>, Option<i128>),
+    next_threshold: &mut i128,
+    time: &impl Fn(RowLocator) -> i64,
+) {
+    let len = rows.len();
+    if expired >= len {
+        return;
+    }
+    let t0 = surviving
+        .0
+        .unwrap_or_else(|| i128::from(time(rows.index(expired))));
+    let mut bucket_next = t0 + tolerance + 1;
+    if expired + 1 < len {
+        let t1 = surviving
+            .1
+            .unwrap_or_else(|| i128::from(time(rows.index(expired + 1))));
+        bucket_next = bucket_next.min(t1);
+    }
+    *next_threshold = (*next_threshold).min(bucket_next);
 }
 
 fn payload_prefix_len(
     rows: LocatorSlice<'_>,
     threshold: i128,
     tolerance: u64,
-    minimum: &mut SingletonMinimum,
+    next_threshold: &mut i128,
     time: impl Fn(RowLocator) -> i64,
 ) -> usize {
     let tolerance = i128::from(tolerance);
-    match rows.len() {
-        0 => 0,
-        1 => {
-            let time = time(rows.index(0));
-            let expired = i128::from(time) + tolerance < threshold;
-            if !expired {
-                minimum.earliest = minimum.earliest.min(time);
-            }
-            usize::from(expired)
-        }
-        _ => {
-            minimum.multiple_rows = true;
-            let visible = rows.partition_point(|locator| i128::from(time(locator)) <= threshold);
-            let Some(last) = visible.checked_sub(1) else {
-                return 0;
-            };
-            // Domination leaves the last visible row, which also expires last.
-            last + usize::from(i128::from(time(rows.index(last))) + tolerance < threshold)
-        }
+    if rows.is_empty() {
+        return 0;
     }
+    if rows.len() == 1 {
+        let t0 = i128::from(time(rows.index(0)));
+        if t0 + tolerance >= threshold {
+            *next_threshold = (*next_threshold).min(t0 + tolerance + 1);
+            return 0;
+        }
+        return 1;
+    }
+    // Binary-search for the first row strictly after `threshold`, caching the
+    // boundary timestamps read during the search so updating `next_threshold`
+    // incurs zero extra timestamp lookups on long histories.
+    let ThresholdBoundary {
+        visible,
+        last_le,
+        first_gt,
+    } = search_threshold_boundary(rows, threshold, &time);
+    let (expired, surviving) = if let Some(last) = visible.checked_sub(1) {
+        let t_last = last_le
+            .filter(|&(idx, _)| idx == last)
+            .map_or_else(|| i128::from(time(rows.index(last))), |(_, t)| t);
+        let t_vis = first_gt.filter(|&(idx, _)| idx == visible).map(|(_, t)| t);
+        if t_last + tolerance < threshold {
+            (visible, (t_vis, None))
+        } else {
+            (last, (Some(t_last), t_vis))
+        }
+    } else {
+        let t0 = first_gt.filter(|&(idx, _)| idx == 0).map(|(_, t)| t);
+        (0, (t0, None))
+    };
+    update_bucket_next_threshold(rows, expired, tolerance, surviving, next_threshold, &time);
+    expired
 }
 
 fn retire_identity_slice(
@@ -2599,7 +2655,7 @@ fn replace_projected_column(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{admit, record, spec, state};
-    use super::{LocatorSlice, RowLocator, Run, SingletonMinimum, admission, payload_prefix_len};
+    use super::{LocatorSlice, RowLocator, Run, admission, payload_prefix_len};
     use std::cell::Cell;
 
     #[test]
@@ -2701,12 +2757,12 @@ mod tests {
     fn measure_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
         let reads = Cell::new(0);
         let rows = Run::fresh_locators(0, times.len()).collect::<Vec<_>>();
-        let mut minimum = SingletonMinimum::EMPTY;
+        let mut next_threshold = i128::MAX;
         let prefix = payload_prefix_len(
             LocatorSlice::Slice(&rows),
             threshold,
             tolerance,
-            &mut minimum,
+            &mut next_threshold,
             |locator| {
                 reads.set(reads.get() + 1);
                 times[locator.row as usize]
@@ -2938,5 +2994,135 @@ mod tests {
         assert_eq!(aligned.rows, selection.len());
         assert_eq!(selection.matched(), ROWS);
         assert!(selection.right.iter().all(|loc| loc.run == aligned.right));
+    }
+
+    #[test]
+    fn p9_s31_right_expiry_cache_skips_multi_row_buckets_when_threshold_not_reached() {
+        use datafusion::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        const PERIOD: usize = 16;
+        const ROWS: usize = PERIOD * 3;
+        let (schema, declaration, _) = periodic_utf8_fixture(ROWS, PERIOD);
+        let right = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|row| format!("sym_{:03}", row % PERIOD)),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..ROWS).map(|row| 1_000 + i64::try_from(row / PERIOD).unwrap() * 100),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(ROWS).unwrap(),
+                )),
+                Arc::new(Float64Array::from_iter_values(vec![1.0; ROWS])),
+            ],
+        )
+        .unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut state = super::ColumnarState::new(
+            "asof-expiry-cache",
+            &declaration,
+            [schema.clone(), schema],
+            &pool,
+        )
+        .unwrap();
+        state
+            .admit(
+                admission::PreparedRecord::Input(&right),
+                admission::ValidatedInput {
+                    index: 1,
+                    accepted: right.num_rows() as u64,
+                    watermark: None,
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        // Prime expiry bounds at watermark 500 (well below earliest row at 1000).
+        let first = state.evict(super::Progress {
+            left_watermark: Some(500),
+            right_watermark: Some(500),
+            left_ended: false,
+            right_ended: false,
+        });
+        assert_eq!(first, super::EvictionSummary::default());
+        // Advance watermark to 900 (still below 1000); cached bounds must skip all buckets.
+        super::PREFIX_BUCKET_VISITS.set([0, 0]);
+        let second = state.evict(super::Progress {
+            left_watermark: Some(900),
+            right_watermark: Some(900),
+            left_ended: false,
+            right_ended: false,
+        });
+        assert_eq!(second, super::EvictionSummary::default());
+        assert_eq!(
+            super::PREFIX_BUCKET_VISITS.get(),
+            [0, 0],
+            "multi-row buckets should retain exact expiry bounds and skip scans"
+        );
+    }
+
+    #[test]
+    fn p9_s31_right_admit_does_not_eagerly_rebuild_key_ranks() {
+        use datafusion::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        const PERIOD: usize = 32;
+        const ROWS: usize = PERIOD * 2;
+        let (schema, declaration, _) = periodic_utf8_fixture(ROWS, PERIOD);
+        let right = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|row| format!("sym_{:03}", row % PERIOD)),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..ROWS).map(|row| 1_000 + i64::try_from(row / PERIOD).unwrap() * 100),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(ROWS).unwrap(),
+                )),
+                Arc::new(Float64Array::from_iter_values(vec![1.0; ROWS])),
+            ],
+        )
+        .unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut state = super::ColumnarState::new(
+            "asof-lazy-ranks",
+            &declaration,
+            [schema.clone(), schema],
+            &pool,
+        )
+        .unwrap();
+        state
+            .admit(
+                admission::PreparedRecord::Input(&right),
+                admission::ValidatedInput {
+                    index: 1,
+                    accepted: right.num_rows() as u64,
+                    watermark: None,
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert!(
+            state.key_ranks.is_empty(),
+            "right-side admission should defer key_ranks sorting until left tie-breaking needs it"
+        );
     }
 }

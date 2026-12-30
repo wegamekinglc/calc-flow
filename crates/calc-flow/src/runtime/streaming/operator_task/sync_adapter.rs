@@ -505,6 +505,19 @@ pub(super) async fn forward_control(
     .await
 }
 
+fn begin_session_metrics(
+    inputs: &mut OperatorTaskInputs,
+    message: &StreamMessage,
+) -> Result<Option<crate::runtime::streaming::metrics::MetricsTimer>> {
+    if !inputs.metrics.is_recording() {
+        return Ok(None);
+    }
+    let cost = EnvelopeCost::of_message(message)?;
+    inputs.metrics.record_input(cost)?;
+    inputs.progress.record_input()?;
+    Ok(Some(inputs.metrics.timer()))
+}
+
 pub(super) fn data_session(
     inputs: &mut OperatorTaskInputs,
     ingress: usize,
@@ -515,10 +528,7 @@ pub(super) fn data_session(
         .as_data()
         .expect("session data message carries a batch")
         .clone();
-    let cost = EnvelopeCost::of_message(message)?;
-    inputs.metrics.record_input(cost)?;
-    inputs.progress.record_input()?;
-    let timer = inputs.metrics.timer();
+    let timer = begin_session_metrics(inputs, message)?;
     let callback = inputs.progress.begin_rolling(
         crate::operator::rolling_metrics::RollingCallback::Data,
         inputs.context.job().cancellation(),
@@ -537,13 +547,18 @@ pub(super) fn data_session(
     if let Some(callback) = callback {
         callback.complete(&result);
     }
-    inputs
-        .progress
-        .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());
+    if timer.is_some() {
+        inputs
+            .progress
+            .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());
+    }
     result?;
-    inputs
-        .metrics
-        .record_data_completion(&timer, &inputs.progress.snapshot())
+    if let Some(timer) = timer {
+        inputs
+            .metrics
+            .record_data_completion(&timer, &inputs.progress.snapshot())?;
+    }
+    Ok(())
 }
 
 pub(super) fn progress_session(
@@ -617,7 +632,10 @@ fn watermark_session(
     watermark: EventTime,
     input_watermark: Option<EventTime>,
 ) -> Result<()> {
-    let timer = inputs.metrics.timer();
+    let timer = inputs
+        .metrics
+        .is_recording()
+        .then(|| inputs.metrics.timer());
     let callback = inputs.progress.begin_rolling(
         crate::operator::rolling_metrics::RollingCallback::Watermark,
         inputs.context.job().cancellation(),
@@ -636,7 +654,10 @@ fn watermark_session(
         callback.complete(&result);
     }
     result?;
-    inputs.metrics.record_watermark(&timer)
+    if let Some(timer) = timer {
+        inputs.metrics.record_watermark(&timer)?;
+    }
+    Ok(())
 }
 
 pub(super) fn end_session(
@@ -674,6 +695,7 @@ fn flush_session(inputs: &mut OperatorTaskInputs) -> Result<()> {
         progress,
         ..
     } = inputs;
+    let recording = metrics.is_recording();
     loop {
         let Some(emission) = node_mut(operator).emitter_mut().pop() else {
             return Ok(());
@@ -692,9 +714,28 @@ fn flush_session(inputs: &mut OperatorTaskInputs) -> Result<()> {
             sender.send_session(emission.message.clone(), &emission.cost)?;
         }
         last.send_session(emission.message, &emission.cost)?;
-        metrics.record_output(emission.cost)?;
-        progress.record_output()?;
+        if recording {
+            metrics.record_output(emission.cost)?;
+            progress.record_output()?;
+        }
     }
+}
+
+pub(super) fn all_outputs_session(operator: &CompiledStreamOperator) -> bool {
+    let emitter = match operator {
+        CompiledStreamOperator::SyncArraySequence(node) => node.emitter(),
+        CompiledStreamOperator::SyncExpression(node) => node.emitter(),
+        CompiledStreamOperator::SyncRolling(node) => node.emitter(),
+        CompiledStreamOperator::SyncUnion(node) => node.emitter(),
+        CompiledStreamOperator::SyncCrossSection(node) => node.emitter(),
+        _ => return false,
+    };
+    emitter.outputs().iter().all(|output| {
+        output
+            .senders
+            .iter()
+            .all(|sender| matches!(sender, OperatorEdgeSender::Session(_)))
+    })
 }
 
 fn forward_control_session(inputs: &mut OperatorTaskInputs, message: &StreamMessage) -> Result<()> {

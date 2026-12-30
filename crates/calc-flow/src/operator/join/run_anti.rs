@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::{
     EvictionPlan, Incoming, InputMatches, Probe, ProbeCursors, RunOutputContext, RunState,
-    next_output_sequence, opposite, run_error,
+    next_output_sequence, run_error,
 };
 use crate::operator::keyed::MORSEL_ROWS;
 use crate::operator::output_chunk::{OutputChunkErrors, chunk_output_record_checked};
@@ -47,12 +47,13 @@ impl RunState {
     fn anti_window<'s>(
         &'s self,
         side: JoinSide,
+        buckets: &super::BucketLookup<'s>,
         incoming: &Incoming,
         row: usize,
         cursors: &mut ProbeCursors,
     ) -> Option<(&'s super::Bucket, std::ops::Range<usize>)> {
         let group = incoming.groups[row];
-        let bucket = self.sides[opposite(side).index()].buckets.get(&group)?;
+        let bucket = buckets.get(group)?;
         let range =
             native_lookup::time_range(self.bounds, side == JoinSide::Left, incoming.times[row]);
         let found = cursors.window(group, incoming.len(), bucket, range);
@@ -66,9 +67,11 @@ impl RunState {
     ) -> Result<BooleanArray> {
         let mut retained = BooleanBufferBuilder::new(incoming.len());
         let mut cursors = ProbeCursors::default();
+        let buckets =
+            super::BucketLookup::new(&self.sides[JoinSide::Right.index()].buckets, incoming.len());
         for row in 0..incoming.len() {
             let absent = self
-                .anti_window(JoinSide::Left, incoming, row, &mut cursors)
+                .anti_window(JoinSide::Left, &buckets, incoming, row, &mut cursors)
                 .is_none();
             let pending = incoming.retained(row);
             if !absent {
@@ -98,9 +101,11 @@ impl RunState {
     ) -> Result<()> {
         let mut cursors = ProbeCursors::default();
         let mut discarded = Probe::default();
+        let buckets =
+            super::BucketLookup::new(&self.sides[JoinSide::Left.index()].buckets, incoming.len());
         for row in 0..incoming.len() {
             if let Some((bucket, window)) =
-                self.anti_window(JoinSide::Right, incoming, row, &mut cursors)
+                self.anti_window(JoinSide::Right, &buckets, incoming, row, &mut cursors)
             {
                 matches.witnesses.select::<false>(
                     &mut discarded,
@@ -368,9 +373,10 @@ impl RunState {
     ) -> Result<EvictionPlan> {
         let retained = &self.sides[side.index()];
         let mut plan = EvictionPlan::empty(cut);
-        for (i, block) in retained.expiring(cut).rchunks(MORSEL_ROWS).enumerate() {
+        for (i, start) in (0..cut).step_by(MORSEL_ROWS).enumerate() {
             yield_between_blocks(i, context).await?;
-            plan.count(block.iter().rev());
+            let end = (start + MORSEL_ROWS).min(cut);
+            plan.count(retained.expiring_range(start..end));
         }
         plan.finish(retained, &mut || context.check_cancelled())
     }
@@ -388,11 +394,11 @@ impl RunState {
             sequence: self.next_output,
             emit,
         };
-        for (i, block) in side.expiring(cut).rchunks(MORSEL_ROWS).enumerate() {
+        for (i, start) in (0..cut).step_by(MORSEL_ROWS).enumerate() {
             yield_between_blocks(i, context).await?;
-            let rows = block
-                .iter()
-                .rev()
+            let end = (start + MORSEL_ROWS).min(cut);
+            let rows = side
+                .expiring_range(start..end)
                 .copied()
                 .map(|entry| closed_payload(side, entry));
             let mut chunks = LeftChunks::new(rows, output, |ordinal| {

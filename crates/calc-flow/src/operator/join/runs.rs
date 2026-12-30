@@ -24,7 +24,7 @@ use datafusion::arrow::{
 use sha2::{Digest, Sha256};
 use std::{
     cell::LazyCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     mem::size_of,
     sync::Arc,
 };
@@ -616,7 +616,7 @@ fn should_reclaim_locators(expired: usize, active: usize) -> bool {
 }
 
 #[derive(Clone)]
-struct Bucket {
+pub(super) struct Bucket {
     entries: Vec<LocatorEntry>,
     head: usize,
 }
@@ -635,8 +635,10 @@ impl Bucket {
 struct Side {
     runs: BTreeMap<RunId, LiveRun>,
     buckets: BTreeMap<GroupId, Bucket>,
-    // The chronological head occupies the suffix so expiry can truncate it.
-    expiration: Vec<LocatorEntry>,
+    // Stored in chronological (oldest-first) order in a ring buffer so
+    // monotonic appends push onto the back in O(incoming) and watermark
+    // reclamation drains expired prefixes from the front with zero live copies.
+    expiration: VecDeque<LocatorEntry>,
     expiration_head: usize,
     rows: usize,
     bytes: usize,
@@ -648,7 +650,7 @@ impl Side {
         Self {
             runs: BTreeMap::new(),
             buckets: BTreeMap::new(),
-            expiration: Vec::new(),
+            expiration: VecDeque::new(),
             expiration_head: 0,
             rows: 0,
             bytes: 0,
@@ -661,10 +663,18 @@ impl Side {
         bounds: JoinTimeBounds,
         incoming_is_left: bool,
     ) -> Option<std::ops::RangeInclusive<EventTime>> {
-        let live = self.live_expiration();
-        let start =
-            super::native_lookup::time_range(bounds, !incoming_is_left, live.first()?.time).0;
-        let end = super::native_lookup::time_range(bounds, !incoming_is_left, live.last()?.time).1;
+        let start = super::native_lookup::time_range(
+            bounds,
+            !incoming_is_left,
+            self.live_expiration_last()?.time,
+        )
+        .0;
+        let end = super::native_lookup::time_range(
+            bounds,
+            !incoming_is_left,
+            self.live_expiration_first()?.time,
+        )
+        .1;
         Some(start..=end)
     }
 
@@ -683,21 +693,57 @@ impl Side {
         self.expiration.capacity() * size_of::<LocatorEntry>()
     }
 
-    fn live_expiration(&self) -> &[LocatorEntry] {
-        &self.expiration[..self.expiration.len() - self.expiration_head]
+    fn live_expiration_len(&self) -> usize {
+        self.expiration.len() - self.expiration_head
     }
 
-    /// Returns the expiring rows in newest-first storage order.
-    fn expiring(&self, cut: usize) -> &[LocatorEntry] {
-        let live = self.live_expiration();
-        &live[live.len() - cut..]
+    fn live_expiration_first(&self) -> Option<&LocatorEntry> {
+        self.expiration.get(self.expiration_head)
+    }
+
+    fn live_expiration_last(&self) -> Option<&LocatorEntry> {
+        (self.live_expiration_len() > 0)
+            .then(|| self.expiration.back())
+            .flatten()
+    }
+
+    fn live_expiration_iter(&self) -> std::collections::vec_deque::Iter<'_, LocatorEntry> {
+        self.expiration.range(self.expiration_head..)
+    }
+
+    /// Returns a chronological subrange of the live expiration index.
+    pub(super) fn expiring_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> std::collections::vec_deque::Iter<'_, LocatorEntry> {
+        self.expiration
+            .range(self.expiration_head + range.start..self.expiration_head + range.end)
+    }
+
+    fn live_expiration_partition_point(
+        &self,
+        mut pred: impl FnMut(&LocatorEntry) -> bool,
+    ) -> usize {
+        let (front, back) = self.expiration.as_slices();
+        if self.expiration_head < front.len() {
+            let first = &front[self.expiration_head..];
+            let pos = first.partition_point(&mut pred);
+            if pos < first.len() {
+                pos
+            } else {
+                first.len() + back.partition_point(pred)
+            }
+        } else {
+            let offset = self.expiration_head - front.len();
+            back[offset..].partition_point(pred)
+        }
     }
 
     fn reclaim_expiration(&mut self) {
-        let active = self.expiration.len() - self.expiration_head;
+        let active = self.live_expiration_len();
         if should_reclaim_locators(self.expiration_head, active) {
             let old_charge = self.expiration_charge();
-            self.expiration.truncate(active);
+            self.expiration.drain(..self.expiration_head);
             self.expiration.shrink_to_fit();
             self.expiration_head = 0;
             self.bytes -= old_charge - self.expiration_charge();
@@ -705,16 +751,20 @@ impl Side {
     }
 }
 
-struct BucketLookup<'a> {
+const MAX_DENSE_BUCKET_LOOKUP: usize = 262_144;
+const MAX_DENSE_INCOMING_GROUPS: usize = 65_536;
+
+pub(super) struct BucketLookup<'a> {
     buckets: &'a BTreeMap<GroupId, Bucket>,
     dense: Vec<Option<&'a Bucket>>,
 }
 
 impl<'a> BucketLookup<'a> {
-    fn new(buckets: &'a BTreeMap<GroupId, Bucket>, visits: usize) -> Self {
+    pub(super) fn new(buckets: &'a BTreeMap<GroupId, Bucket>, visits: usize) -> Self {
         let mut dense = Vec::new();
         if let Some((last, _)) = buckets.last_key_value()
-            && last.index() < visits.min(MORSEL_ROWS)
+            && last.index() < visits.saturating_mul(2).min(MAX_DENSE_BUCKET_LOOKUP)
+            && buckets.len().saturating_mul(4) > last.index()
         {
             dense.resize(last.index() + 1, None);
             for (&group, bucket) in buckets {
@@ -724,7 +774,7 @@ impl<'a> BucketLookup<'a> {
         Self { buckets, dense }
     }
 
-    fn get(&self, group: GroupId) -> Option<&'a Bucket> {
+    pub(super) fn get(&self, group: GroupId) -> Option<&'a Bucket> {
         #[cfg(test)]
         BUCKET_READS.set(BUCKET_READS.get() + 1);
         if self.dense.is_empty() {
@@ -733,12 +783,26 @@ impl<'a> BucketLookup<'a> {
             self.dense.get(group.index()).copied().flatten()
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn is_dense(&self) -> bool {
+        !self.dense.is_empty()
+    }
+}
+
+enum ExpirationUpdate {
+    Append {
+        entries: Vec<LocatorEntry>,
+        target_cap: usize,
+        compact_in_place: bool,
+    },
+    Replace(VecDeque<LocatorEntry>),
 }
 
 struct SideUpdate {
     runs: Vec<Arc<Run>>,
     buckets: Vec<(GroupId, Bucket)>,
-    expiration: Vec<LocatorEntry>,
+    expiration: ExpirationUpdate,
     rows: usize,
     bytes: usize,
 }
@@ -750,7 +814,7 @@ fn incoming_locators(
     impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
     Vec<LocatorEntry>,
 ) {
-    let dense_limit = rows.min(MORSEL_ROWS);
+    let dense_limit = rows.saturating_mul(2).min(MAX_DENSE_INCOMING_GROUPS);
     let mut dense = Vec::<Vec<LocatorEntry>>::new();
     let mut sparse = BTreeMap::<GroupId, Vec<LocatorEntry>>::new();
     let mut expiration = Vec::with_capacity(rows);
@@ -816,18 +880,19 @@ impl SideUpdate {
         side: &Side,
         buckets: &[(GroupId, Bucket)],
         run_bytes: usize,
-        expiration_cap: usize,
+        new_exp_bytes: usize,
+        replaced_exp_bytes: usize,
     ) -> Result<(usize, usize)> {
         let new_owner_bytes = buckets
             .iter()
             .try_fold(run_bytes, |total, (_, bucket)| {
                 total.checked_add(bucket.charge())
             })
-            .and_then(|bytes| bytes.checked_add(expiration_cap * size_of::<LocatorEntry>()))
+            .and_then(|bytes| bytes.checked_add(new_exp_bytes))
             .ok_or_else(|| run_error("state update charge overflowed"))?;
         let replaced_bytes = buckets
             .iter()
-            .try_fold(side.expiration_charge(), |total, (group, _)| {
+            .try_fold(replaced_exp_bytes, |total, (group, _)| {
                 total.checked_add(side.buckets.get(group).map_or(0, Bucket::charge))
             })
             .ok_or_else(|| run_error("replaced state charge overflowed"))?;
@@ -837,11 +902,12 @@ impl SideUpdate {
     fn compute_update_bytes(
         side: &Side,
         buckets: &[(GroupId, Bucket)],
-        expiration_cap: usize,
+        new_exp_bytes: usize,
+        replaced_exp_bytes: usize,
         run_bytes: usize,
     ) -> Result<(usize, usize)> {
         let (new_owner_bytes, replaced_bytes) =
-            Self::sum_bucket_charges(side, buckets, run_bytes, expiration_cap)?;
+            Self::sum_bucket_charges(side, buckets, run_bytes, new_exp_bytes, replaced_exp_bytes)?;
         let bytes = side
             .bytes
             .checked_add(new_owner_bytes)
@@ -884,9 +950,15 @@ impl SideUpdate {
         run_bytes: usize,
         limits: JoinStateLimits,
     ) -> Result<Self> {
-        let expiration = merge_expiration(side.live_expiration(), expiration_entries);
-        let (bytes, prospective) =
-            Self::compute_update_bytes(side, &buckets, expiration.capacity(), run_bytes)?;
+        let (expiration, new_exp_bytes, replaced_exp_bytes) =
+            plan_expiration_update(side, expiration_entries)?;
+        let (bytes, prospective) = Self::compute_update_bytes(
+            side,
+            &buckets,
+            new_exp_bytes,
+            replaced_exp_bytes,
+            run_bytes,
+        )?;
         Self::check_limits(rows, bytes, prospective, limits)?;
         Ok(Self {
             runs,
@@ -952,13 +1024,24 @@ impl SideUpdate {
         {
             expiration_entries.sort_unstable_by_key(|entry| entry.identity());
         }
-        let grouped_vec: Vec<_> = grouped.collect();
-        let stream_lanes = stream_parallel::merge_lanes(context, &grouped_vec, added_rows);
-        let buckets = if stream_lanes >= 2 {
-            stream_parallel::merge_buckets_stream_parallel(side, grouped_vec, stream_lanes, context)
+        let buckets = if added_rows >= finite_parallel::MIN_PARALLEL_ROWS
+            && stream_parallel::has_stream_pool(context)
+        {
+            let grouped_vec: Vec<_> = grouped.collect();
+            let stream_lanes = stream_parallel::merge_lanes(context, &grouped_vec, added_rows);
+            if stream_lanes >= 2 {
+                stream_parallel::merge_buckets_stream_parallel(
+                    side,
+                    grouped_vec,
+                    stream_lanes,
+                    context,
+                )
                 .await?
+            } else {
+                prepare_side_buckets(side, grouped_vec.into_iter(), added_rows, finite_workers)
+            }
         } else {
-            prepare_side_buckets(side, grouped_vec.into_iter(), added_rows, finite_workers)
+            prepare_side_buckets(side, grouped, added_rows, finite_workers)
         };
         Self::finalize_update(
             side,
@@ -985,10 +1068,38 @@ impl SideUpdate {
         for (group, bucket) in self.buckets {
             side.buckets.insert(group, bucket);
         }
-        side.expiration = self.expiration;
-        side.expiration_head = 0;
+        let projected_exp = match self.expiration {
+            ExpirationUpdate::Append {
+                entries,
+                target_cap,
+                compact_in_place,
+            } => {
+                if !entries.is_empty() {
+                    if target_cap > side.expiration.capacity() {
+                        let mut next = VecDeque::with_capacity(target_cap);
+                        next.extend(side.live_expiration_iter().copied());
+                        next.extend(entries);
+                        side.expiration = next;
+                        side.expiration_head = 0;
+                    } else {
+                        if compact_in_place {
+                            side.expiration.drain(..side.expiration_head);
+                            side.expiration_head = 0;
+                        }
+                        side.expiration.extend(entries);
+                    }
+                }
+                target_cap * size_of::<LocatorEntry>()
+            }
+            ExpirationUpdate::Replace(expiration) => {
+                let cap = expiration.capacity() * size_of::<LocatorEntry>();
+                side.expiration = expiration;
+                side.expiration_head = 0;
+                cap
+            }
+        };
         side.rows = self.rows;
-        side.bytes = self.bytes;
+        side.bytes = self.bytes - projected_exp + side.expiration_charge();
     }
 }
 
@@ -1433,11 +1544,11 @@ struct EvictionPlan {
 impl EvictionPlan {
     fn new(side: &Side, cut: usize) -> Result<Self> {
         let mut plan = Self::empty(cut);
-        let live = side.live_expiration();
-        let keep = live.len() - cut;
+        let live_len = side.live_expiration_len();
+        let keep = live_len - cut;
         if keep + side.runs.len() + side.buckets.len() < cut {
-            // For a large watermark advance, subtract the surviving prefix of
-            // the newest-first index from each owner's current live count.
+            // For a large watermark advance, subtract the surviving suffix of
+            // the chronological index from each owner's current live count.
             plan.run_cuts = side
                 .runs
                 .iter()
@@ -1448,14 +1559,14 @@ impl EvictionPlan {
                 .iter()
                 .map(|(&group, bucket)| (group, bucket.active().len()))
                 .collect();
-            for entry in &live[..keep] {
+            for entry in side.expiring_range(cut..live_len) {
                 Self::keep_one(plan.run_cuts.get_mut(&entry.locator.run))?;
                 Self::keep_one(plan.group_cuts.get_mut(&entry.group))?;
             }
             plan.run_cuts.retain(|_, count| *count != 0);
             plan.group_cuts.retain(|_, count| *count != 0);
         } else {
-            plan.count(side.expiring(cut).iter().rev());
+            plan.count(side.expiring_range(0..cut));
         }
         plan.finish(side, &mut || Ok(()))
     }
@@ -1679,12 +1790,15 @@ impl RunState {
         extension_micros: u64,
         opposite_watermark: EventTime,
     ) -> usize {
-        let live = self.sides[side.index()].live_expiration();
-        live.len()
-            - live.partition_point(|entry| {
-                i128::from(entry.time.as_micros()) + i128::from(extension_micros)
-                    >= i128::from(opposite_watermark.as_micros())
-            })
+        self.sides[side.index()].live_expiration_partition_point(|entry| {
+            i128::from(entry.time.as_micros()) + i128::from(extension_micros)
+                < i128::from(opposite_watermark.as_micros())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn bucket_lookup_is_dense_for_test(&self, side: JoinSide, visits: usize) -> bool {
+        BucketLookup::new(&self.sides[side.index()].buckets, visits).is_dense()
     }
 
     pub(super) fn bytes(&self, side: JoinSide) -> usize {
@@ -1769,7 +1883,7 @@ impl RunState {
 
     pub(super) fn evict_end(&mut self, side: JoinSide) -> Result<Eviction> {
         let state = &self.sides[side.index()];
-        let cut = state.live_expiration().len();
+        let cut = state.live_expiration_len();
         let plan = EvictionPlan::new(state, cut)?;
         Ok(self.apply_eviction(side, plan))
     }
@@ -1826,7 +1940,7 @@ impl RunState {
         if side.rows == 0 {
             side.runs.clear();
             side.buckets.clear();
-            side.expiration = Vec::new();
+            side.expiration = VecDeque::new();
             side.expiration_head = 0;
             side.bytes = 0;
         } else if cut > 0 {
@@ -2010,6 +2124,42 @@ impl RunState {
         Ok(matches)
     }
 
+    async fn prepare_morsels_stream_parallel(
+        &mut self,
+        incoming_side: JoinSide,
+        incoming: Vec<Incoming>,
+        join_type: StreamJoinType,
+        lanes: usize,
+        context: &crate::StreamOperatorContext<'_>,
+        matches: &mut InputMatches,
+    ) -> Result<finite_parallel::PreparedMorsels> {
+        match join_type {
+            StreamJoinType::Inner => {
+                stream_parallel::prepare_inner_stream_parallel(
+                    self,
+                    incoming_side,
+                    incoming,
+                    matches,
+                    lanes,
+                    context,
+                )
+                .await
+            }
+            StreamJoinType::LeftSemi => {
+                stream_parallel::prepare_left_semi_stream_parallel(
+                    self, incoming, matches, lanes, context,
+                )
+                .await
+            }
+            StreamJoinType::LeftAnti => {
+                stream_parallel::prepare_left_anti_stream_parallel(
+                    self, incoming, matches, lanes, context,
+                )
+                .await
+            }
+        }
+    }
+
     async fn prepare_morsels_async(
         &mut self,
         incoming_side: JoinSide,
@@ -2018,21 +2168,28 @@ impl RunState {
         context: &crate::StreamOperatorContext<'_>,
         matches: &mut InputMatches,
     ) -> Result<finite_parallel::PreparedMorsels> {
-        let lanes = if output.join_type == StreamJoinType::Inner {
+        let can_stream_parallel = output.join_type == StreamJoinType::Inner
+            || (incoming_side == JoinSide::Left
+                && matches!(
+                    output.join_type,
+                    StreamJoinType::LeftSemi | StreamJoinType::LeftAnti
+                ));
+        let lanes = if can_stream_parallel {
             stream_parallel::probe_lanes(context, &incoming)
         } else {
             1
         };
         if lanes >= 2 {
-            return stream_parallel::prepare_inner_stream_parallel(
-                self,
-                incoming_side,
-                incoming,
-                matches,
-                lanes,
-                context,
-            )
-            .await;
+            return self
+                .prepare_morsels_stream_parallel(
+                    incoming_side,
+                    incoming,
+                    output.join_type,
+                    lanes,
+                    context,
+                    matches,
+                )
+                .await;
         }
         if self.can_parallel_prepare_inner(&incoming, output.join_type) {
             return finite_parallel::prepare_inner_parallel(self, incoming_side, incoming, matches);
@@ -3039,28 +3196,7 @@ fn validate_snapshot(snapshot: &RunStateSnapshot) -> Result<()> {
                 }
             }
         }
-        if side.expiration_head > side.expiration.len()
-            || side
-                .live_expiration()
-                .windows(2)
-                .any(|pair| pair[0].identity() <= pair[1].identity())
-        {
-            return Err(run_error(
-                "restored expiration locators are not strictly ordered",
-            ));
-        }
-        let expiration = side
-            .live_expiration()
-            .iter()
-            .map(LocatorEntry::index_owner)
-            .collect::<BTreeSet<_>>();
-        if live_rows != side.rows
-            || indexed.len() != side.rows
-            || expiration != indexed
-            || bytes != side.bytes
-        {
-            return Err(run_error("restored run accounting or coverage differs"));
-        }
+        validate_side_expiration(side, live_rows, bytes, &indexed)?;
     }
     if snapshot
         .sides
@@ -3074,49 +3210,146 @@ fn validate_snapshot(snapshot: &RunStateSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn merge_expiration(
-    previous: &[LocatorEntry],
-    mut incoming: Vec<LocatorEntry>,
-) -> Vec<LocatorEntry> {
-    #[cfg(test)]
-    MERGE_VISITS.with(|count| count.set(count.get() + previous.len() + incoming.len()));
-    if previous.is_empty() {
-        // The input has exact row capacity, matching the charged merged buffer.
-        // Store newest first so existing expiration only has to truncate its tail.
-        incoming.reverse();
-        return incoming;
+fn validate_side_expiration(
+    side: &Side,
+    live_rows: usize,
+    bytes: usize,
+    indexed: &BTreeSet<(GroupId, EventTime, u64, RunId, u16)>,
+) -> Result<()> {
+    if side.expiration_head > side.expiration.len() {
+        return Err(run_error(
+            "restored expiration locators are not strictly ordered",
+        ));
     }
-    let Some(latest) = incoming.last() else {
-        return previous.to_vec();
-    };
-    let mut merged = Vec::with_capacity(previous.len() + incoming.len());
-    if previous
-        .first()
+    let mut prev_identity = None;
+    for entry in side.live_expiration_iter() {
+        let identity = entry.identity();
+        if prev_identity.is_some_and(|prev| prev >= identity) {
+            return Err(run_error(
+                "restored expiration locators are not strictly ordered",
+            ));
+        }
+        prev_identity = Some(identity);
+    }
+    let expiration = side
+        .live_expiration_iter()
+        .map(LocatorEntry::index_owner)
+        .collect::<BTreeSet<_>>();
+    if live_rows != side.rows
+        || indexed.len() != side.rows
+        || expiration != *indexed
+        || bytes != side.bytes
+    {
+        return Err(run_error("restored run accounting or coverage differs"));
+    }
+    Ok(())
+}
+
+fn expiration_target_capacity(rows: usize) -> Result<usize> {
+    if rows <= 4 {
+        return Ok(rows);
+    }
+    rows.checked_next_power_of_two()
+        .ok_or_else(|| run_error("state expiration capacity overflowed"))
+}
+
+fn plan_append_expiration(
+    side: &Side,
+    incoming: Vec<LocatorEntry>,
+) -> Result<(ExpirationUpdate, usize, usize)> {
+    #[cfg(test)]
+    MERGE_VISITS.with(|count| count.set(count.get() + incoming.len()));
+    let needed_active = side
+        .live_expiration_len()
+        .checked_add(incoming.len())
+        .ok_or_else(|| run_error("state expiration length overflowed"))?;
+    let cap = side.expiration.capacity();
+    if side.expiration.len().saturating_add(incoming.len()) <= cap {
+        let update = ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap: cap,
+            compact_in_place: false,
+        };
+        return Ok((update, 0, 0));
+    }
+    if side.expiration_head > 0 && needed_active <= cap {
+        let update = ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap: cap,
+            compact_in_place: true,
+        };
+        return Ok((update, 0, 0));
+    }
+    let target_cap = expiration_target_capacity(needed_active)?;
+    let new_bytes = target_cap
+        .checked_mul(size_of::<LocatorEntry>())
+        .ok_or_else(|| run_error("state expiration charge overflowed"))?;
+    Ok((
+        ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap,
+            compact_in_place: false,
+        },
+        new_bytes,
+        side.expiration_charge(),
+    ))
+}
+
+fn plan_expiration_update(
+    side: &Side,
+    incoming: Vec<LocatorEntry>,
+) -> Result<(ExpirationUpdate, usize, usize)> {
+    if incoming.is_empty() {
+        return Ok((
+            ExpirationUpdate::Append {
+                entries: incoming,
+                target_cap: side.expiration.capacity(),
+                compact_in_place: false,
+            },
+            0,
+            0,
+        ));
+    }
+    if side
+        .live_expiration_last()
         .is_none_or(|old| old.identity() <= incoming[0].identity())
     {
-        merged.extend(incoming.iter().rev().copied());
-        merged.extend_from_slice(previous);
-        return merged;
+        return plan_append_expiration(side, incoming);
     }
+    let merged = merge_expiration(side, incoming)?;
+    let new_bytes = merged
+        .capacity()
+        .checked_mul(size_of::<LocatorEntry>())
+        .ok_or_else(|| run_error("state expiration charge overflowed"))?;
+    Ok((
+        ExpirationUpdate::Replace(merged),
+        new_bytes,
+        side.expiration_charge(),
+    ))
+}
 
-    let split = previous.partition_point(|old| old.identity() > latest.identity());
-    let (prefix, mut older) = previous.split_at(split);
-    let mut newer = incoming.as_slice();
-    merged.extend_from_slice(prefix);
-    while let (Some((old, old_tail)), Some((new, new_tail))) =
-        (older.split_first(), newer.split_last())
-    {
-        if old.identity() > new.identity() {
-            merged.push(*old);
-            older = old_tail;
+fn merge_expiration(side: &Side, incoming: Vec<LocatorEntry>) -> Result<VecDeque<LocatorEntry>> {
+    let previous_len = side.live_expiration_len();
+    #[cfg(test)]
+    MERGE_VISITS.with(|count| count.set(count.get() + previous_len + incoming.len()));
+    let target_cap = expiration_target_capacity(
+        previous_len
+            .checked_add(incoming.len())
+            .ok_or_else(|| run_error("state expiration length overflowed"))?,
+    )?;
+    let mut merged = VecDeque::with_capacity(target_cap);
+    let mut older = side.live_expiration_iter().copied().peekable();
+    let mut newer = incoming.into_iter().peekable();
+    while let (Some(&old), Some(&new)) = (older.peek(), newer.peek()) {
+        if old.identity() <= new.identity() {
+            merged.push_back(older.next().expect("peeked entry"));
         } else {
-            merged.push(*new);
-            newer = new_tail;
+            merged.push_back(newer.next().expect("peeked entry"));
         }
     }
-    merged.extend_from_slice(older);
-    merged.extend(newer.iter().rev().copied());
-    merged
+    merged.extend(older);
+    merged.extend(newer);
+    Ok(merged)
 }
 
 fn merge(left: &[LocatorEntry], right: Vec<LocatorEntry>) -> Vec<LocatorEntry> {
@@ -3653,7 +3886,7 @@ fn test_eviction_cuts_match_chronological_counts_after_partial_expiry() {
     let side = &state.sides[JoinSide::Left.index()];
     for cut in [0, 1, 80, 90, 94] {
         let mut reference = EvictionPlan::empty(cut);
-        reference.count(side.expiring(cut).iter().rev());
+        reference.count(side.expiring_range(0..cut));
         let reference = reference.finish(side, &mut || Ok(())).unwrap();
         let plan = EvictionPlan::new(side, cut).unwrap();
         assert_eq!(plan.run_cuts, reference.run_cuts);

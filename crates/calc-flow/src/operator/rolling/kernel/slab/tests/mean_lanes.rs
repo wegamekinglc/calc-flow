@@ -539,3 +539,49 @@ async fn managed_dual_mean_difference_scales_to_eight_lanes_and_matches_serial()
     );
     owner.close_and_drain().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p9_s31_periodic_slab_admits_non_divisible_width() {
+    let (plan, base) = fixture(300_000);
+    let keys = ["k0", "k1", "k2", "k3", "k4", "k5"];
+    let mut cols = base.columns().to_vec();
+    cols[1] = Arc::new(StringArray::from_iter_values(
+        keys.into_iter().cycle().take(300_000),
+    ));
+    let batch = RecordBatch::try_new(base.schema(), cols).unwrap();
+
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(9, 4, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(4);
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut serial = RollingKernelState::default();
+    let mut managed = RollingKernelState::default();
+
+    let mut reference = plan
+        .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+        .unwrap();
+    let expected = reference.take_columns();
+    reference.commit(&mut serial);
+
+    let mut update = plan
+        .prepare_managed_slab(&mut managed, &batch, &context)
+        .await
+        .unwrap();
+    assert!(
+        launches.load(Ordering::SeqCst) >= 2,
+        "expected >=2 parallel slab lanes for 300k rows & width=6, got {}",
+        launches.load(Ordering::SeqCst)
+    );
+    let actual = update.take_columns();
+    assert_eq!(actual.len(), expected.len());
+    for (a, e) in actual.iter().zip(&expected) {
+        assert_eq!(a.as_ref(), e.as_ref());
+    }
+    update.commit(&mut managed);
+    assert_eq!(
+        managed.canonical_state_for_test(),
+        serial.canonical_state_for_test()
+    );
+    owner.close_and_drain().await.unwrap();
+}

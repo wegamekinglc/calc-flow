@@ -549,7 +549,7 @@ fn expiration_record(side: &Side) -> Result<RecordBatch> {
 
 fn append_expiration(side: &Side, columns: &mut LocatorColumns) {
     // Native pages keep chronological order, including the retired prefix.
-    for entry in side.expiration.iter().rev() {
+    for entry in &side.expiration {
         columns.push(
             1,
             entry.group,
@@ -1095,12 +1095,11 @@ fn restore_index(side: &mut Side, records: &[RecordBatch]) -> Result<()> {
             Ok((group, Bucket { entries, head }))
         })
         .collect::<Result<_>>()?;
-    let (head, capacity, mut entries) = expiration;
+    let (head, capacity, entries) = expiration;
     if head > entries.len() || capacity < entries.len() {
         return Err(page_error("expiration prefix exceeds its capacity"));
     }
-    entries.reverse();
-    side.expiration = entries;
+    side.expiration = std::collections::VecDeque::from(entries);
     side.expiration_head = head;
     Ok(())
 }

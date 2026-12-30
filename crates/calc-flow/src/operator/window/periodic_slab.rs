@@ -213,7 +213,7 @@ impl PeriodicSlab {
             .extend(new_runs.iter().map(|run| (run.start, run.end)));
     }
 
-    pub(super) fn into_materialized(self) -> Vec<(WindowKey, AccumulatorRow)> {
+    pub(super) fn snapshot_materialized(&self) -> Vec<(WindowKey, AccumulatorRow)> {
         let width = self.width();
         let live_windows = self.live_windows();
         let group_values: Vec<Arc<[Option<ScalarValue>]>> = self
@@ -244,6 +244,10 @@ impl PeriodicSlab {
             }
         }
         entries
+    }
+
+    pub(super) fn into_materialized(self) -> Vec<(WindowKey, AccumulatorRow)> {
+        self.snapshot_materialized()
     }
 
     fn build_chunk_batch(
@@ -604,8 +608,9 @@ fn parallel_lanes(total_rows: usize, context: &StreamOperatorContext<'_>) -> usi
     let Some(owner) = context.job().morsel_owner() else {
         return 1;
     };
-    let workers =
-        tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers());
+    let workers = tokio::runtime::Handle::try_current()
+        .map_or(1, |handle| handle.metrics().num_workers())
+        .min(context.job().morsel_worker_count());
     let lanes = owner
         .parallelism(workers)
         .min(workers)
@@ -1261,6 +1266,7 @@ impl WindowAggregateOperator {
             self.state.periodic_slab.insert(fresh)
         };
         slab.append_computed(install.runs, install.computed, install.has_continuation);
+        self.state.slab_dirty_since_checkpoint = true;
         context.record_window_metrics(0, None, 0)?;
         self.install_context_identity(context);
         self.state.accumulator_bytes = install.next_bytes;
@@ -1339,6 +1345,7 @@ impl WindowAggregateOperator {
             .expect("slab remains live after emission");
         let released = logical_length(closed_windows).saturating_mul(slab.bytes_per_window);
         slab.drop_prefix(closed_windows);
+        self.state.slab_dirty_since_checkpoint = true;
         self.state.accumulator_bytes = self.state.accumulator_bytes.saturating_sub(released);
         Ok(SlabEmitOutcome::Emitted)
     }

@@ -29,8 +29,6 @@ impl RollingOperator {
         let schema = self.input_ports[0].schema().expect("rolling input schema");
         max_ingress_rows.is_none_or(|rows| rows >= super::kernel::PERIODIC_MIN_PARALLEL_ROWS)
             && plan.supports_periodic_lanes(schema)
-            && tokio::runtime::Handle::try_current()
-                .is_ok_and(|runtime| runtime.metrics().num_workers() >= 2)
     }
 
     pub(crate) fn prefers_owned_numeric_lanes(
@@ -42,7 +40,8 @@ impl RollingOperator {
         let eligible = if plan.supports_slab() {
             self.slab_periodic_lanes_eligible(max_ingress_rows)
         } else {
-            plan.is_shared_rows_mean_difference()
+            max_ingress_rows.is_none_or(|rows| rows >= super::kernel::ENTITY_PARALLEL_MIN_ROWS)
+                && plan.prefers_entity_parallel_over_sync()
         };
         eligible && job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
     }

@@ -95,11 +95,10 @@ fn test_restore_rejects_an_expired_row_in_both_active_indexes() {
     assert_eq!(evicted.expired_rows, 1);
     let mut saved = state.snapshot();
     let side = Arc::make_mut(&mut saved.sides[0]);
-    let live_end = side.live_expiration().len();
-    let expired = side.expiration[live_end];
+    let expired = side.expiration[0];
     let bucket = side.buckets.get_mut(&expired.group).unwrap();
     bucket.entries[bucket.head] = expired;
-    side.expiration[live_end - 1] = expired;
+    side.expiration[side.expiration_head] = expired;
     assert!(
         matches!(RunState::restore(saved), Err(crate::CalcFlowError::InvalidArgument { message, .. }) if message == "restored key locator differs from its run")
     );

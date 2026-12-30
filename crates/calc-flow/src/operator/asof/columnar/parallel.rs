@@ -100,13 +100,6 @@ impl PendingChunk {
             Self::Owned(rows) => LocatorSlice::Slice(rows),
         }
     }
-
-    fn into_vec(self) -> Vec<RowLocator> {
-        match self {
-            Self::Strided(run) => run.to_vec(),
-            Self::Owned(rows) => rows,
-        }
-    }
 }
 
 struct ProbeTask {
@@ -115,7 +108,6 @@ struct ProbeTask {
 }
 
 struct ProbeResult {
-    left: Vec<RowLocator>,
     right: Vec<RowLocator>,
     validity_words: Vec<u64>,
 }
@@ -212,23 +204,23 @@ fn probe_morsel(
 }
 
 fn run_probe_task(task: ProbeTask, lease: &MorselLease) -> Result<ProbeResult> {
-    let count = task.pending.len();
+    let ProbeTask { snapshot, pending } = task;
+    let count = pending.len();
     let mut right = Vec::with_capacity(count);
     let mut validity_words = Vec::with_capacity(count.div_ceil(64));
-    let groups = if task.snapshot.reuse_cursors
-        && task.snapshot.right_by_key.len() <= count / MIN_PROBES_PER_GROUP
-    {
-        task.snapshot.right_by_key.len()
-    } else {
-        0
-    };
+    let groups =
+        if snapshot.reuse_cursors && snapshot.right_by_key.len() <= count / MIN_PROBES_PER_GROUP {
+            snapshot.right_by_key.len()
+        } else {
+            0
+        };
     let mut cursors = ProbeCursors::new(groups);
-    let view = task.pending.view();
+    let view = pending.view();
     for start in (0..count).step_by(MORSEL_ROWS) {
         lease.check()?;
         let end = (start + MORSEL_ROWS).min(count);
         probe_morsel(
-            &task.snapshot,
+            &snapshot,
             view,
             start..end,
             &mut cursors,
@@ -236,20 +228,27 @@ fn run_probe_task(task: ProbeTask, lease: &MorselLease) -> Result<ProbeResult> {
             &mut validity_words,
         );
     }
+    drop(pending);
+    drop(snapshot);
     lease.check()?;
     Ok(ProbeResult {
-        left: task.pending.into_vec(),
         right,
         validity_words,
     })
 }
 
-fn stitch_probe_results(results: Vec<ProbeResult>, count: usize) -> Selection {
-    let mut left = Vec::with_capacity(count);
+fn stitch_probe_results(
+    pending: LocatorSlice<'_>,
+    results: Vec<ProbeResult>,
+    count: usize,
+) -> Selection {
+    let left = match pending {
+        LocatorSlice::Strided(run) => run.to_vec(),
+        LocatorSlice::Slice(rows) => rows.to_vec(),
+    };
     let mut right = Vec::with_capacity(count);
     let mut words = Vec::with_capacity(count.div_ceil(64));
     for result in results {
-        left.extend(result.left);
         right.extend(result.right);
         words.extend_from_slice(&result.validity_words);
     }
@@ -298,7 +297,7 @@ pub(in crate::operator::asof) async fn select_prefix_parallel(
         let cost = MorselCost {
             rows: chunk_rows,
             scratch_bytes: chunk_rows * size_of::<RowLocator>(),
-            output_bytes: chunk_rows * (2 * size_of::<RowLocator>() + 1),
+            output_bytes: chunk_rows * (size_of::<RowLocator>() + 1),
         };
         let work = ProbeTask {
             snapshot: Arc::clone(&snapshot),
@@ -314,7 +313,11 @@ pub(in crate::operator::asof) async fn select_prefix_parallel(
     let results = try_join_all(futures).await?;
     #[cfg(test)]
     super::state::record_selection();
-    Ok(stitch_probe_results(results, count))
+    Ok(stitch_probe_results(
+        state.pending_prefix(count),
+        results,
+        count,
+    ))
 }
 
 struct TakeTask {
