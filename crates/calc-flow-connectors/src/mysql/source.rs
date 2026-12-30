@@ -9,7 +9,11 @@ use calc_flow::{
     ReplayPositioning, Result, SourceCapabilities, SourceDeliveryCapability, SourceEvent,
     SourceSchema, StreamSource,
 };
-use mysql_async::{Conn, Row, Value, prelude::Queryable};
+use mysql_async::{
+    Column, Conn, Row, Value,
+    consts::{ColumnFlags, ColumnType},
+    prelude::Queryable,
+};
 use serde_json::json;
 use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
@@ -239,6 +243,7 @@ impl MySqlSource {
             conn.exec_iter(sql, params),
         )
         .await?;
+        validate_result_columns(result.columns_ref(), &self.schema)?;
         let mut rows = Vec::new();
         let mut bytes = 0_u64;
         while let Some(row) =
@@ -291,9 +296,6 @@ impl MySqlSource {
             .conn
             .take()
             .ok_or_else(|| fail("read", "source is not open"))?;
-        if self.load_schema(&mut conn).await? != self.schema {
-            return Err(fail("read", "source schema changed"));
-        }
         let rows = self.fetch(&mut conn).await?;
         let event = self.finish_page(&mut conn, &rows).await?;
         self.conn = Some(conn);
@@ -472,6 +474,92 @@ pub(super) fn row_bytes(row: &Row) -> u64 {
             _ => 32,
         })
         .sum()
+}
+
+fn validate_result_columns(columns: &[Column], schema: &SchemaRef) -> Result<()> {
+    if columns.len() != schema.fields().len() {
+        return Err(fail("read", "table schema changed while reading"));
+    }
+    for (col, field) in columns.iter().zip(schema.fields()) {
+        let nullable = !col.flags().contains(ColumnFlags::NOT_NULL_FLAG);
+        if nullable != field.is_nullable()
+            || wire_column_type(col).as_ref() != Some(field.data_type())
+        {
+            return Err(fail("read", "table schema changed while reading"));
+        }
+    }
+    Ok(())
+}
+
+fn wire_column_type(col: &Column) -> Option<DataType> {
+    let ct = col.column_type();
+    let unsigned = col.flags().contains(ColumnFlags::UNSIGNED_FLAG);
+    let int_type = if unsigned {
+        wire_unsigned_int_type(ct)
+    } else {
+        wire_signed_int_type(ct)
+    };
+    int_type
+        .or_else(|| wire_temporal_or_float_type(ct))
+        .or_else(|| wire_text_or_binary_type(col, ct))
+}
+
+fn wire_unsigned_int_type(ct: ColumnType) -> Option<DataType> {
+    match ct {
+        ColumnType::MYSQL_TYPE_TINY => Some(DataType::UInt8),
+        ColumnType::MYSQL_TYPE_SHORT | ColumnType::MYSQL_TYPE_YEAR => Some(DataType::UInt16),
+        ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG => Some(DataType::UInt32),
+        ColumnType::MYSQL_TYPE_LONGLONG => Some(DataType::UInt64),
+        _ => None,
+    }
+}
+
+fn wire_signed_int_type(ct: ColumnType) -> Option<DataType> {
+    match ct {
+        ColumnType::MYSQL_TYPE_TINY => Some(DataType::Int8),
+        ColumnType::MYSQL_TYPE_SHORT => Some(DataType::Int16),
+        ColumnType::MYSQL_TYPE_YEAR => Some(DataType::UInt16),
+        ColumnType::MYSQL_TYPE_INT24 | ColumnType::MYSQL_TYPE_LONG => Some(DataType::Int32),
+        ColumnType::MYSQL_TYPE_LONGLONG => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
+fn wire_temporal_or_float_type(ct: ColumnType) -> Option<DataType> {
+    match ct {
+        ColumnType::MYSQL_TYPE_FLOAT => Some(DataType::Float32),
+        ColumnType::MYSQL_TYPE_DOUBLE => Some(DataType::Float64),
+        ColumnType::MYSQL_TYPE_DATE => Some(DataType::Date32),
+        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => Some(
+            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+        ),
+        _ => None,
+    }
+}
+
+fn wire_text_or_binary_type(col: &Column, ct: ColumnType) -> Option<DataType> {
+    const BINARY_CHARSET: u16 = 63;
+    match ct {
+        ColumnType::MYSQL_TYPE_BIT => Some(DataType::Binary),
+        ColumnType::MYSQL_TYPE_TIME
+        | ColumnType::MYSQL_TYPE_DECIMAL
+        | ColumnType::MYSQL_TYPE_NEWDECIMAL
+        | ColumnType::MYSQL_TYPE_JSON
+        | ColumnType::MYSQL_TYPE_ENUM
+        | ColumnType::MYSQL_TYPE_SET => Some(DataType::Utf8),
+        ColumnType::MYSQL_TYPE_STRING
+        | ColumnType::MYSQL_TYPE_VAR_STRING
+        | ColumnType::MYSQL_TYPE_VARCHAR
+        | ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB => Some(if col.character_set() == BINARY_CHARSET {
+            DataType::Binary
+        } else {
+            DataType::Utf8
+        }),
+        _ => None,
+    }
 }
 
 fn cursor_in_range(value: &Value, kind: &DataType) -> bool {

@@ -4,6 +4,8 @@ use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use bytes::Bytes;
 use calc_flow::{Batch, Result};
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 
 use super::{super::failure, Config};
 
@@ -40,13 +42,16 @@ impl Input {
     }
 
     pub(super) fn encode(self, limit: usize) -> Result<(Bytes, usize)> {
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
         let mut writer = ArrowWriter::try_new(
             Writer {
                 limit,
                 bytes: Vec::new(),
             },
             self.batches[0].schema(),
-            None,
+            Some(properties),
         )
         .map_err(|error| map_encode(&error))?;
         for batch in &self.batches {

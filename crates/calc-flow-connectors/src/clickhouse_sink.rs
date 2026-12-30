@@ -214,14 +214,10 @@ impl StreamSink for OrdinaryClickHouseSink {
             let _ = TransactionalStreamSink::abort(&mut self.inner, epoch, None).await;
             return Err(error);
         }
-        let evidence = match TransactionalStreamSink::pre_commit(&mut self.inner, epoch).await {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                let _ = TransactionalStreamSink::abort(&mut self.inner, epoch, None).await;
-                return Err(error);
-            }
-        };
-        TransactionalStreamSink::commit(&mut self.inner, epoch, &evidence).await?;
+        if let Err(error) = self.inner.flush_active_ordinary(epoch).await {
+            let _ = TransactionalStreamSink::abort(&mut self.inner, epoch, None).await;
+            return Err(error);
+        }
         self.next_epoch = next_epoch;
         Ok(())
     }
@@ -527,6 +523,30 @@ impl ClickHouseSink {
 
     /// Flushes staged rows to `ClickHouse`, using the epoch token when configured.
     ///
+    async fn flush_active_ordinary(&mut self, epoch: Epoch) -> Result<()> {
+        self.finalize_staged()?;
+        let url = self
+            .endpoint_url
+            .clone()
+            .ok_or_else(|| fail("commit", "ClickHouse sink is not open"))?;
+        if self.rows == 0 {
+            self.reset_epoch();
+            return Ok(());
+        }
+        let token = dedup_token(&self.config.pipeline, &self.config.output, epoch.as_u64());
+        let format = self
+            .active_format
+            .unwrap_or(ClickHouseInsertFormat::JsonEachRow);
+        let payload = self
+            .finalized_arrow
+            .take()
+            .unwrap_or_else(|| Bytes::from(std::mem::take(&mut self.staged_bytes)));
+        self.post_insert(&url, "commit", &token, payload, format)
+            .await?;
+        self.reset_epoch();
+        Ok(())
+    }
+
     /// # Errors
     ///
     /// Returns the connector error when the insert fails.

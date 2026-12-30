@@ -8,9 +8,11 @@
 ))]
 use std::fmt;
 
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 #[cfg(feature = "kafka")]
-use {arrow::array::new_empty_array, arrow_json::reader::Decoder};
+use arrow::array::new_empty_array;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+#[cfg(any(feature = "kafka", feature = "jetstream"))]
+use arrow_json::reader::Decoder;
 #[cfg(any(
     feature = "kafka",
     feature = "http",
@@ -289,13 +291,13 @@ impl GroupLayout {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "jetstream"))]
 pub(crate) enum FixedGroupDecoder {
     Fast(fast::FastGroupDecoder),
     Arrow(Decoder),
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "jetstream"))]
 impl FixedGroupDecoder {
     pub(crate) fn new(schema: &SchemaRef, max_rows: usize) -> Option<Self> {
         if let Some(fast) = fast::FastGroupDecoder::new(schema, max_rows) {
@@ -304,6 +306,7 @@ impl FixedGroupDecoder {
         group_decoder(schema, max_rows).map(Self::Arrow)
     }
 
+    #[cfg(feature = "kafka")]
     pub(crate) fn new_projected(
         schema: &SchemaRef,
         projection: &[usize],
@@ -312,6 +315,7 @@ impl FixedGroupDecoder {
         fast::FastGroupDecoder::new_projected(schema, projection, max_rows).map(Self::Fast)
     }
 
+    #[cfg(feature = "kafka")]
     pub(crate) fn rows(&self) -> usize {
         match self {
             Self::Fast(fast) => fast.rows(),
@@ -385,7 +389,7 @@ impl FastNdjsonDecoder {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "jetstream"))]
 pub(crate) fn group_decoder(schema: &SchemaRef, max_rows: usize) -> Option<Decoder> {
     // One extra row lets the tape consume trailing whitespace at the cap.
     ReaderBuilder::new(schema.clone())
@@ -489,7 +493,7 @@ mod tests {
         assert_eq!(fast_batch, arrow_batch);
     }
 
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "jetstream"))]
     #[test]
     fn fast_group_decoder_handles_batch_and_rejects_bad_types() {
         let schema = Arc::new(Schema::new(vec![

@@ -371,6 +371,7 @@ struct ParquetPartition {
 }
 
 const PARQUET_CHANNEL_CAPACITY: usize = 8;
+const WORKER_CHANNEL_CAPACITY: usize = 2;
 const MAX_PARQUET_WORKERS: usize = 8;
 
 impl PartitionStream for ParquetPartition {
@@ -403,10 +404,75 @@ impl ParquetPartition {
         sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
         workers: usize,
     ) -> Result<()> {
-        if workers <= 1 || self.files.len() < 2 {
+        if workers <= 1 {
             return self.read_serial(sender);
         }
+        if self.files.len() == 1 {
+            return self.read_single_file_parallel_ordered(&self.files[0], sender, workers);
+        }
+        if self.files.is_empty() {
+            return Ok(());
+        }
         self.read_parallel_ordered(sender, workers)
+    }
+
+    fn read_single_file_parallel_ordered(
+        &self,
+        file: &FrozenFile,
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+        workers: usize,
+    ) -> Result<()> {
+        let row_groups = self.select_row_groups(file)?;
+        if row_groups.len() < 2 {
+            return self.read_file_with_groups(file, row_groups, sender);
+        }
+        for wave in row_groups.chunks(workers) {
+            if sender.is_closed() {
+                return Ok(());
+            }
+            self.read_row_group_wave(file, wave, sender)?;
+        }
+        if FileStamp::at(&file.path).map_err(|error| failure("read", error))? != file.stamp {
+            return Err(failure("read", "Parquet input changed during the run"));
+        }
+        Ok(())
+    }
+
+    fn read_row_group_wave(
+        &self,
+        file: &FrozenFile,
+        wave: &[usize],
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let mut receivers = Vec::with_capacity(wave.len());
+            let mut handles = Vec::with_capacity(wave.len());
+            for &rg_index in wave {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(WORKER_CHANNEL_CAPACITY);
+                receivers.push(rx);
+                handles.push(scope.spawn(move || self.read_row_group_into(file, rg_index, &tx)));
+            }
+            let forward = forward_ordered_receivers(receivers, sender);
+            join_file_workers(handles, forward)
+        })
+    }
+
+    fn read_row_group_into(
+        &self,
+        file: &FrozenFile,
+        rg_index: usize,
+        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+    ) -> Result<()> {
+        let batches = self.open_file_groups(file, vec![rg_index])?;
+        for batch in batches {
+            let batch = batch.map_err(|error| failure("read", error))?;
+            let batch = self.remap_batch(&batch)?;
+            if tx.send(Ok(batch)).is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     fn read_serial(
@@ -446,7 +512,7 @@ impl ParquetPartition {
             let mut handles = Vec::with_capacity(wave.len());
             for file in wave {
                 let (tx, rx) =
-                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(PARQUET_CHANNEL_CAPACITY);
+                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(WORKER_CHANNEL_CAPACITY);
                 receivers.push(rx);
                 handles.push(scope.spawn(move || self.read_file_into(file, &tx)));
             }
@@ -479,7 +545,17 @@ impl ParquetPartition {
         file: &FrozenFile,
         sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
     ) -> Result<()> {
-        let batches = self.open_file(file)?;
+        let row_groups = self.select_row_groups(file)?;
+        self.read_file_with_groups(file, row_groups, sender)
+    }
+
+    fn read_file_with_groups(
+        &self,
+        file: &FrozenFile,
+        row_groups: Vec<usize>,
+        sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+    ) -> Result<()> {
+        let batches = self.open_file_groups(file, row_groups)?;
         for batch in batches {
             let batch = batch.map_err(|error| failure("read", error))?;
             let batch = self.remap_batch(&batch)?;
@@ -493,14 +569,9 @@ impl ParquetPartition {
         Ok(())
     }
 
-    fn open_file(
-        &self,
-        file: &FrozenFile,
-    ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
-        let input =
-            open_unchanged(&file.path, &file.stamp).map_err(|error| failure("read", error))?;
+    fn select_row_groups(&self, file: &FrozenFile) -> Result<Vec<usize>> {
         let metadata = file.metadata.metadata();
-        let row_groups = metadata
+        metadata
             .row_groups()
             .iter()
             .enumerate()
@@ -511,7 +582,24 @@ impl ParquetPartition {
                     .any(|predicate| predicate.excludes(group))
             })
             .map(|(index, group)| self.check_group(index, group))
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+
+    fn open_file(
+        &self,
+        file: &FrozenFile,
+    ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
+        let row_groups = self.select_row_groups(file)?;
+        self.open_file_groups(file, row_groups)
+    }
+
+    fn open_file_groups(
+        &self,
+        file: &FrozenFile,
+        row_groups: Vec<usize>,
+    ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
+        let input =
+            open_unchanged(&file.path, &file.stamp).map_err(|error| failure("read", error))?;
         let reader = BoundedReader {
             file: input,
             length: file.stamp.bytes,
@@ -661,5 +749,65 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn p9_s34_single_file_multi_row_group_parallel_preserves_exact_order() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("multi_rg.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let file = File::create(&path).unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props)).unwrap();
+        for start in (0..24_i64).step_by(4) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(
+                    (start..start + 4).collect::<Vec<_>>(),
+                ))],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let binding: ProjectSourceBinding = serde_json::from_value(serde_json::json!({
+            "binding": "input",
+            "connector": {"provider": "calc-flow-connectors", "name": "file", "version": "2.0.0"},
+            "format": {"name": "parquet", "version": "1"},
+            "options": {"path": path, "max_batch_rows": 16, "max_batch_bytes": 65_536},
+            "schema": [{"name": "id", "data_type": "int64", "nullable": false}]
+        }))
+        .unwrap();
+        let opened = open(&binding).await.unwrap();
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(4)
+                .with_round_robin_repartition(false),
+        );
+        ctx.register_table("t", opened.provider).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, (0..24_i64).collect::<Vec<_>>());
     }
 }

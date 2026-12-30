@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use calc_flow::{CancellationToken, JsonMap, Result};
+use futures_util::stream::{self, StreamExt as _};
 use object_store::{
     ClientOptions, MultipartId, PutResult,
     aws::{AmazonS3, AmazonS3Builder},
@@ -20,6 +21,7 @@ use super::{
 use crate::batch_parquet::bounded_option;
 
 const MIN_PART_BYTES: usize = 5 * 1024 * 1024;
+const MAX_CONCURRENT_PARTS: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(super) struct Config {
@@ -136,17 +138,35 @@ impl OwnedUpload {
         bytes: &Bytes,
         cancelled: &CancellationToken,
     ) -> Result<Vec<PartId>> {
-        let mut parts = Vec::with_capacity(bytes.len().div_ceil(config.part_bytes));
-        for (index, start) in (0..bytes.len()).step_by(config.part_bytes).enumerate() {
+        let part_count = bytes.len().div_ceil(config.part_bytes);
+        let mut parts = Vec::with_capacity(part_count);
+        let key = &self.key;
+        let id = &self.id;
+        let mut uploads =
+            stream::iter((0..bytes.len()).step_by(config.part_bytes).enumerate().map(
+                |(index, start)| {
+                    let end = (start + config.part_bytes).min(bytes.len());
+                    let slice = bytes.slice(start..end);
+                    async move {
+                        if cancelled.is_cancelled() {
+                            return Ok(None);
+                        }
+                        client
+                            .put_part(key, id, index, slice.into())
+                            .await
+                            .map(Some)
+                            .map_err(|error| store_error("upload_part", &error))
+                    }
+                },
+            ))
+            .buffered(MAX_CONCURRENT_PARTS);
+        while let Some(result) = uploads.next().await {
             if cancelled.is_cancelled() {
                 break;
             }
-            let end = (start + config.part_bytes).min(bytes.len());
-            let part = client
-                .put_part(&self.key, &self.id, index, bytes.slice(start..end).into())
-                .await
-                .map_err(|error| store_error("upload_part", &error))?;
-            parts.push(part);
+            if let Some(part) = result? {
+                parts.push(part);
+            }
         }
         Ok(parts)
     }

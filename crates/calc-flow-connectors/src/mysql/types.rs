@@ -1,16 +1,20 @@
 use super::fail;
 use arrow::{
     array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
-        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Date32Array, Date32Builder,
+        Float32Array, Float32Builder, Float64Array, Float64Builder, Int8Array, Int8Builder,
+        Int16Array, Int16Builder, Int32Array, Int32Builder, Int64Array, Int64Builder, StringArray,
+        StringBuilder, TimestampMicrosecondArray, TimestampMicrosecondBuilder, UInt8Array,
+        UInt8Builder, UInt16Array, UInt16Builder, UInt32Array, UInt32Builder, UInt64Array,
+        UInt64Builder,
     },
     datatypes::{DataType, SchemaRef, TimeUnit},
     record_batch::RecordBatch,
 };
 use calc_flow::Result;
 use chrono::{Datelike, NaiveDate, Timelike};
-use mysql_async::{Row, Value, from_value_opt};
+use mysql_async::{Row, Value};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 pub(super) fn data_type(name: &str, column_type: &str) -> Result<DataType> {
@@ -56,6 +60,7 @@ fn date(value: &Value) -> Result<chrono::NaiveDateTime> {
     Err(fail("decode", "expected a MySQL date value"))
 }
 
+#[cfg(test)]
 fn text(value: Value) -> Result<String> {
     match value {
         Value::Bytes(bytes) => {
@@ -70,68 +75,203 @@ fn text(value: Value) -> Result<String> {
     }
 }
 
-fn values<T>(
-    rows: &[Row],
-    index: usize,
-    convert: impl Fn(Value) -> Result<T>,
-) -> Result<Vec<Option<T>>> {
-    rows.iter()
-        .map(|row| match row.as_ref(index) {
-            Some(Value::NULL) => Ok(None),
-            Some(value) => convert(value.clone()).map(Some),
-            None => Err(fail("decode", "row width differs from schema")),
-        })
-        .collect()
+fn decode_signed<T>(value: &Value) -> Result<T>
+where
+    T: TryFrom<i64> + TryFrom<u64> + std::str::FromStr,
+{
+    match value {
+        Value::Int(v) => {
+            T::try_from(*v).map_err(|_| fail("decode", "value is outside its Arrow type"))
+        }
+        Value::UInt(v) => {
+            T::try_from(*v).map_err(|_| fail("decode", "value is outside its Arrow type"))
+        }
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<T>().ok())
+            .ok_or_else(|| fail("decode", "value is outside its Arrow type")),
+        _ => Err(fail("decode", "value is outside its Arrow type")),
+    }
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn decode_f32(value: &Value) -> Result<f32> {
+    match value {
+        Value::Float(v) => Ok(*v),
+        Value::Double(v) => Ok(*v as f32),
+        Value::Int(v) => Ok(*v as f32),
+        Value::UInt(v) => Ok(*v as f32),
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .ok_or_else(|| fail("decode", "value is outside its Arrow type")),
+        _ => Err(fail("decode", "value is outside its Arrow type")),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn decode_f64(value: &Value) -> Result<f64> {
+    match value {
+        Value::Double(v) => Ok(*v),
+        Value::Float(v) => Ok(f64::from(*v)),
+        Value::Int(v) => Ok(*v as f64),
+        Value::UInt(v) => Ok(*v as f64),
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or_else(|| fail("decode", "value is outside its Arrow type")),
+        _ => Err(fail("decode", "value is outside its Arrow type")),
+    }
+}
+
+macro_rules! mysql_primitive_column {
+    ($rows:expr, $index:expr, $builder:ty, $decode:expr) => {{
+        let mut builder = <$builder>::with_capacity($rows.len());
+        for row in $rows {
+            match row.as_ref($index) {
+                Some(Value::NULL) => builder.append_null(),
+                Some(value) => builder.append_value($decode(value)?),
+                None => return Err(fail("decode", "row width differs from schema")),
+            }
+        }
+        Arc::new(builder.finish())
+    }};
+}
+
+fn signed_column(rows: &[Row], index: usize, kind: &DataType) -> Result<ArrayRef> {
+    Ok(match kind {
+        DataType::Int8 => mysql_primitive_column!(rows, index, Int8Builder, decode_signed::<i8>),
+        DataType::Int16 => {
+            mysql_primitive_column!(rows, index, Int16Builder, decode_signed::<i16>)
+        }
+        DataType::Int32 => {
+            mysql_primitive_column!(rows, index, Int32Builder, decode_signed::<i32>)
+        }
+        DataType::Int64 => {
+            mysql_primitive_column!(rows, index, Int64Builder, decode_signed::<i64>)
+        }
+        _ => return Err(fail("decode", "unsupported Arrow type")),
+    })
+}
+
+fn unsigned_column(rows: &[Row], index: usize, kind: &DataType) -> Result<ArrayRef> {
+    Ok(match kind {
+        DataType::UInt8 => mysql_primitive_column!(rows, index, UInt8Builder, decode_signed::<u8>),
+        DataType::UInt16 => {
+            mysql_primitive_column!(rows, index, UInt16Builder, decode_signed::<u16>)
+        }
+        DataType::UInt32 => {
+            mysql_primitive_column!(rows, index, UInt32Builder, decode_signed::<u32>)
+        }
+        DataType::UInt64 => {
+            mysql_primitive_column!(rows, index, UInt64Builder, decode_signed::<u64>)
+        }
+        _ => return Err(fail("decode", "unsupported Arrow type")),
+    })
 }
 
 fn column(rows: &[Row], index: usize, kind: &DataType) -> Result<ArrayRef> {
-    macro_rules! primitive {
-        ($array:ty, $value:ty) => {
-            Arc::new(<$array>::from(values(rows, index, |value| {
-                from_value_opt::<$value>(value)
-                    .map_err(|_| fail("decode", "value is outside its Arrow type"))
-            })?))
-        };
+    match kind {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            signed_column(rows, index, kind)
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            unsigned_column(rows, index, kind)
+        }
+        DataType::Float32 => Ok(mysql_primitive_column!(
+            rows,
+            index,
+            Float32Builder,
+            decode_f32
+        )),
+        DataType::Float64 => Ok(mysql_primitive_column!(
+            rows,
+            index,
+            Float64Builder,
+            decode_f64
+        )),
+        _ => structured_column(rows, index, kind),
     }
-    Ok(match kind {
-        DataType::Int8 => primitive!(Int8Array, i8),
-        DataType::Int16 => primitive!(Int16Array, i16),
-        DataType::Int32 => primitive!(Int32Array, i32),
-        DataType::Int64 => primitive!(Int64Array, i64),
-        DataType::UInt8 => primitive!(UInt8Array, u8),
-        DataType::UInt16 => primitive!(UInt16Array, u16),
-        DataType::UInt32 => primitive!(UInt32Array, u32),
-        DataType::UInt64 => primitive!(UInt64Array, u64),
-        DataType::Float32 => primitive!(Float32Array, f32),
-        DataType::Float64 => primitive!(Float64Array, f64),
-        _ => return structured_column(rows, index, kind),
-    })
+}
+
+fn utf8_column(rows: &[Row], index: usize) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(rows.len(), rows.len() * 16);
+    let mut time_buf = String::new();
+    for row in rows {
+        match row.as_ref(index) {
+            Some(Value::NULL) => builder.append_null(),
+            Some(Value::Bytes(bytes)) => {
+                let s =
+                    std::str::from_utf8(bytes).map_err(|_| fail("decode", "invalid UTF-8 text"))?;
+                builder.append_value(s);
+            }
+            Some(Value::Time(negative, days, hours, minutes, seconds, micros)) => {
+                time_buf.clear();
+                let _ = write!(
+                    time_buf,
+                    "{}{:02}:{minutes:02}:{seconds:02}.{micros:06}",
+                    if *negative { "-" } else { "" },
+                    u64::from(*days) * 24 + u64::from(*hours),
+                );
+                builder.append_value(&time_buf);
+            }
+            Some(_) => return Err(fail("decode", "expected text or TIME value")),
+            None => return Err(fail("decode", "row width differs from schema")),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn binary_column(rows: &[Row], index: usize) -> Result<ArrayRef> {
+    let mut builder = BinaryBuilder::with_capacity(rows.len(), rows.len() * 16);
+    for row in rows {
+        match row.as_ref(index) {
+            Some(Value::NULL) => builder.append_null(),
+            Some(Value::Bytes(bytes)) => builder.append_value(bytes.as_slice()),
+            Some(_) => return Err(fail("decode", "expected binary bytes")),
+            None => return Err(fail("decode", "row width differs from schema")),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn date32_column(rows: &[Row], index: usize) -> Result<ArrayRef> {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
+    let mut builder = Date32Builder::with_capacity(rows.len());
+    for row in rows {
+        match row.as_ref(index) {
+            Some(Value::NULL) => builder.append_null(),
+            Some(value) => {
+                let days = date(value)?.date().signed_duration_since(epoch).num_days();
+                let days = i32::try_from(days).map_err(|_| fail("decode", "date out of range"))?;
+                builder.append_value(days);
+            }
+            None => return Err(fail("decode", "row width differs from schema")),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn timestamp_column(rows: &[Row], index: usize) -> Result<ArrayRef> {
+    let mut builder = TimestampMicrosecondBuilder::with_capacity(rows.len());
+    for row in rows {
+        match row.as_ref(index) {
+            Some(Value::NULL) => builder.append_null(),
+            Some(value) => builder.append_value(date(value)?.and_utc().timestamp_micros()),
+            None => return Err(fail("decode", "row width differs from schema")),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 fn structured_column(rows: &[Row], index: usize, kind: &DataType) -> Result<ArrayRef> {
-    Ok(match kind {
-        DataType::Utf8 => Arc::new(StringArray::from(values(rows, index, text)?)),
-        DataType::Binary => {
-            let bytes = values(rows, index, |value| {
-                from_value_opt::<Vec<u8>>(value)
-                    .map_err(|_| fail("decode", "expected binary bytes"))
-            })?;
-            Arc::new(bytes.iter().map(Option::as_deref).collect::<BinaryArray>())
-        }
-        DataType::Date32 => Arc::new(Date32Array::from(values(rows, index, |value| {
-            let days = date(&value)?
-                .date()
-                .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"))
-                .num_days();
-            i32::try_from(days).map_err(|_| fail("decode", "date out of range"))
-        })?)),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => Arc::new(
-            TimestampMicrosecondArray::from(values(rows, index, |value| {
-                Ok(date(&value)?.and_utc().timestamp_micros())
-            })?),
-        ),
-        _ => return Err(fail("decode", "unsupported Arrow type")),
-    })
+    match kind {
+        DataType::Utf8 => utf8_column(rows, index),
+        DataType::Binary => binary_column(rows, index),
+        DataType::Date32 => date32_column(rows, index),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => timestamp_column(rows, index),
+        _ => Err(fail("decode", "unsupported Arrow type")),
+    }
 }
 
 pub(super) fn record(rows: &[Row], schema: SchemaRef) -> Result<RecordBatch> {

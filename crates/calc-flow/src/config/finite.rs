@@ -308,9 +308,18 @@ impl BatchConnectorPlan {
             .with_memory_pool(Arc::new(GreedyMemoryPool::new(self.memory_limit_bytes)))
             .build_arc()
             .map_err(|error| datafusion_error(None, error))?;
+        let target_partitions = std::env::var("TOKIO_WORKER_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&count| count >= 1)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+            })
+            .clamp(1, 8);
         let session = SessionContext::new_with_config_rt(
             SessionConfig::new()
-                .with_target_partitions(1)
+                .with_target_partitions(target_partitions)
+                .with_round_robin_repartition(false)
                 .with_batch_size(self.batch_size),
             runtime,
         );

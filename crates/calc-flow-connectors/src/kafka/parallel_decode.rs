@@ -57,6 +57,8 @@ struct PoolShared {
     results: Box<[Mutex<ChunkOutcome>]>,
     park_lock: Mutex<()>,
     work_ready: Condvar,
+    done_lock: Mutex<()>,
+    done_ready: Condvar,
 }
 
 struct WorkerLocal {
@@ -296,7 +298,10 @@ fn worker_loop(worker_id: usize, shared: &PoolShared) {
             let outcome = local.run_chunk(&data.slab, &data.ranges[s..e], &data.kind);
             *shared.results[worker_id].lock().expect("worker slot lock") = outcome;
             drop(data);
-            shared.remaining.fetch_sub(1, Ordering::Release);
+            if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = shared.done_lock.lock().expect("decode pool done lock");
+                shared.done_ready.notify_one();
+            }
         }
     }
 }
@@ -324,6 +329,8 @@ impl DecodePool {
             results: results.into_boxed_slice(),
             park_lock: Mutex::new(()),
             work_ready: Condvar::new(),
+            done_lock: Mutex::new(()),
+            done_ready: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(bg_workers);
         for id in 0..bg_workers {
@@ -456,9 +463,21 @@ impl DecodePool {
     }
 
     fn wait_background(&mut self) {
-        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+        for _ in 0..64 {
+            if self.shared.remaining.load(Ordering::Acquire) == 0 {
+                *self.shared.job.lock().expect("decode pool job lock") = None;
+                return;
+            }
             std::hint::spin_loop();
         }
+        let guard = self.shared.done_lock.lock().expect("decode pool done lock");
+        let _guard = self
+            .shared
+            .done_ready
+            .wait_while(guard, |()| {
+                self.shared.remaining.load(Ordering::Acquire) != 0
+            })
+            .expect("decode pool done condvar");
         *self.shared.job.lock().expect("decode pool job lock") = None;
     }
 
