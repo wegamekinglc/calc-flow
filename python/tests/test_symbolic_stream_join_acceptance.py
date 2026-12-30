@@ -298,6 +298,44 @@ def _rows(tables: list[pa.Table]) -> list[tuple[int, int, int, float]]:
     )
 
 
+@pytest.mark.parametrize("identical", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_stream_join_keeps_outputs_named_like_another_fragments_cse_tier(
+    identical: bool, reverse: bool
+) -> None:
+    joined = _program().outputs[0][1]
+    shared = joined["left__left_value"] + 1.0
+    other = (
+        joined.select(__cf_cse_0=shared)
+        if identical
+        else joined.select("left__left_value")
+    )
+    outputs = [("out", joined.select(a=shared, b=shared)), ("out__cf_cse_1", other)]
+    program = Program("p", mode="stream", outputs=outputs[::-1] if reverse else outputs)
+
+    async def first_row(data: pa.Table):
+        yield data.slice(0, 1)
+
+    async def exercise() -> dict:
+        inputs = {
+            "left_events": first_row(_left_table()),
+            "right_events": first_row(_right_table()),
+        }
+        result = {}
+        async with program.stream(inputs) as events:
+            async for event in events:
+                assert event.name not in result
+                result[event.name] = event.table.to_pydict()
+        return result
+
+    assert asyncio.run(exercise()) == {
+        "out": {"a": [101.0], "b": [101.0]},
+        "out__cf_cse_1": {"__cf_cse_0": [101.0]}
+        if identical
+        else {"left__left_value": [100.0]},
+    }
+
+
 @pytest.mark.parametrize(("left_segment", "right_segment"), ((1, 2), (3, 1)))
 def test_symbolic_stream_join_matches_reference_across_segmentations(
     tmp_path: Path, left_segment: int, right_segment: int

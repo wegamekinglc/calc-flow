@@ -44,6 +44,7 @@ from calc_flow.symbolic.lower.planners import (
     _LoweringProgram,
     _plan_cross_section,
     _share_cross_section_plans,
+    _unique_shared_node_id,
 )
 from calc_flow.symbolic.lower.segments import (
     _TABLE_OUTPUT_PRIMITIVES,
@@ -98,19 +99,40 @@ def _wire_upstream(
         edges.append(_edge(upstream_id, target_node))
 
 
+class _CseStageIds:
+    """Reserve CSE tiers across all fragments of one graph, before naming sources."""
+
+    def __init__(self, output_ids: frozenset[str]) -> None:
+        self._reserved = set(output_ids)
+
+    def allocate(self, output_name: str, tiers: int, /) -> list[str]:
+        ids = [f"{output_name}__cf_cse_{index}" for index in range(1, tiers + 1)]
+        if not self._reserved.isdisjoint(ids):
+            # A bounded suffix can replace a tier number. Protect later tiers.
+            occupied = self._reserved.union(ids)
+            ids = [
+                _unique_shared_node_id(name, occupied)
+                if name in self._reserved
+                else name
+                for name in ids
+            ]
+        self._reserved.update(ids)
+        return [*ids, output_name]
+
+
 # The lowerer keeps per-output segment staging in one deterministic pass:
 # stage order, edge wiring, and id assignment are semantic, so the rolling,
 # prefilter, and CSE stages stay in one place.
 def _lower_program(
     program: Program | _LoweringProgram,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     /,
-    *,
-    bindings: _BatchBindings | None = None,
 ) -> dict[str, object]:
     # #lizard forgives
+    allowed_lateness_micros = options.allowed_lateness_micros
+    late_policy = options.late_policy
+    bindings = options.bindings
     matrix_project = _lower_matrix_program(
         program,
         mode,
@@ -197,6 +219,9 @@ def _lower_program(
             shared_plan_counts[plan.node_id] = (
                 shared_plan_counts.get(plan.node_id, 0) + 1
             )
+    output_ids = frozenset(name for name, _ in segments)
+    cse_ids = options.cse_ids or _CseStageIds(output_ids)
+
     nodes: list[dict[str, object]] = []
     output_edges: list[tuple[str, str, list[dict[str, object]]]] = []
     for output_name, segment in segments:
@@ -299,9 +324,7 @@ def _lower_program(
             for _, tree in tier:
                 needed |= expression_refs(tree)
         tier_items.reverse()
-        stage_ids = [
-            f"{output_name}__cf_cse_{index}" for index in range(1, len(fused.tiers) + 1)
-        ] + [output_name]
+        stage_ids = cse_ids.allocate(output_name, len(fused.tiers))
         stage_selects = [
             *tier_items,
             [_select_item(field, tree) for field, tree in fused.selects],
@@ -380,11 +403,7 @@ def _lower_program(
         )
     ]
     nodes, edges = _deduplicate_node_ids(nodes, edges)
-    nodes, edges = _deduplicate_pure_expression_nodes(
-        nodes,
-        edges,
-        frozenset(output_name for output_name, _ in program.outputs),
-    )
+    nodes, edges = _deduplicate_pure_expression_nodes(nodes, edges, output_ids)
     document = _project_document(program.name, mode, nodes, edges)
     if bindings is not None:
         for output_name, segment in segments:
@@ -654,6 +673,7 @@ class _LoweringOptions:
     bindings: _BatchBindings | None = None
     array_options: ArrayExecutionOptions | None = None
     datafusion: DataFusionConfig | None = None
+    cse_ids: _CseStageIds | None = None
 
 
 def lower_program_document(
@@ -800,9 +820,7 @@ def _lower_program_document(
     )
     if join_project is not None:
         return _document_semantics(program, selected, join_project, datafusion)
-    document = _lower_program(
-        program, mode_value, allowed_lateness_micros, late_policy, bindings=bindings
-    )
+    document = _lower_program(program, mode_value, options)
     return _document_semantics(program, selected, document, datafusion)
 
 

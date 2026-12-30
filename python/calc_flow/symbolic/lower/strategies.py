@@ -5,6 +5,7 @@ Moved verbatim from ``symbolic/lower.py``."""
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from typing_extensions import Never
@@ -57,6 +58,7 @@ from calc_flow.symbolic.nodes import (
 from calc_flow.symbolic.types import Field
 
 if TYPE_CHECKING:
+    from calc_flow.symbolic.lower.program import _LoweringOptions
     from calc_flow.symbolic.program import Program
 
 if sys.version_info < (3, 10):
@@ -391,13 +393,12 @@ def _matrix_upstream_project(
         ((upstream_id, _LoweringValue(attached_input)),),
     )
     from calc_flow.symbolic.lower.program import _lower_program as _row_local_lower
+    from calc_flow.symbolic.lower.program import _LoweringOptions
 
     return _row_local_lower(
         upstream,
         mode,
-        allowed_lateness_micros,
-        late_policy,
-        bindings=bindings,
+        _LoweringOptions(allowed_lateness_micros, late_policy, bindings),
     )
 
 
@@ -748,8 +749,7 @@ def _stream_join_upstream_project(
     program: Program,
     plan: _StreamJoinPlan,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     /,
 ) -> dict[str, object]:
     outputs = _stream_join_upstream_outputs(plan)
@@ -761,8 +761,7 @@ def _stream_join_upstream_project(
     return _row_local_lower(
         _LoweringProgram(program.name, inputs, outputs),
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
 
 
@@ -793,8 +792,7 @@ def _wire_stream_join_downstream(
     program: Program,
     plan: _StreamJoinPlan,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     upstream_nodes: list[object],
     upstream_edges: list[object],
     /,
@@ -821,8 +819,7 @@ def _wire_stream_join_downstream(
     downstream_project = _row_local_lower(
         downstream,
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
     downstream_nodes, downstream_edges = _project_graph_lists(downstream_project)
     endpoints = _downstream_input_endpoints(downstream_nodes, downstream_edges)
@@ -850,6 +847,7 @@ def _lower_stream_join_program(
     /,
 ) -> dict[str, object] | None:
     from calc_flow.symbolic.lower.asof import asof_nodes
+    from calc_flow.symbolic.lower.program import _CseStageIds, _LoweringOptions
 
     asofs = asof_nodes(program)
     joins = tuple(
@@ -857,6 +855,12 @@ def _lower_stream_join_program(
     )
     if not joins:
         return None
+    # Join fragments share tier IDs. Only the assembled graph binds sources and sinks.
+    options = _LoweringOptions(
+        allowed_lateness_micros,
+        late_policy,
+        cse_ids=_CseStageIds(frozenset(name for name, _ in program.outputs)),
+    )
     if (
         asofs
         or analyzer._bindings is not None
@@ -866,20 +870,22 @@ def _lower_stream_join_program(
             program,
             analyzer,
             mode,
-            allowed_lateness_micros,
-            late_policy,
+            options,
             joins,
         )
     join = _required_stream_join(program, joins)
     _check_stream_join_outputs(program, join)
     _check_stream_join_inputs(program, join)
     plan = _stream_join_plan(program, analyzer, join)
+    direct_output = _direct_stream_join_output(program, plan)
+    if direct_output:
+        # The join itself is terminal. Its logical alias must not rename upstream tiers.
+        options = replace(options, cse_ids=None)
     upstream_project = _stream_join_upstream_project(
         program,
         plan,
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
     upstream_nodes, upstream_edges = _project_graph_lists(upstream_project)
     _wire_stream_join_inputs(upstream_nodes, upstream_edges, plan)
@@ -891,14 +897,13 @@ def _lower_stream_join_program(
             plan.sides[1].schema,
         )
     )
-    if _direct_stream_join_output(program, plan):
+    if direct_output:
         return upstream_project
     _wire_stream_join_downstream(
         program,
         plan,
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
         upstream_nodes,
         upstream_edges,
     )
@@ -1037,8 +1042,7 @@ def _relational_fragment(
     output_id: str,
     path: str,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     /,
 ) -> dict[str, object]:
     if boundary.op.name in ("stream_join", "stream_asof_join"):
@@ -1059,8 +1063,7 @@ def _relational_fragment(
             ((output_id, _LoweringValue(lowered)),),
         ),
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
 
 
@@ -1068,8 +1071,7 @@ def _relational_output_fragments(
     program: Program,
     analyzer: _Analyzer,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     /,
 ) -> dict[str, _RelationalFragment]:
     fragments: dict[str, _RelationalFragment] = {}
@@ -1086,8 +1088,7 @@ def _relational_output_fragments(
                 output_name,
                 path,
                 mode,
-                allowed_lateness_micros,
-                late_policy,
+                options,
             ),
         )
     return fragments
@@ -1098,8 +1099,7 @@ def _relational_join_fragments(
     analyzer: _Analyzer,
     plans: dict[str, _StreamJoinPlan],
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     /,
 ) -> dict[tuple[str, str], _RelationalFragment]:
     fragments: dict[tuple[str, str], _RelationalFragment] = {}
@@ -1117,8 +1117,7 @@ def _relational_join_fragments(
                     side.node_id,
                     path,
                     mode,
-                    allowed_lateness_micros,
-                    late_policy,
+                    options,
                 )
             fragments[(plan.node.digest, side.port)] = _RelationalFragment(
                 boundary,
@@ -1311,8 +1310,7 @@ def _lower_relational_dag_program(
     program: Program,
     analyzer: _Analyzer,
     mode: str,
-    allowed_lateness_micros: int,
-    late_policy: str,
+    options: _LoweringOptions,
     join_nodes: tuple[Node, ...],
     /,
 ) -> dict[str, object]:
@@ -1322,15 +1320,13 @@ def _lower_relational_dag_program(
         analyzer,
         plans,
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
     output_fragments = _relational_output_fragments(
         program,
         analyzer,
         mode,
-        allowed_lateness_micros,
-        late_policy,
+        options,
     )
     reserved_ids = _relational_reserved_ids(
         program,

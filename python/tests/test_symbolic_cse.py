@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pyarrow as pa
+import pytest
 
 import calc_flow.symbolic.lower.segments as segments
 from calc_flow import Batch, Runtime, compute
@@ -131,6 +132,80 @@ def test_shared_subexpression_is_computed_once() -> None:
     assert output["a"] == [5.0, 11.0, 19.0]
     assert output["b"] == [6.0, 12.0, 20.0]
     assert output["c"] == [7.0, 13.0, 21.0]
+
+
+def _run_cse_outputs(program: Program, data: pa.Table) -> dict:
+    if program.mode == "batch":
+        result = program.collect({"src": data})
+    else:
+        with program.session() as session:
+            result = session.push({"src": data})
+    return {name: table.to_pydict() for name, table in result.items()}
+
+
+@pytest.mark.parametrize("mode", ["batch", "stream"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("identical", [False, True])
+def test_cse_preserves_declared_output_named_like_a_tier(
+    mode: str, reverse: bool, identical: bool
+) -> None:
+    data = pa.table({"x": [1, 2]})
+    source = table_input("src", schema=data.schema)
+    shared = source["x"] + 1
+    other = source.select(__cf_cse_0=shared) if identical else source.select("x")
+    outputs = [("out", source.select(a=shared, b=shared)), ("out__cf_cse_1", other)]
+
+    program = Program("p", mode=mode, outputs=outputs[::-1] if reverse else outputs)
+    assert _run_cse_outputs(program, data) == {
+        "out": {"a": [2, 3], "b": [2, 3]},
+        "out__cf_cse_1": {"__cf_cse_0": [2, 3]} if identical else {"x": [1, 2]},
+    }
+
+
+@pytest.mark.parametrize("mode", ["batch", "stream"])
+@pytest.mark.parametrize(("name", "suffix"), [("out", "1_1"), ("o" * 54, "3")])
+def test_nested_cse_avoids_occupied_suffixes_and_other_tiers(
+    mode: str, name: str, suffix: str
+) -> None:
+    data = pa.table({"x": [1, 2]})
+    source = table_input("src", schema=data.schema)
+    inner = source["x"] + 1
+    outer = inner * 2
+    # At 64 characters a suffix can replace the tier number itself.
+    first = f"{name}__cf_cse_1"
+    occupied = f"{name}__cf_cse_{suffix}"
+    outputs = [
+        (name, source.select(a=outer, b=outer, c=inner)),
+        (first, source.select("x")),
+        (occupied, source.select(y=inner)),
+    ]
+
+    program = Program("p", mode=mode, outputs=outputs)
+    graph = lower_program_document(program, Runtime(), mode)["graph"]
+    parents = {edge["target_node"]: edge["source_node"] for edge in graph["edges"]}
+    assert parents[name] == f"{name}__cf_cse_2"
+    assert _run_cse_outputs(program, data) == {
+        name: {"a": [4, 6], "b": [4, 6], "c": [2, 3]},
+        first: {"x": [1, 2]},
+        occupied: {"y": [2, 3]},
+    }
+
+
+def test_cse_preserves_plan_fingerprints_when_only_input_matches_tier() -> None:
+    source = table_input("out__cf_cse_1", schema=pa.table({"x": [1, 2]}).schema)
+    shared = source["x"] + 1
+    program = Program(
+        "p",
+        mode="batch",
+        outputs={"out": source.select(a=shared, b=shared), "other": source.select("x")},
+    )
+
+    assert program.compile_batch(Runtime()).fingerprint == (
+        "a2d847b370d8bb2766900c263beb807b17719fc35e1b18953e33f331ca65754d"
+    )
+    assert program.for_mode("stream").compile_stream(Runtime()).fingerprint == (
+        "e74604933fb3cdaa355b26b221d4d425217b4d3a5222e45698473204ddd5ddef"
+    )
 
 
 def test_cse_preserves_aliased_input_column() -> None:
