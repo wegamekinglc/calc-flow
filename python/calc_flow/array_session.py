@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
 from calc_flow._native import Batch, NativeArray, _StreamSession
 from calc_flow._native_array import ArrayExecutionOptions, from_arrow
-from calc_flow.compute import _native_input_batch, _require_blocking
+from calc_flow.compute import _require_blocking
 from calc_flow.options import _RESTORE_UNSET, _run_options
 from calc_flow.pipeline import PipelineBuilder, Runtime
 from calc_flow.runtime import ManagedCheckpointRuntime, _runner_config
@@ -33,7 +33,14 @@ class ArrayStreamSession:
     owns an event loop.
     """
 
-    __slots__ = ("_native", "_source", "_input_id", "_output_id", "_input_path")
+    __slots__ = (
+        "_native",
+        "_source",
+        "_input_id",
+        "_output_id",
+        "_input_path",
+        "_dtype",
+    )
 
     def __init__(self, native: _StreamSession, source: ArrayExpr) -> None:
         self._native = native
@@ -41,14 +48,17 @@ class ArrayStreamSession:
         (self._input_id,) = native.input_ids
         (self._output_id,) = native.output_ids
         self._input_path = f"session.inputs.{_node_name(source._node)}"
+        self._dtype = str(value(source._node.attr("dtype")))
 
     def push(self, values: NativeArray | Batch, /) -> NativeArray:
         """Process a native vector or native array Batch in arrival order."""
-        batch = _native_input_batch(values, self._source, self._input_path)
-        emitted = self._native.push(self._input_id, batch)
-        records = cast("list[NativeArray]", emitted[self._output_id])
-        (array,) = records
-        return array
+        return self._native._push_array(
+            self._input_id,
+            values,
+            self._output_id,
+            self._dtype,
+            self._input_path,
+        )
 
     def checkpoint(self) -> int:
         """Save the sequence state to configured managed storage."""

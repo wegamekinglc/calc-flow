@@ -159,9 +159,16 @@ impl RsiState {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<RsiKernel> {
         if !input.has_nulls()
-            && let Some(FloatValues::Float64(prices)) = input.packed_float()
+            && let Some(packed) = input.packed_float()
         {
-            return evaluate_dense_f64(self.kernel, prices, self.options.period(), output, check);
+            return match packed {
+                FloatValues::Float64(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options.period(), output, check)
+                }
+                FloatValues::Float32(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options.period(), output, check)
+                }
+            };
         }
         let mut kernel = self.kernel;
         for index in 0..input.len() {
@@ -198,8 +205,8 @@ impl std::fmt::Debug for RsiState {
 
 const RSI_TILE: usize = 512;
 
-fn fill_rsi_steady_tile(
-    prices: &[f64],
+fn fill_rsi_steady_tile<T: Copy + Into<f64>>(
+    prices: &[T],
     denom: f64,
     prev: &mut f64,
     means: &mut [f64; 2],
@@ -207,7 +214,8 @@ fn fill_rsi_steady_tile(
 ) -> usize {
     let mut local_prev = *prev;
     let mut local_means = *means;
-    for (idx, &price) in prices.iter().enumerate() {
+    for (idx, &raw) in prices.iter().enumerate() {
+        let price: f64 = raw.into();
         let delta = price - local_prev;
         if !price.is_finite() || !delta.is_finite() {
             *prev = local_prev;
@@ -232,9 +240,9 @@ fn fill_rsi_steady_tile(
     clippy::cast_precision_loss,
     reason = "matches indicators::next_mean exact Float64 period denominator"
 )]
-fn eval_rsi_steady_block(
+fn eval_rsi_steady_block<T: Copy + Into<f64>>(
     kernel: &mut RsiKernel,
-    prices: &[f64],
+    prices: &[T],
     block_start: usize,
     period: u64,
     output: &mut super::super::Output,
@@ -272,16 +280,16 @@ fn sync_rsi_kernel(kernel: &mut RsiKernel, prev: f64, means: [f64; 2], count: us
     kernel.positions += count as u64;
 }
 
-fn eval_rsi_scalar_slice(
+fn eval_rsi_scalar_slice<T: Copy + Into<f64>>(
     kernel: &mut RsiKernel,
-    prices: &[f64],
+    prices: &[T],
     base_index: usize,
     period: u64,
     output: &mut super::super::Output,
 ) -> Result<()> {
-    for (offset, &price) in prices.iter().enumerate() {
+    for (offset, &raw) in prices.iter().enumerate() {
         let value = kernel
-            .push(Some(price), period, "input")
+            .push(Some(raw.into()), period, "input")
             .map_err(|error| indexed(error, base_index + offset))?;
         output.push(value);
     }
@@ -292,9 +300,9 @@ fn rsi_steady_ready(kernel: &RsiKernel, period: u64) -> bool {
     kernel.has_previous && kernel.seed_count == period && period >= 2
 }
 
-fn eval_rsi_warmup(
+fn eval_rsi_warmup<T: Copy + Into<f64>>(
     kernel: &mut RsiKernel,
-    prices: &[f64],
+    prices: &[T],
     period: u64,
     output: &mut super::super::Output,
     check: &mut dyn FnMut() -> Result<()>,
@@ -316,9 +324,9 @@ fn eval_rsi_warmup(
     Ok(warm)
 }
 
-fn evaluate_dense_f64(
+fn evaluate_dense<T: Copy + Into<f64>>(
     mut kernel: RsiKernel,
-    prices: &[f64],
+    prices: &[T],
     period: u64,
     output: &mut super::super::Output,
     check: &mut dyn FnMut() -> Result<()>,

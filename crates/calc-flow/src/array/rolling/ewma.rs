@@ -96,7 +96,7 @@ pub fn ewma(
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
     let alpha = 2.0 / (options.span as f64 + 1.0);
-    if let Some(fast) = try_ewma_dense_f64(input, alpha, options.min_periods, execution, None) {
+    if let Some(fast) = try_ewma_dense(input, alpha, options.min_periods, execution, None) {
         return fast;
     }
     ewma_checked(input, options, execution, &mut || Ok(()))
@@ -113,9 +113,7 @@ pub(in crate::array) fn ewma_checked(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
     let alpha = 2.0 / (options.span as f64 + 1.0);
-    if let Some(fast) =
-        try_ewma_dense_f64(input, alpha, options.min_periods, execution, Some(check))
-    {
+    if let Some(fast) = try_ewma_dense(input, alpha, options.min_periods, execution, Some(check)) {
         return fast;
     }
     check()?;
@@ -147,28 +145,69 @@ pub(in crate::array) fn ewma_checked(
 const EWMA_TILE: usize = 1024;
 const F64_ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
 const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+const F32_ABS_MASK: u32 = 0x7fff_ffff;
+const F32_EXP_MASK: u32 = 0x7f80_0000;
 
-#[inline]
-fn has_nan_f64(values: &[f64]) -> bool {
-    let (chunks, tail) = values.as_chunks::<8>();
-    for chunk in chunks {
-        let any_nan = ((chunk[0].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[1].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[2].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[3].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[4].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[5].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[6].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
-            | ((chunk[7].to_bits() & F64_ABS_MASK) > F64_EXP_MASK);
-        if any_nan {
-            return true;
-        }
-    }
-    tail.iter()
-        .any(|value| (value.to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+trait EwmaSample: Copy {
+    fn to_f64(self) -> f64;
+    fn has_nan_slice(values: &[Self]) -> bool;
 }
 
-fn try_ewma_dense_f64(
+impl EwmaSample for f64 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+
+    #[inline]
+    fn has_nan_slice(values: &[Self]) -> bool {
+        let (chunks, tail) = values.as_chunks::<8>();
+        for chunk in chunks {
+            let any_nan = ((chunk[0].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[1].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[2].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[3].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[4].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[5].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[6].to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+                | ((chunk[7].to_bits() & F64_ABS_MASK) > F64_EXP_MASK);
+            if any_nan {
+                return true;
+            }
+        }
+        tail.iter()
+            .any(|value| (value.to_bits() & F64_ABS_MASK) > F64_EXP_MASK)
+    }
+}
+
+impl EwmaSample for f32 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    #[inline]
+    fn has_nan_slice(values: &[Self]) -> bool {
+        let (chunks, tail) = values.as_chunks::<8>();
+        for chunk in chunks {
+            let any_nan = ((chunk[0].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[1].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[2].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[3].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[4].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[5].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[6].to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+                | ((chunk[7].to_bits() & F32_ABS_MASK) > F32_EXP_MASK);
+            if any_nan {
+                return true;
+            }
+        }
+        tail.iter()
+            .any(|value| (value.to_bits() & F32_ABS_MASK) > F32_EXP_MASK)
+    }
+}
+
+fn try_ewma_dense(
     input: FloatView<'_>,
     alpha: f64,
     min_periods: u64,
@@ -181,16 +220,22 @@ fn try_ewma_dense_f64(
     {
         return None;
     }
-    let FloatValues::Float64(values) = input.values() else {
-        return None;
-    };
-    Some(calculate_dense_f64(
-        values,
-        alpha,
-        min_periods,
-        execution,
-        check,
-    ))
+    match input.values() {
+        FloatValues::Float64(values) => Some(calculate_dense(
+            values,
+            alpha,
+            min_periods,
+            execution,
+            check,
+        )),
+        FloatValues::Float32(values) => Some(calculate_dense(
+            values,
+            alpha,
+            min_periods,
+            execution,
+            check,
+        )),
+    }
 }
 
 fn allocate_dense_values(len: usize, execution: &ArrayExecutionOptions) -> Result<Vec<f64>> {
@@ -258,8 +303,8 @@ fn finish_ewma_result(
     }
 }
 
-fn finish_ewma_with_nan_fallback(
-    input: &[f64],
+fn finish_ewma_with_nan_fallback<T: EwmaSample>(
+    input: &[T],
     mut out: Vec<f64>,
     fallback: EwmaFallback,
     mut check: Option<&mut dyn FnMut() -> Result<()>>,
@@ -268,11 +313,12 @@ fn finish_ewma_with_nan_fallback(
     let mut bitmap = vec![0_u8; len.div_ceil(8)];
     super::super::sequence::mark_bitmap_range(&mut bitmap, fallback.valid_from, fallback.start);
     let mut kernel = EwmaKernel::from_parts(fallback.start as u64, fallback.state);
-    for (offset, &sample) in input[fallback.start..].iter().enumerate() {
+    for (offset, &raw) in input[fallback.start..].iter().enumerate() {
         let index = fallback.start + offset;
         if index.is_multiple_of(control::CHECK_INTERVAL) && offset > 0 {
             step_optional_check(&mut check)?;
         }
+        let sample = raw.to_f64();
         let sample = (!sample.is_nan()).then_some(sample);
         if let Some(value) = kernel.push(sample, fallback.alpha, fallback.min_periods)? {
             out.push(value);
@@ -284,8 +330,8 @@ fn finish_ewma_with_nan_fallback(
     finish_ewma_result(out, bitmap, len, check)
 }
 
-fn calculate_dense_f64(
-    input: &[f64],
+fn calculate_dense<T: EwmaSample>(
+    input: &[T],
     alpha: f64,
     min_periods: u64,
     execution: &ArrayExecutionOptions,
@@ -325,17 +371,18 @@ fn calculate_dense_f64(
     finish_dense_f64(out, len, valid_from, check)
 }
 
-fn eval_ewma_steady_tile(
-    src: &[f64],
+fn eval_ewma_steady_tile<T: EwmaSample>(
+    src: &[T],
     alpha: f64,
     state: &mut f64,
     tile: &mut [f64; EWMA_TILE],
 ) -> bool {
-    if has_nan_f64(src) {
+    if T::has_nan_slice(src) {
         return false;
     }
     let mut s = *state;
-    for (dst, &sample) in tile[..src.len()].iter_mut().zip(src) {
+    for (dst, &raw) in tile[..src.len()].iter_mut().zip(src) {
+        let sample = raw.to_f64();
         s += alpha * (sample - s);
         *dst = s;
     }
@@ -343,19 +390,20 @@ fn eval_ewma_steady_tile(
     true
 }
 
-fn eval_ewma_prefix_tile(
-    src: &[f64],
+fn eval_ewma_prefix_tile<T: EwmaSample>(
+    src: &[T],
     tile_start: usize,
     valid_from: usize,
     alpha: f64,
     state: &mut f64,
     tile: &mut [f64; EWMA_TILE],
 ) -> bool {
-    if has_nan_f64(src) {
+    if T::has_nan_slice(src) {
         return false;
     }
     let mut s = *state;
-    for (offset, (dst, &sample)) in tile[..src.len()].iter_mut().zip(src).enumerate() {
+    for (offset, (dst, &raw)) in tile[..src.len()].iter_mut().zip(src).enumerate() {
+        let sample = raw.to_f64();
         let index = tile_start + offset;
         s = if index == 0 {
             sample
@@ -368,8 +416,8 @@ fn eval_ewma_prefix_tile(
     true
 }
 
-fn eval_ewma_dense_block(
-    input: &[f64],
+fn eval_ewma_dense_block<T: EwmaSample>(
+    input: &[T],
     range: std::ops::Range<usize>,
     valid_from: usize,
     alpha: f64,

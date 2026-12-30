@@ -38,6 +38,8 @@ pub(super) fn reserve(plan: &Arc<Plan>, reserved: usize) -> Result<Arc<Plan>> {
         program,
         order: plan.order.clone(),
         indices: plan.indices.clone(),
+        release: plan.release.clone(),
+        fused: plan.fused.clone(),
     }))
 }
 pub(super) fn reserved_error(error: crate::CalcFlowError, reserved: usize) -> crate::CalcFlowError {
@@ -91,23 +93,60 @@ fn final_elements(plan: &Plan, descriptors: &[Descriptor]) -> Result<()> {
     Ok(())
 }
 
+enum Slot {
+    Borrowed(Batch),
+    Owned(NativeArray),
+}
+
+impl Slot {
+    fn as_native(&self) -> Result<&NativeArray> {
+        match self {
+            Self::Borrowed(batch) => native(batch, "nodes.backend"),
+            Self::Owned(array) => Ok(array),
+        }
+    }
+
+    fn into_batch(self) -> Result<Batch> {
+        match self {
+            Self::Borrowed(batch) => Batch::external(
+                Arc::clone(batch.external_payload()?),
+                BatchMetadata::default(),
+            ),
+            Self::Owned(array) => Batch::external(Arc::new(array), BatchMetadata::default()),
+        }
+    }
+
+    fn clone_batch(&self) -> Result<Batch> {
+        match self {
+            Self::Borrowed(batch) => Batch::external(
+                Arc::clone(batch.external_payload()?),
+                BatchMetadata::default(),
+            ),
+            Self::Owned(array) => {
+                Batch::external(Arc::new(array.clone()), BatchMetadata::default())
+            }
+        }
+    }
+}
+
 struct Run<'a> {
     plan: &'a Plan,
-    values: Vec<Option<Batch>>,
+    values: Vec<Option<Slot>>,
     retained: usize,
     observed: BTreeSet<usize>,
 }
 impl Run<'_> {
     fn step(
         &mut self,
+        pos: usize,
         index: usize,
         inputs: &BTreeMap<String, Batch>,
         cost: budget::Cost,
         check: Check<'_>,
-    ) -> Result<Batch> {
+    ) -> Result<Slot> {
         let node = &self.plan.program.nodes[index];
         if let Node::Input { name, .. } = node {
-            return Ok(inputs[name].clone());
+            return Ok(Slot::Borrowed(inputs[name].clone()));
         }
         let remaining = self.plan.program.execution.max_allocation_bytes - self.retained;
         if cost.peak > remaining {
@@ -122,14 +161,121 @@ impl Run<'_> {
             .execution
             .options()
             .with_max_allocation_bytes(remaining);
-        let array = evaluate(node, self.plan, &self.values, &options, check)?;
+        let release = &self.plan.release[pos];
+        let array =
+            if let Some(reused) = self.try_evaluate_reusing(node, release, &options, check)? {
+                reused
+            } else {
+                evaluate(node, self.plan, &self.values, &options, check)?
+            };
         self.retained = budget::add_retained(
             self.retained,
             self.array_charge(&array),
             self.plan.program.execution.max_allocation_bytes,
         )?;
-        Batch::external(Arc::new(array), BatchMetadata::default())
+        Ok(Slot::Owned(array))
     }
+
+    fn try_take_owned_f64(&mut self, slot_idx: usize) -> Option<elementwise::OwnedF64> {
+        let is_owned_f64 = matches!(
+            self.values[slot_idx].as_ref(),
+            Some(Slot::Owned(array)) if array.dtype() == array::ArrayDType::Float64
+        );
+        if !is_owned_f64 {
+            return None;
+        }
+        let Some(Slot::Owned(array)) = self.values[slot_idx].take() else {
+            return None;
+        };
+        match array.try_take_f64() {
+            Ok(owned) => Some(owned),
+            Err(array) => {
+                self.values[slot_idx] = Some(Slot::Owned(array));
+                None
+            }
+        }
+    }
+
+    fn try_evaluate_reusing(
+        &mut self,
+        node: &Node,
+        release: &[usize],
+        options: &ArrayExecutionOptions,
+        check: Check<'_>,
+    ) -> Result<Option<NativeArray>> {
+        match node {
+            Node::Unary {
+                function, input, ..
+            } if !matches!(function, Unary::LogicalNot) => {
+                let arg_idx = self.plan.indices[input];
+                if !release.contains(&arg_idx) {
+                    return Ok(None);
+                }
+                let Some(owned) = self.try_take_owned_f64(arg_idx) else {
+                    return Ok(None);
+                };
+                check()?;
+                let out = match function {
+                    Unary::Neg => elementwise::neg_owned(owned, options),
+                    Unary::Abs => elementwise::abs_owned(owned, options),
+                    Unary::Sqrt => elementwise::sqrt_owned(owned, options),
+                    Unary::Log => elementwise::log_owned(owned, options),
+                    Unary::Exp => elementwise::exp_owned(owned, options),
+                    Unary::LogicalNot => unreachable!(),
+                }?;
+                check()?;
+                Ok(Some(out))
+            }
+            Node::Binary {
+                function:
+                    function @ (Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide),
+                left,
+                right,
+                ..
+            } => {
+                let left_idx = self.plan.indices[left];
+                let right_idx = self.plan.indices[right];
+                if left_idx == right_idx {
+                    return Ok(None);
+                }
+                let reuse_left = release.contains(&left_idx)
+                    && elementwise::can_reuse_left(
+                        operand(left, self.plan, &self.values)?.view(),
+                        operand(right, self.plan, &self.values)?.view(),
+                    );
+                let reuse_right = !reuse_left
+                    && matches!(function, Binary::Add | Binary::Multiply)
+                    && release.contains(&right_idx)
+                    && elementwise::can_reuse_left(
+                        operand(right, self.plan, &self.values)?.view(),
+                        operand(left, self.plan, &self.values)?.view(),
+                    );
+                let (take_idx, other_id) = if reuse_left {
+                    (left_idx, right.as_str())
+                } else if reuse_right {
+                    (right_idx, left.as_str())
+                } else {
+                    return Ok(None);
+                };
+                let Some(owned) = self.try_take_owned_f64(take_idx) else {
+                    return Ok(None);
+                };
+                check()?;
+                let other_view = operand(other_id, self.plan, &self.values)?.view();
+                let out = match function {
+                    Binary::Add => elementwise::add_owned(owned, other_view, options),
+                    Binary::Subtract => elementwise::subtract_owned(owned, other_view, options),
+                    Binary::Multiply => elementwise::multiply_owned(owned, other_view, options),
+                    Binary::Divide => elementwise::divide_owned(owned, other_view, options),
+                    _ => unreachable!(),
+                }?;
+                check()?;
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn array_charge(&mut self, array: &NativeArray) -> usize {
         if self.observed.insert(Arc::as_ptr(array.as_arrow()).addr()) {
             array.retained_buffer_bytes()
@@ -137,25 +283,56 @@ impl Run<'_> {
             size_of_val(array.shape())
         }
     }
-    fn publish(&self) -> Result<BTreeMap<String, Batch>> {
+    fn publish(mut self) -> Result<BTreeMap<String, Batch>> {
+        let mut counts = vec![0_usize; self.plan.program.nodes.len()];
+        for output in &self.plan.program.outputs {
+            counts[self.plan.indices[&output.node]] += 1;
+        }
         self.plan
             .program
             .outputs
             .iter()
             .map(|output| {
-                let value = self.values[self.plan.indices[&output.node]]
-                    .as_ref()
-                    .expect("validated output was computed");
-                Ok((
-                    output.name.clone(),
-                    Batch::external(
-                        Arc::clone(value.external_payload()?),
-                        BatchMetadata::default(),
-                    )?,
-                ))
+                let idx = self.plan.indices[&output.node];
+                counts[idx] -= 1;
+                let batch = if counts[idx] == 0 {
+                    self.values[idx]
+                        .take()
+                        .expect("validated output was computed")
+                        .into_batch()?
+                } else {
+                    self.values[idx]
+                        .as_ref()
+                        .expect("validated output was computed")
+                        .clone_batch()?
+                };
+                Ok((output.name.clone(), batch))
             })
             .collect()
     }
+}
+
+fn try_run_fused(
+    plan: &Plan,
+    inputs: &BTreeMap<String, Batch>,
+    check: Check<'_>,
+) -> Result<Option<BTreeMap<String, Batch>>> {
+    let Some(fused) = &plan.fused else {
+        return Ok(None);
+    };
+    let mut input_arrays = Vec::with_capacity(plan.program.inputs.len());
+    for input in &plan.program.inputs {
+        input_arrays.push(native(&inputs[&input.name], "inputs.backend")?);
+    }
+    let options = plan.program.execution.options();
+    let Some(result) = fused.try_execute_provider(&input_arrays, &options, check) else {
+        return Ok(None);
+    };
+    let array = result?;
+    check()?;
+    let output_name = plan.program.outputs[0].name.clone();
+    let batch = Batch::external(Arc::new(array), BatchMetadata::default())?;
+    Ok(Some(BTreeMap::from([(output_name, batch)])))
 }
 
 pub(super) fn run(
@@ -165,15 +342,21 @@ pub(super) fn run(
     check: Check<'_>,
 ) -> Result<BTreeMap<String, Batch>> {
     check()?;
+    if let Some(outputs) = try_run_fused(plan, inputs, check)? {
+        return Ok(outputs);
+    }
     let mut run = Run {
         plan,
-        values: vec![None; plan.program.nodes.len()],
+        values: (0..plan.program.nodes.len()).map(|_| None).collect(),
         retained: 0,
         observed: borrowed_data(inputs)?,
     };
-    for &index in &plan.order {
+    for (pos, &index) in plan.order.iter().enumerate() {
         check()?;
-        run.values[index] = Some(run.step(index, inputs, prepared.costs[index], check)?);
+        run.values[index] = Some(run.step(pos, index, inputs, prepared.costs[index], check)?);
+        for &dead in &plan.release[pos] {
+            run.values[dead] = None;
+        }
     }
     check()?;
     run.publish()
@@ -271,18 +454,16 @@ fn native<'a>(batch: &'a Batch, field: &str) -> Result<&'a NativeArray> {
         .and_then(|payload| payload.as_any().downcast_ref::<NativeArray>())
         .ok_or_else(|| invalid(field, "requires native array storage"))
 }
-fn operand<'a>(id: &str, plan: &Plan, values: &'a [Option<Batch>]) -> Result<&'a NativeArray> {
-    native(
-        values[plan.indices[id]]
-            .as_ref()
-            .expect("dependencies were computed"),
-        "nodes.backend",
-    )
+fn operand<'a>(id: &str, plan: &Plan, values: &'a [Option<Slot>]) -> Result<&'a NativeArray> {
+    values[plan.indices[id]]
+        .as_ref()
+        .expect("dependencies were computed")
+        .as_native()
 }
 fn evaluate(
     node: &Node,
     plan: &Plan,
-    values: &[Option<Batch>],
+    values: &[Option<Slot>],
     options: &ArrayExecutionOptions,
     check: Check<'_>,
 ) -> Result<NativeArray> {
@@ -604,5 +785,151 @@ mod reservation_tests {
             matches!(error, crate::CalcFlowError::InvalidArgument{field,message} if field=="outputs.bytes" && message.contains("41 bytes reserved for native static inputs"))
         );
         assert_eq!(plan.program.execution.max_allocation_bytes, 64);
+    }
+
+    fn build_fused_test_program(dtype: DType) -> Program {
+        Program {
+            ir_version: 2,
+            inputs: vec![
+                Input {
+                    name: "a".into(),
+                    dtype,
+                    shape: vec![None],
+                },
+                Input {
+                    name: "b".into(),
+                    dtype,
+                    shape: vec![None],
+                },
+            ],
+            nodes: vec![
+                Node::Input {
+                    id: "a".into(),
+                    name: "a".into(),
+                },
+                Node::Input {
+                    id: "b".into(),
+                    name: "b".into(),
+                },
+                Node::Binary {
+                    id: "t1".into(),
+                    function: Binary::Add,
+                    left: "a".into(),
+                    right: "b".into(),
+                },
+                Node::Binary {
+                    id: "t2".into(),
+                    function: Binary::Subtract,
+                    left: "a".into(),
+                    right: "b".into(),
+                },
+                Node::Binary {
+                    id: "t3".into(),
+                    function: Binary::Multiply,
+                    left: "t1".into(),
+                    right: "t2".into(),
+                },
+                Node::Unary {
+                    id: "out".into(),
+                    function: Unary::Abs,
+                    input: "t3".into(),
+                },
+            ],
+            outputs: vec![Output {
+                name: "output".into(),
+                node: "out".into(),
+                assertion: None,
+            }],
+            execution: Execution::default(),
+        }
+    }
+
+    fn build_fused_test_inputs(dtype: DType, len: usize) -> BTreeMap<String, Batch> {
+        let wrap = |arr| Batch::external(Arc::new(arr), BatchMetadata::default()).unwrap();
+        match dtype {
+            DType::Float64 => {
+                let a: Vec<f64> = (0..len)
+                    .map(|i| f64::from(u16::try_from(i % 97).unwrap()) * 0.25 - 5.0)
+                    .collect();
+                let b: Vec<f64> = (0..len)
+                    .map(|i| f64::from(u16::try_from(i % 31).unwrap()) * 0.5 + 1.0)
+                    .collect();
+                BTreeMap::from([
+                    (
+                        "a".into(),
+                        wrap(NativeArray::from_f64(a, vec![len], None).unwrap()),
+                    ),
+                    (
+                        "b".into(),
+                        wrap(NativeArray::from_f64(b, vec![len], None).unwrap()),
+                    ),
+                ])
+            }
+            DType::Float32 => {
+                let a: Vec<f32> = (0..len)
+                    .map(|i| f32::from(u16::try_from(i % 97).unwrap()) * 0.25 - 5.0)
+                    .collect();
+                let b: Vec<f32> = (0..len)
+                    .map(|i| f32::from(u16::try_from(i % 31).unwrap()) * 0.5 + 1.0)
+                    .collect();
+                BTreeMap::from([
+                    (
+                        "a".into(),
+                        wrap(NativeArray::from_f32(a, vec![len], None).unwrap()),
+                    ),
+                    (
+                        "b".into(),
+                        wrap(NativeArray::from_f32(b, vec![len], None).unwrap()),
+                    ),
+                ])
+            }
+            DType::Bool => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn p9_s35_provider_fused_f64_and_f32_match_unfused_exact_bits() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+
+        let len = 4096_usize;
+        for dtype in [DType::Float64, DType::Float32] {
+            let plan = infer::plan(build_fused_test_program(dtype)).unwrap();
+            assert!(
+                plan.fused.is_some(),
+                "expected provider plan to fuse {dtype:?}"
+            );
+            let unfused_plan = Plan {
+                program: plan.program.clone(),
+                order: plan.order.clone(),
+                indices: plan.indices.clone(),
+                release: plan.release.clone(),
+                fused: None,
+            };
+            let inputs = build_fused_test_inputs(dtype, len);
+            let prep_fused = prepare(&plan, &inputs).unwrap();
+            let prep_unfused = prepare(&unfused_plan, &inputs).unwrap();
+            let fused_out = run(&plan, &inputs, &prep_fused, &mut || Ok(())).unwrap();
+            let unfused_out = run(&unfused_plan, &inputs, &prep_unfused, &mut || Ok(())).unwrap();
+            let fa = native(&fused_out["output"], "out").unwrap();
+            let ua = native(&unfused_out["output"], "out").unwrap();
+            match dtype {
+                DType::Float64 => {
+                    let lhs = fa.as_arrow().as_primitive::<Float64Type>().values();
+                    let rhs = ua.as_arrow().as_primitive::<Float64Type>().values();
+                    for i in 0..len {
+                        assert_eq!(lhs[i].to_bits(), rhs[i].to_bits());
+                    }
+                }
+                DType::Float32 => {
+                    let lhs = fa.as_arrow().as_primitive::<Float32Type>().values();
+                    let rhs = ua.as_arrow().as_primitive::<Float32Type>().values();
+                    for i in 0..len {
+                        assert_eq!(lhs[i].to_bits(), rhs[i].to_bits());
+                    }
+                }
+                DType::Bool => unreachable!(),
+            }
+        }
     }
 }

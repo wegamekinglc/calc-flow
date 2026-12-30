@@ -14,10 +14,31 @@ use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyAny, PyTuple},
+    sync::PyOnceLock,
+    types::{PyAny, PyModule, PyTuple},
 };
 
 use crate::config::{PythonRoot, UdfCatalogMetadata};
+
+struct UdfPyArrowTypes {
+    arrow: Py<PyModule>,
+    array_type: Py<PyAny>,
+    scalar_type: Py<PyAny>,
+    array_ctor: Py<PyAny>,
+}
+
+fn udf_pyarrow_types(py: Python<'_>) -> PyResult<&'static UdfPyArrowTypes> {
+    static TYPES: PyOnceLock<UdfPyArrowTypes> = PyOnceLock::new();
+    TYPES.get_or_try_init(py, || {
+        let arrow = py.import(intern!(py, "pyarrow"))?;
+        Ok(UdfPyArrowTypes {
+            array_type: arrow.getattr(intern!(py, "Array"))?.unbind(),
+            scalar_type: arrow.getattr(intern!(py, "Scalar"))?.unbind(),
+            array_ctor: arrow.getattr(intern!(py, "array"))?.unbind(),
+            arrow: arrow.unbind(),
+        })
+    })
+}
 
 const MAX_UDF_ARGUMENTS: usize = 64;
 
@@ -219,12 +240,21 @@ fn invoke_python_udf(
     let (callback_arguments, length, all_scalar) =
         normalize_arguments(identity, expected_inputs, argument_count, arguments)?;
     Python::attach(|py| {
-        let py_arguments = callback_arguments
-            .into_iter()
-            .map(|array| arrow_compat::export_array(py, array.as_ref()))
-            .collect::<PyResult<Vec<_>>>()?;
-        let tuple = PyTuple::new(py, py_arguments)?;
-        let output = root.object().call1(py, tuple)?;
+        let output = match callback_arguments.as_slice() {
+            [] => root.object().call0(py)?,
+            [single] => {
+                let arg = arrow_compat::export_array(py, single.as_ref())?;
+                root.object().call1(py, (arg,))?
+            }
+            many => {
+                let py_arguments = many
+                    .iter()
+                    .map(|array| arrow_compat::export_array(py, array.as_ref()))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let tuple = PyTuple::new(py, py_arguments)?;
+                root.object().call1(py, tuple)?
+            }
+        };
         python_output_to_columnar(py, output.bind(py), expected_return, length, all_scalar)
             .map_err(PyValueError::new_err)
     })
@@ -256,18 +286,20 @@ fn normalize_arguments(
             arguments.len()
         ));
     }
-    let array_lengths = arguments
-        .iter()
-        .filter_map(|value| match value {
-            ColumnarValue::Array(array) => Some(array.len()),
-            ColumnarValue::Scalar(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let length = array_lengths.first().copied().unwrap_or(1);
-    if array_lengths.iter().any(|candidate| *candidate != length) {
-        return Err(format!("{identity} received arrays with unequal lengths"));
+    let mut expected_len: Option<usize> = None;
+    for value in arguments {
+        if let ColumnarValue::Array(array) = value {
+            if let Some(prev) = expected_len {
+                if array.len() != prev {
+                    return Err(format!("{identity} received arrays with unequal lengths"));
+                }
+            } else {
+                expected_len = Some(array.len());
+            }
+        }
     }
-    let all_scalar = array_lengths.is_empty();
+    let length = expected_len.unwrap_or(1);
+    let all_scalar = expected_len.is_none();
     let arrays = arguments
         .iter()
         .zip(expected_inputs)
@@ -326,28 +358,23 @@ fn python_output_to_columnar(
     length: usize,
     scalar_mode: bool,
 ) -> Result<ColumnarValue, String> {
-    let pyarrow = py
-        .import(intern!(py, "pyarrow"))
-        .map_err(|error| error.to_string())?;
-    let array_type = pyarrow
-        .getattr(intern!(py, "Array"))
-        .map_err(|error| error.to_string())?;
-    let scalar_type = pyarrow
-        .getattr(intern!(py, "Scalar"))
-        .map_err(|error| error.to_string())?;
+    let types = udf_pyarrow_types(py).map_err(|error| error.to_string())?;
+    let pyarrow = types.arrow.bind(py);
+    let array_type = types.array_type.bind(py);
+    let scalar_type = types.scalar_type.bind(py);
     let (array, scalar_result) = if output
-        .is_instance(&array_type)
+        .is_instance(array_type)
         .map_err(|error| error.to_string())?
     {
         let imported = arrow_compat::import_array(output).map_err(|error| error.to_string())?;
         (imported, false)
     } else {
-        if arrow_compat::is_arrow_stream(output, &pyarrow).map_err(|error| error.to_string())? {
+        if arrow_compat::is_arrow_stream(output, pyarrow).map_err(|error| error.to_string())? {
             return Err(
                 "output must be a PyArrow array or scalar, not a chunked/table value".into(),
             );
         }
-        let value = python_scalar_value(output, &scalar_type, expected_type)?;
+        let value = python_scalar_value(output, scalar_type, expected_type)?;
         let data_type =
             arrow_compat::export_data_type(py, expected_type).map_err(|error| error.to_string())?;
         let values = pyo3::types::PyList::new(py, [value]).map_err(|error| error.to_string())?;
@@ -355,9 +382,10 @@ fn python_output_to_columnar(
         keyword_arguments
             .set_item(intern!(py, "type"), data_type)
             .map_err(|error| error.to_string())?;
-        let converted = pyarrow
-            .getattr(intern!(py, "array"))
-            .and_then(|constructor| constructor.call((values,), Some(&keyword_arguments)))
+        let converted = types
+            .array_ctor
+            .bind(py)
+            .call((values,), Some(&keyword_arguments))
             .map_err(|error| error.to_string())?;
         let imported = arrow_compat::import_array(&converted).map_err(|error| error.to_string())?;
         (imported, true)

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use smallvec::SmallVec;
+
 use super::{
-    super::{ArrayView, EwmaOptions, RollingMeanOptions, invalid},
+    super::{ArrayView, EwmaOptions, RollingMeanOptions, invalid, prepared::FusedFloatGraph},
     ir::{Binary, DType, Node, Program, Reduce, Unary},
 };
 use crate::Result;
@@ -9,7 +11,7 @@ use crate::Result;
 pub(super) use super::shape::Shape;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Descriptor {
+pub(in crate::array) struct Descriptor {
     pub dtype: DType,
     pub shape: Shape,
     pub nullable: bool,
@@ -20,6 +22,8 @@ pub(super) struct Plan {
     pub program: Program,
     pub order: Vec<usize>,
     pub indices: BTreeMap<String, usize>,
+    pub release: Vec<SmallVec<[usize; 4]>>,
+    pub fused: Option<FusedFloatGraph>,
 }
 
 pub(super) fn plan(program: Program) -> Result<Plan> {
@@ -33,10 +37,51 @@ pub(super) fn plan(program: Program) -> Result<Plan> {
         program,
         order: Vec::new(),
         indices,
+        release: Vec::new(),
+        fused: None,
     };
     plan.order = topology(&plan)?;
-    validate_outputs(&plan)?;
+    let descriptors = validate_outputs(&plan)?;
+    plan.release = compute_release_schedule(&plan);
+    plan.fused = FusedFloatGraph::try_compile_provider(
+        &plan.program,
+        &plan.order,
+        &plan.indices,
+        &descriptors,
+    );
     Ok(plan)
+}
+
+fn compute_release_schedule(plan: &Plan) -> Vec<SmallVec<[usize; 4]>> {
+    let node_count = plan.program.nodes.len();
+    let mut pinned = vec![false; node_count];
+    for (idx, node) in plan.program.nodes.iter().enumerate() {
+        if matches!(node, Node::Input { .. }) {
+            pinned[idx] = true;
+        }
+    }
+    for output in &plan.program.outputs {
+        if let Some(&idx) = plan.indices.get(&output.node) {
+            pinned[idx] = true;
+        }
+    }
+    let mut last_use: Vec<Option<usize>> = vec![None; node_count];
+    for (pos, &node_idx) in plan.order.iter().enumerate().rev() {
+        for reference in plan.program.nodes[node_idx].references() {
+            if let Some(&dep) = plan.indices.get(reference)
+                && !pinned[dep]
+            {
+                last_use[dep].get_or_insert(pos);
+            }
+        }
+    }
+    let mut release = vec![SmallVec::new(); plan.order.len()];
+    for (node_idx, step_pos) in last_use.into_iter().enumerate() {
+        if let Some(pos) = step_pos {
+            release[pos].push(node_idx);
+        }
+    }
+    release
 }
 
 fn topology(plan: &Plan) -> Result<Vec<usize>> {
@@ -62,7 +107,7 @@ fn topology(plan: &Plan) -> Result<Vec<usize>> {
     Ok(sorted)
 }
 
-fn validate_outputs(plan: &Plan) -> Result<()> {
+fn validate_outputs(plan: &Plan) -> Result<Vec<Descriptor>> {
     let inputs = abstract_inputs(plan);
     let descriptors = infer(plan, &inputs)?;
     for output in &plan.program.outputs {
@@ -79,7 +124,7 @@ fn validate_outputs(plan: &Plan) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(descriptors)
 }
 
 pub(super) fn query_outputs(plan: &Plan) -> Result<crate::JsonMap> {

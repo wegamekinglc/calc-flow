@@ -1,5 +1,5 @@
-//! Dense finite `Float64` fast paths and exact rebuild-boundary parallelism for
-//! `rolling_mean`.
+//! Dense finite `Float64` and `Float32` fast paths and exact rebuild-boundary
+//! parallelism for `rolling_mean`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,13 +14,43 @@ use crate::{
 
 const MIN_PARALLEL_LEN: usize = 131_072;
 
+trait FloatSample: Copy + Sync {
+    fn to_f64(self) -> f64;
+    fn is_finite_sample(self) -> bool;
+}
+
+impl FloatSample for f64 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+
+    #[inline]
+    fn is_finite_sample(self) -> bool {
+        const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+        (self.to_bits() & EXP_MASK) != EXP_MASK
+    }
+}
+
+impl FloatSample for f32 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    #[inline]
+    fn is_finite_sample(self) -> bool {
+        const EXP_MASK: u32 = 0x7f80_0000;
+        (self.to_bits() & EXP_MASK) != EXP_MASK
+    }
+}
+
 #[inline]
-fn all_finite(values: &[f64]) -> bool {
-    const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+fn all_finite<T: FloatSample>(values: &[T]) -> bool {
     for chunk in values.chunks(64) {
         let mut bad = false;
         for &value in chunk {
-            bad |= (value.to_bits() & EXP_MASK) == EXP_MASK;
+            bad |= !value.is_finite_sample();
         }
         if bad {
             return false;
@@ -70,8 +100,8 @@ fn valid_start(len: usize, window: usize, min_periods: u64) -> usize {
     reason = "matches FloatSummary::mean exact Float64 denominator conversion"
 )]
 #[inline]
-fn step_finite_row(
-    values: &[f64],
+fn step_finite_row<T: FloatSample>(
+    values: &[T],
     index: usize,
     window: usize,
     cadence: usize,
@@ -79,17 +109,17 @@ fn step_finite_row(
     since_rebuild: &mut usize,
 ) -> f64 {
     if index < window {
-        sum.add(values[index]);
+        sum.add(values[index].to_f64());
     } else {
-        sum.pair(values[index], values[index - window]);
+        sum.pair(values[index].to_f64(), values[index - window].to_f64());
     }
     *since_rebuild += 1;
     let start = (index + 1).saturating_sub(window);
     if *since_rebuild >= cadence {
-        sum.rebuild(values[start..=index].iter().copied());
+        sum.rebuild(values[start..=index].iter().map(|&v| v.to_f64()));
         *since_rebuild = 0;
     } else if !sum_is_finite(sum) {
-        sum.rebuild(values[start..=index].iter().copied());
+        sum.rebuild(values[start..=index].iter().map(|&v| v.to_f64()));
     }
     let count = (index + 1).min(window);
     sum.read() / count as f64
@@ -99,8 +129,8 @@ fn step_finite_row(
     clippy::cast_precision_loss,
     reason = "matches FloatSummary::mean exact Float64 denominator conversion"
 )]
-fn eval_steady_block(
-    values: &[f64],
+fn eval_steady_block<T: FloatSample>(
+    values: &[T],
     block_start: usize,
     block_end: usize,
     window: usize,
@@ -123,19 +153,19 @@ fn eval_steady_block(
         .zip(leaving)
         .enumerate()
     {
-        sum.pair(enter, leave);
+        sum.pair(enter.to_f64(), leave.to_f64());
         let (sv, se) = sum.raw_parts();
         if sv.is_finite() && se.is_finite() {
             *out = (sv + se) / denom;
         } else {
             let abs = block_start + offset;
-            sum.rebuild(values[abs + 1 - window..=abs].iter().copied());
+            sum.rebuild(values[abs + 1 - window..=abs].iter().map(|&v| v.to_f64()));
             *out = sum.read() / denom;
         }
     }
     if is_full_cadence {
         let abs = block_end - 1;
-        sum.rebuild(values[abs + 1 - window..=abs].iter().copied());
+        sum.rebuild(values[abs + 1 - window..=abs].iter().map(|&v| v.to_f64()));
         dst[cadence - 1] = sum.read() / denom;
     }
 }
@@ -150,8 +180,8 @@ struct DensePlan {
 /// Evaluates `start..end` assuming `start >= window` and `start % cadence == 0`,
 /// starting from an exact rebuild of `values[start - window..start]`.
 /// Returns `false` if any input value in `start - window..end` is non-finite.
-fn eval_steady_aligned(
-    values: &[f64],
+fn eval_steady_aligned<T: FloatSample>(
+    values: &[T],
     range: std::ops::Range<usize>,
     plan: DensePlan,
     dst: &mut [f64],
@@ -162,7 +192,11 @@ fn eval_steady_aligned(
         return false;
     }
     let mut sum = SumFamily::default();
-    sum.rebuild(values[start - plan.window..start].iter().copied());
+    sum.rebuild(
+        values[start - plan.window..start]
+            .iter()
+            .map(|&v| v.to_f64()),
+    );
     let mut cursor = start;
     while cursor < end {
         if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -187,8 +221,8 @@ fn eval_steady_aligned(
     true
 }
 
-fn eval_prefix_range(
-    values: &[f64],
+fn eval_prefix_range<T: FloatSample>(
+    values: &[T],
     end: usize,
     plan: DensePlan,
     dst: &mut [f64],
@@ -227,7 +261,11 @@ fn eval_prefix_range(
     true
 }
 
-fn eval_dense_parallel(values: &[f64], plan: DensePlan, lanes: usize) -> Option<Vec<f64>> {
+fn eval_dense_parallel<T: FloatSample>(
+    values: &[T],
+    plan: DensePlan,
+    lanes: usize,
+) -> Option<Vec<f64>> {
     let len = values.len();
     let min_first = plan.window.div_ceil(plan.cadence) * plan.cadence;
     let target = len.div_ceil(lanes).div_ceil(plan.cadence) * plan.cadence;
@@ -259,8 +297,8 @@ fn eval_dense_parallel(values: &[f64], plan: DensePlan, lanes: usize) -> Option<
     (!nonfinite.load(Ordering::Relaxed)).then_some(output)
 }
 
-fn eval_dense_checked(
-    values: &[f64],
+fn eval_dense_checked<T: FloatSample>(
+    values: &[T],
     window: usize,
     min_periods: u64,
     check: &mut dyn FnMut() -> Result<()>,
@@ -283,31 +321,36 @@ fn eval_dense_checked(
     Ok(output)
 }
 
-fn dense_f64_values(input: FloatView<'_>) -> Option<&[f64]> {
-    if input.is_empty() || input.validity().is_some_and(|v| v.null_count() != 0) {
-        return None;
-    }
-    let FloatValues::Float64(values) = input.values() else {
-        return None;
-    };
-    Some(values)
-}
-
-/// Attempts the dense finite `Float64` fast path for `rolling_mean`.
+/// Attempts the dense finite `Float64` or `Float32` fast path for `rolling_mean`.
 ///
-/// Returns `None` when nulls, non-finite values, `Float32`, or degenerate
-/// window sizes require the general `MeanKernel` fallback.
-pub(super) fn try_rolling_mean_dense_f64(
+/// Returns `None` when nulls, non-finite values, or degenerate window sizes
+/// require the general `MeanKernel` fallback.
+pub(super) fn try_rolling_mean_dense(
     input: FloatView<'_>,
     options: RollingMeanOptions,
     execution: &ArrayExecutionOptions,
     check: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Option<Result<NativeArray>> {
-    let values = dense_f64_values(input)?;
-    let window = usize::try_from(options.window()).ok()?;
-    if window < 2 || window > values.len() {
+    if input.is_empty() || input.validity().is_some_and(|v| v.null_count() != 0) {
         return None;
     }
+    let window = usize::try_from(options.window()).ok()?;
+    if window < 2 || window > input.len() {
+        return None;
+    }
+    match input.values() {
+        FloatValues::Float64(values) => try_dense_slice(values, options, window, execution, check),
+        FloatValues::Float32(values) => try_dense_slice(values, options, window, execution, check),
+    }
+}
+
+fn try_dense_slice<T: FloatSample>(
+    values: &[T],
+    options: RollingMeanOptions,
+    window: usize,
+    execution: &ArrayExecutionOptions,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Option<Result<NativeArray>> {
     if let Some(check) = check {
         all_finite(values).then(|| run_dense_checked(values, options, window, execution, check))
     } else {
@@ -315,8 +358,8 @@ pub(super) fn try_rolling_mean_dense_f64(
     }
 }
 
-fn run_dense_checked(
-    values: &[f64],
+fn run_dense_checked<T: FloatSample>(
+    values: &[T],
     options: RollingMeanOptions,
     window: usize,
     execution: &ArrayExecutionOptions,
@@ -335,8 +378,8 @@ fn run_dense_checked(
     )
 }
 
-fn run_dense_unchecked(
-    values: &[f64],
+fn run_dense_unchecked<T: FloatSample>(
+    values: &[T],
     options: RollingMeanOptions,
     window: usize,
     execution: &ArrayExecutionOptions,
@@ -403,6 +446,34 @@ mod tests {
                         "mismatch window={window} min_periods={min_periods} row={i}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn p9_s35_dense_f32_rolling_mean_matches_scalar_kernel_bits() {
+        let len = 150_017_usize;
+        let values: Vec<f32> = (0..len)
+            .map(|i| f32::from(u16::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        let view = FloatView::from_f32(&values);
+        let exec = ArrayExecutionOptions::default();
+        let options = RollingMeanOptions::new(20)
+            .unwrap()
+            .with_min_periods(5)
+            .unwrap();
+        let actual = crate::array::rolling_mean(view, options, &exec).unwrap();
+        let (win_usize, cap) = allocation_plan(len, options, &exec).unwrap();
+        let expected = evaluate(view, options, win_usize, cap, &mut || Ok(())).unwrap();
+        let actual_arr = actual.as_arrow().as_primitive::<Float64Type>();
+        let expected_arr = expected.as_arrow().as_primitive::<Float64Type>();
+        assert_eq!(actual_arr.nulls(), expected_arr.nulls());
+        for i in 0..len {
+            if expected_arr.is_valid(i) {
+                assert_eq!(
+                    actual_arr.value(i).to_bits(),
+                    expected_arr.value(i).to_bits()
+                );
             }
         }
     }

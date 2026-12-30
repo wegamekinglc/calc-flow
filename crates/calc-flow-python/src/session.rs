@@ -313,6 +313,21 @@ impl PyStreamSession {
         self.single_table_to_python(py, output, &emitted)
     }
 
+    fn _push_array(
+        &self,
+        py: Python<'_>,
+        input: &str,
+        values: &Bound<'_, PyAny>,
+        output: &str,
+        expected_dtype: &str,
+        input_path: &str,
+    ) -> PyResult<Py<crate::array::PyNativeArray>> {
+        let batch = native_array_input_batch(values, expected_dtype, input_path)?;
+        let emitted =
+            self.call_native(py, false, move |session| session.push(input, batch, None))?;
+        single_native_array_to_python(py, output, &emitted)
+    }
+
     fn advance(&self, py: Python<'_>, input: &str, watermark_micros: i64) -> PyResult<Py<PyDict>> {
         let watermark = calc_flow::EventTime::from_micros(watermark_micros);
         self.call(py, false, move |session| session.advance(input, watermark))
@@ -416,6 +431,101 @@ fn session_py_err(error: calc_flow::CalcFlowError, failed: bool) -> PyErr {
         }
         _ => crate::error::to_py_err(error),
     }
+}
+
+fn parse_expected_array_dtype(dtype: &str) -> PyResult<calc_flow::array::ArrayDType> {
+    match dtype {
+        "float32" => Ok(calc_flow::array::ArrayDType::Float32),
+        "float64" => Ok(calc_flow::array::ArrayDType::Float64),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported native array dtype {dtype:?}"
+        ))),
+    }
+}
+
+fn validate_native_vector_descriptor(
+    native: &calc_flow::array::NativeArray,
+    expected_dtype: calc_flow::array::ArrayDType,
+    path: &str,
+) -> PyResult<()> {
+    if native.dtype() != expected_dtype {
+        return Err(PyValueError::new_err(format!(
+            "{path}.dtype: native dtype differs from its declaration"
+        )));
+    }
+    if native.shape().len() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{path}.shape: native rank differs from its declaration"
+        )));
+    }
+    Ok(())
+}
+
+fn native_array_input_batch(
+    values: &Bound<'_, PyAny>,
+    expected_dtype: &str,
+    path: &str,
+) -> PyResult<calc_flow::Batch> {
+    let expected = parse_expected_array_dtype(expected_dtype)?;
+    if let Ok(native) = values.cast::<crate::array::PyNativeArray>() {
+        let array = &native.get().inner;
+        validate_native_vector_descriptor(array, expected, path)?;
+        return calc_flow::Batch::external(
+            Arc::new(array.clone()),
+            calc_flow::BatchMetadata::default(),
+        )
+        .map_err(crate::error::to_py_err);
+    }
+    if let Ok(batch) = values.cast::<PyBatch>() {
+        let inner = batch.get().clone_inner()?;
+        if inner.kind() != calc_flow::BatchKind::Array {
+            return Err(PyTypeError::new_err(format!(
+                "{path}.backend: expected a native array payload"
+            )));
+        }
+        let payload = inner.external_payload().map_err(|_| {
+            PyTypeError::new_err(format!("{path}.backend: expected a native array payload"))
+        })?;
+        let Some(array) = payload
+            .as_any()
+            .downcast_ref::<calc_flow::array::NativeArray>()
+        else {
+            return Err(PyTypeError::new_err(format!(
+                "{path}.backend: expected a native array payload"
+            )));
+        };
+        validate_native_vector_descriptor(array, expected, path)?;
+        return Ok(inner);
+    }
+    Err(PyTypeError::new_err(format!(
+        "{path}.backend: expected NativeArray or native array Batch"
+    )))
+}
+
+fn single_native_array_to_python(
+    py: Python<'_>,
+    output_id: &str,
+    output: &calc_flow::SessionOutput,
+) -> PyResult<Py<crate::array::PyNativeArray>> {
+    let batches = output.batches(output_id);
+    let [batch] = batches else {
+        return Err(PyRuntimeError::new_err(format!(
+            "session output {output_id:?} emitted {} batches instead of 1",
+            batches.len()
+        )));
+    };
+    let payload = batch.external_payload().map_err(|_| {
+        PyTypeError::new_err(format!("session output {output_id:?} has no array payload"))
+    })?;
+    let native = payload
+        .as_any()
+        .downcast_ref::<calc_flow::array::NativeArray>()
+        .ok_or_else(|| {
+            PyTypeError::new_err(format!(
+                "session output {output_id:?} has a non-native array payload"
+            ))
+        })?;
+    Py::new(py, crate::array::PyNativeArray::from_inner(native.clone()))
 }
 
 fn table_input_batch(batch: &Bound<'_, PyAny>, path: &str) -> PyResult<calc_flow::Batch> {

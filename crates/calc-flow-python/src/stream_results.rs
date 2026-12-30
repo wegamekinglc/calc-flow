@@ -2,16 +2,17 @@ use std::sync::Arc;
 
 use calc_flow::{Batch, CalcFlowError, Result, StreamSink};
 use parking_lot::Mutex;
-use pyo3::{exceptions::PyRuntimeError, prelude::*};
+use pyo3::{PyTraverseError, PyVisit, exceptions::PyRuntimeError, prelude::*};
 use tokio::sync::mpsc;
 
-use crate::batch::PyBatch;
+use crate::{arrow_compat, batch::PyBatch};
 
 type Output = (String, Batch);
 
 struct NativeResultQueue {
     sender: Mutex<Option<mpsc::Sender<Output>>>,
     receiver: tokio::sync::Mutex<mpsc::Receiver<Output>>,
+    schemas: arrow_compat::OutputSchemaCache,
 }
 
 impl NativeResultQueue {
@@ -33,6 +34,16 @@ fn python_output(py: Python<'_>, output: Output) -> PyResult<(String, Py<PyBatch
     Ok((name, Py::new(py, PyBatch::from_inner(batch))?))
 }
 
+fn python_table_output(
+    py: Python<'_>,
+    schemas: &arrow_compat::OutputSchemaCache,
+    output: Output,
+) -> PyResult<(String, Py<PyAny>)> {
+    let (name, batch) = output;
+    let table = arrow_compat::export_batch_table_cached(py, schemas, &name, &batch)?;
+    Ok((name, table))
+}
+
 #[pymethods]
 impl PyArrowResultQueue {
     #[new]
@@ -47,6 +58,7 @@ impl PyArrowResultQueue {
             inner: Arc::new(NativeResultQueue {
                 sender: Mutex::new(Some(sender)),
                 receiver: tokio::sync::Mutex::new(receiver),
+                schemas: arrow_compat::OutputSchemaCache::default(),
             }),
         })
     }
@@ -68,11 +80,36 @@ impl PyArrowResultQueue {
         }
     }
 
+    fn try_next_table(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
+        let mut receiver =
+            self.inner.receiver.try_lock().map_err(|_| {
+                PyRuntimeError::new_err("native stream result read is already pending")
+            })?;
+        match receiver.try_recv() {
+            Ok(output) => python_table_output(py, &self.inner.schemas, output).map(Some),
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                Ok(None)
+            }
+        }
+    }
+
     fn next_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let queue = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let output = queue.receiver.lock().await.recv().await;
             Python::attach(|py| output.map(|output| python_output(py, output)).transpose())
+        })
+    }
+
+    fn next_table_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let queue = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let output = queue.receiver.lock().await.recv().await;
+            Python::attach(|py| {
+                output
+                    .map(|output| python_table_output(py, &queue.schemas, output))
+                    .transpose()
+            })
         })
     }
 
@@ -83,8 +120,18 @@ impl PyArrowResultQueue {
             let mut receiver = queue.receiver.lock().await;
             receiver.close();
             while receiver.try_recv().is_ok() {}
+            queue.schemas.close();
             Ok::<(), PyErr>(())
         })
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> std::result::Result<(), PyTraverseError> {
+        self.inner.schemas.traverse(&visit)
+    }
+
+    fn __clear__(&self) {
+        self.inner.schemas.clear();
     }
 }
 
