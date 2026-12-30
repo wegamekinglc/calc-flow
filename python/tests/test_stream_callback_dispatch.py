@@ -110,3 +110,197 @@ def test_sink_callback_error_releases_stream_resources(monkeypatch) -> None:
         assert asyncio.all_tasks() == before
 
     asyncio.run(run())
+
+
+def test_direct_binding_dispatch_skips_native_wrapper_coroutines() -> None:
+    import sys
+    from datetime import datetime, timezone
+
+    table = pa.table({"value": [10, 20]})
+    callers: list[str] = []
+    received: list[pa.Table] = []
+
+    class DirectSource:
+        def __init__(self) -> None:
+            self._events = [
+                cf.Data(
+                    cf.Batch.from_pyarrow(table),
+                    cf.Cursor(b"\x00\x01", {"rows": 2, "tag": "a", "nested": [1]}),
+                ),
+                cf.Watermark(datetime(2025, 1, 1, tzinfo=timezone.utc)),
+                cf.Idle(),
+                None,
+            ]
+            self._index = 0
+
+        def capabilities(self) -> cf.SourceCapabilities:
+            return cf.SourceCapabilities(
+                cf.ReplayPositioning.EXACT_PAUSE_REPORT_AND_SEEK,
+                cf.SourceDeliveryCapability.LOSSLESS,
+                16,
+                1 << 20,
+                schema=table.schema,
+                native_watermarks=cf.NativeWatermarkCapability.EMITS_NATIVE,
+            )
+
+        async def open(self, cursor: cf.Cursor | None) -> None:
+            self._index = 0
+
+        async def next(self) -> cf.Data | cf.Watermark | cf.Idle | None:
+            try:
+                caller = sys._getframe(1).f_code.co_name
+            except ValueError:
+                caller = "root"
+            callers.append(f"next:{caller}")
+            event = self._events[self._index]
+            self._index += 1
+            return event
+
+        async def close(self) -> None:
+            return None
+
+    class DirectSink:
+        async def open(self) -> None:
+            return None
+
+        async def write(self, batch: cf.Batch) -> None:
+            try:
+                caller = sys._getframe(1).f_code.co_name
+            except ValueError:
+                caller = "root"
+            callers.append(f"write:{caller}")
+            received.append(batch.to_pyarrow())
+
+        async def close(self) -> None:
+            return None
+
+    async def run() -> None:
+        src = cf.table_input("events", schema=table.schema)
+        plan = cf.Program(
+            "direct-dispatch",
+            mode="stream",
+            inputs=(src,),
+            outputs=(("out", src.select(output=src["value"] + 1)),),
+        ).compile_stream(cf.Runtime())
+        job = await cf.StreamingRunner(
+            plan,
+            {"input": cf.SourceBinding(DirectSource())},
+            {"output": [cf.SinkBinding.ordinary("direct", DirectSink())]},
+            None,
+            config=cf.StreamRuntimeConfig(checkpointing=False),
+        ).start_async()
+        assert (await job.wait_async()).state == "completed"
+
+    asyncio.run(run())
+    assert [t["output"].to_pylist() for t in received] == [[11, 21]]
+    assert all(caller != "next:_native_next" for caller in callers), callers
+    assert all(caller != "write:_native_write" for caller in callers), callers
+
+
+def test_direct_binding_dispatch_handles_suspension_errors_and_source_ids() -> None:
+    import gc
+
+    table = pa.table({"value": [5]})
+
+    class SuspendedSource:
+        def __init__(self, events: list[object]) -> None:
+            self._events = events
+            self._index = 0
+
+        def capabilities(self) -> cf.SourceCapabilities:
+            return cf.SourceCapabilities(
+                cf.ReplayPositioning.EXACT_PAUSE_REPORT_AND_SEEK,
+                cf.SourceDeliveryCapability.LOSSLESS,
+                16,
+                1 << 20,
+                schema=table.schema,
+                native_watermarks=cf.NativeWatermarkCapability.EMITS_NATIVE,
+            )
+
+        async def open(self, cursor: cf.Cursor | None) -> None:
+            self._index = 0
+
+        async def next(self) -> object:
+            await asyncio.sleep(0)
+            gc.collect()
+            event = self._events[self._index]
+            self._index += 1
+            return event
+
+        async def close(self) -> None:
+            return None
+
+    class SuspendedSink:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.fail = fail
+            self.tables: list[pa.Table] = []
+
+        async def open(self) -> None:
+            return None
+
+        async def write(self, batch: cf.Batch) -> None:
+            await asyncio.sleep(0)
+            if self.fail:
+                raise ValueError("direct sink failed")
+            self.tables.append(batch.to_pyarrow())
+
+        async def close(self) -> None:
+            return None
+
+    def compile_plan():
+        src = cf.table_input("events", schema=table.schema)
+        return cf.Program(
+            "direct-suspended",
+            mode="stream",
+            inputs=(src,),
+            outputs=(("out", src.select(output=src["value"] + 1)),),
+        ).compile_stream(cf.Runtime())
+
+    async def run() -> None:
+        sink = SuspendedSink()
+        good_events = [
+            cf.Data(
+                cf.Batch.from_pyarrow(table),
+                cf.Cursor(b"\x01", {"rows": 1}, source_id="input"),
+            ),
+            None,
+        ]
+        job = await cf.StreamingRunner(
+            compile_plan(),
+            {"input": cf.SourceBinding(SuspendedSource(good_events))},
+            {"output": [cf.SinkBinding.ordinary("s", sink)]},
+            None,
+            config=cf.StreamRuntimeConfig(checkpointing=False),
+        ).start_async()
+        assert (await job.wait_async()).state == "completed"
+        assert [t["output"].to_pylist() for t in sink.tables] == [[6]]
+
+        bad_job = await cf.StreamingRunner(
+            compile_plan(),
+            {"input": cf.SourceBinding(SuspendedSource(["bad-event"]))},
+            {"output": [cf.SinkBinding.ordinary("s", SuspendedSink())]},
+            None,
+            config=cf.StreamRuntimeConfig(checkpointing=False),
+        ).start_async()
+        bad_outcome = await bad_job.wait_async()
+        assert bad_outcome.state == "recovery_required"
+        assert any(
+            err.component_kind == "source" and err.component_id == "input"
+            for err in bad_outcome.errors
+        )
+
+        fail_sink_job = await cf.StreamingRunner(
+            compile_plan(),
+            {"input": cf.SourceBinding(SuspendedSource(good_events))},
+            {"output": [cf.SinkBinding.ordinary("s", SuspendedSink(fail=True))]},
+            None,
+            config=cf.StreamRuntimeConfig(checkpointing=False),
+        ).start_async()
+        fail_outcome = await fail_sink_job.wait_async()
+        assert fail_outcome.state == "recovery_required"
+        assert any(
+            err.component_kind == "sink" and err.component_id == "s"
+            for err in fail_outcome.errors
+        )
+
+    asyncio.run(run())
