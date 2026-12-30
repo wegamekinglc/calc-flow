@@ -43,6 +43,10 @@ use parse::{column_index, parse_filters, resolve_column};
 /// Keeps each projected `Float64Array` at 64 KiB (below glibc `M_MMAP_THRESHOLD`)
 /// so warm runs reuse already-faulted heap arenas instead of faulting fresh `mmap` pages.
 const SQL_CHUNK_ROWS: usize = 8_192;
+/// Bounds each coalesced fast-masked filter output below glibc's 128 KiB
+/// `M_MMAP_THRESHOLD` (4 chunks = 32,768 input rows, ~64 KiB/col at 25% pass rate)
+/// so 10M serial scans stay heap-resident without kernel zero-page faults.
+const FAST_FILTER_GROUP_CHUNKS: usize = 4;
 const MIN_PARALLEL_ROWS: usize = 65_536;
 const MAX_LANES: usize = 8;
 
@@ -331,13 +335,15 @@ fn execute_serial(
     chunks: Vec<ProjChunk>,
     metrics: BaselineMetrics,
 ) -> SendableRecordBatchStream {
-    if let Some(fast) = try_eval_fast_group(&work, &schema, &chunks) {
+    if let Some(fast) = try_eval_fast_groups(&work, &schema, &chunks) {
         let records = match fast {
-            Ok(Some(rec)) => {
-                metrics.record_output(rec.num_rows());
-                vec![Ok(rec)]
-            }
-            Ok(None) => Vec::new(),
+            Ok(recs) => recs
+                .into_iter()
+                .map(|rec| {
+                    metrics.record_output(rec.num_rows());
+                    Ok(rec)
+                })
+                .collect(),
             Err(err) => vec![Err(err)],
         };
         return Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(records)));
@@ -435,13 +441,34 @@ fn try_eval_fast_group(
     }
 }
 
+fn try_eval_fast_groups(
+    work: &ProjWork,
+    schema: &SchemaRef,
+    group: &[ProjChunk],
+) -> Option<DataFusionResult<Vec<RecordBatch>>> {
+    if group.len() <= FAST_FILTER_GROUP_CHUNKS {
+        return try_eval_fast_group(work, schema, group)
+            .map(|res| res.map(|opt| opt.into_iter().collect()));
+    }
+    let mut records = Vec::with_capacity(group.len().div_ceil(FAST_FILTER_GROUP_CHUNKS));
+    for sub in group.chunks(FAST_FILTER_GROUP_CHUNKS) {
+        let res = try_eval_fast_group(work, schema, sub)?;
+        match res {
+            Ok(Some(rec)) => records.push(rec),
+            Ok(None) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    Some(Ok(records))
+}
+
 fn eval_group(
     work: &ProjWork,
     schema: &SchemaRef,
     group: &[ProjChunk],
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    if let Some(fast) = try_eval_fast_group(work, schema, group) {
-        return Ok(fast?.into_iter().collect());
+    if let Some(fast) = try_eval_fast_groups(work, schema, group) {
+        return fast;
     }
     let mut records = Vec::with_capacity(group.len());
     for chunk in group {
@@ -650,5 +677,85 @@ fn eval_column_selected(
             &selection.indices,
         )),
         other => eval_typed_expr_selected(batch, other, &selection.indices),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::{
+        array::{Float64Array, UInt64Array},
+        datatypes::{DataType, Field},
+    };
+
+    use super::*;
+    use crate::operator::expression::native_batch::ir::{CmpOp, UIntArith, UIntExpr};
+
+    fn make_filter_work(rows: usize, pred: BoolExpr, with_null: bool) -> (ProjWork, SchemaRef) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::UInt64, with_null),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let seq: ArrayRef = if with_null {
+            Arc::new(
+                (0..rows as u64)
+                    .map(|v| (v != 0).then_some(v))
+                    .collect::<UInt64Array>(),
+            )
+        } else {
+            Arc::new(UInt64Array::from_iter_values(0..rows as u64))
+        };
+        let price: ArrayRef = Arc::new(Float64Array::from_iter_values(
+            (0..rows).map(|i| 100.0 + f64::from(u32::try_from(i).unwrap())),
+        ));
+        let rec = RecordBatch::try_new(Arc::clone(&schema), vec![seq, price]).unwrap();
+        let work = ProjWork {
+            batches: Arc::from([rec]),
+            columns: Arc::from([ProjColumn::Input(0), ProjColumn::Input(1)]),
+            filter: Some(Arc::new(pred)),
+            multi_output: None,
+        };
+        (work, schema)
+    }
+
+    #[test]
+    fn p9_fix_fast_masked_filter_subgroups_large_serial_scans() {
+        let mod_eq = |expected: u64| BoolExpr::CmpU64 {
+            op: CmpOp::Eq,
+            left: Box::new(UIntExpr::Binary {
+                op: UIntArith::Rem,
+                left: Box::new(UIntExpr::Col(0)),
+                right: Box::new(UIntExpr::Lit(4)),
+            }),
+            right: Box::new(UIntExpr::Lit(expected)),
+        };
+
+        let (work, schema) = make_filter_work(40_960, mod_eq(0), false);
+        let chunks = build_chunks(&work.batches);
+        assert_eq!(chunks.len(), 5);
+        let recs = try_eval_fast_groups(&work, &schema, &chunks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recs.len(), 2);
+        let total: usize = recs.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 10_240);
+
+        let (small, small_schema) = make_filter_work(8_192, mod_eq(0), false);
+        let small_chunks = build_chunks(&small.batches);
+        let small_recs = try_eval_fast_groups(&small, &small_schema, &small_chunks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(small_recs.len(), 1);
+        assert_eq!(small_recs[0].num_rows(), 2_048);
+
+        let (empty_work, empty_schema) = make_filter_work(40_960, mod_eq(5), false);
+        let empty_chunks = build_chunks(&empty_work.batches);
+        let empty_recs = try_eval_fast_groups(&empty_work, &empty_schema, &empty_chunks)
+            .unwrap()
+            .unwrap();
+        assert!(empty_recs.is_empty());
+
+        let (null_work, null_schema) = make_filter_work(40_960, mod_eq(0), true);
+        let null_chunks = build_chunks(&null_work.batches);
+        assert!(try_eval_fast_groups(&null_work, &null_schema, &null_chunks).is_none());
     }
 }

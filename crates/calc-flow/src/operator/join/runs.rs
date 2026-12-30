@@ -807,9 +807,18 @@ struct SideUpdate {
     bytes: usize,
 }
 
+fn incoming_expiration_capacity(side: &Side, added_rows: usize) -> Result<usize> {
+    if side.live_expiration_len() == 0 && added_rows > side.expiration.capacity() {
+        expiration_target_capacity(added_rows)
+    } else {
+        Ok(added_rows)
+    }
+}
+
 fn incoming_locators(
     runs: &[Arc<Run>],
     rows: usize,
+    expiration_cap: usize,
 ) -> (
     impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
     Vec<LocatorEntry>,
@@ -817,7 +826,7 @@ fn incoming_locators(
     let dense_limit = rows.saturating_mul(2).min(MAX_DENSE_INCOMING_GROUPS);
     let mut dense = Vec::<Vec<LocatorEntry>>::new();
     let mut sparse = BTreeMap::<GroupId, Vec<LocatorEntry>>::new();
-    let mut expiration = Vec::with_capacity(rows);
+    let mut expiration = Vec::with_capacity(expiration_cap);
     for entry in runs.iter().flat_map(|run| run.entries()) {
         let index = entry.group.index();
         if index < dense_limit {
@@ -990,7 +999,9 @@ impl SideUpdate {
         workers: usize,
     ) -> Result<Self> {
         let (rows, added_rows, run_bytes) = Self::count_runs(side, &runs)?;
-        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
+        let expiration_cap = incoming_expiration_capacity(side, added_rows)?;
+        let (grouped, mut expiration_entries) =
+            incoming_locators(&runs, added_rows, expiration_cap);
         if expiration_entries
             .windows(2)
             .any(|pair| pair[0].identity() >= pair[1].identity())
@@ -1017,7 +1028,9 @@ impl SideUpdate {
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<Self> {
         let (rows, added_rows, run_bytes) = Self::count_runs(side, &runs)?;
-        let (grouped, mut expiration_entries) = incoming_locators(&runs, added_rows);
+        let expiration_cap = incoming_expiration_capacity(side, added_rows)?;
+        let (grouped, mut expiration_entries) =
+            incoming_locators(&runs, added_rows, expiration_cap);
         if expiration_entries
             .windows(2)
             .any(|pair| pair[0].identity() >= pair[1].identity())
@@ -3253,33 +3266,27 @@ fn expiration_target_capacity(rows: usize) -> Result<usize> {
         .ok_or_else(|| run_error("state expiration capacity overflowed"))
 }
 
-fn plan_append_expiration(
+fn adopt_empty_expiration(
     side: &Side,
     incoming: Vec<LocatorEntry>,
 ) -> Result<(ExpirationUpdate, usize, usize)> {
-    #[cfg(test)]
-    MERGE_VISITS.with(|count| count.set(count.get() + incoming.len()));
-    let needed_active = side
-        .live_expiration_len()
-        .checked_add(incoming.len())
-        .ok_or_else(|| run_error("state expiration length overflowed"))?;
-    let cap = side.expiration.capacity();
-    if side.expiration.len().saturating_add(incoming.len()) <= cap {
-        let update = ExpirationUpdate::Append {
-            entries: incoming,
-            target_cap: cap,
-            compact_in_place: false,
-        };
-        return Ok((update, 0, 0));
-    }
-    if side.expiration_head > 0 && needed_active <= cap {
-        let update = ExpirationUpdate::Append {
-            entries: incoming,
-            target_cap: cap,
-            compact_in_place: true,
-        };
-        return Ok((update, 0, 0));
-    }
+    let adopted = VecDeque::from(incoming);
+    let new_bytes = adopted
+        .capacity()
+        .checked_mul(size_of::<LocatorEntry>())
+        .ok_or_else(|| run_error("state expiration charge overflowed"))?;
+    Ok((
+        ExpirationUpdate::Replace(adopted),
+        new_bytes,
+        side.expiration_charge(),
+    ))
+}
+
+fn grow_append_expiration(
+    side: &Side,
+    incoming: Vec<LocatorEntry>,
+    needed_active: usize,
+) -> Result<(ExpirationUpdate, usize, usize)> {
     let target_cap = expiration_target_capacity(needed_active)?;
     let new_bytes = target_cap
         .checked_mul(size_of::<LocatorEntry>())
@@ -3293,6 +3300,32 @@ fn plan_append_expiration(
         new_bytes,
         side.expiration_charge(),
     ))
+}
+
+fn plan_append_expiration(
+    side: &Side,
+    incoming: Vec<LocatorEntry>,
+) -> Result<(ExpirationUpdate, usize, usize)> {
+    #[cfg(test)]
+    MERGE_VISITS.with(|count| count.set(count.get() + incoming.len()));
+    let cap = side.expiration.capacity();
+    if side.live_expiration_len() == 0 && incoming.len() > cap {
+        return adopt_empty_expiration(side, incoming);
+    }
+    let needed_active = side
+        .live_expiration_len()
+        .checked_add(incoming.len())
+        .ok_or_else(|| run_error("state expiration length overflowed"))?;
+    let compact_in_place = side.expiration.len().saturating_add(incoming.len()) > cap;
+    if !compact_in_place || (side.expiration_head > 0 && needed_active <= cap) {
+        let update = ExpirationUpdate::Append {
+            entries: incoming,
+            target_cap: cap,
+            compact_in_place,
+        };
+        return Ok((update, 0, 0));
+    }
+    grow_append_expiration(side, incoming, needed_active)
 }
 
 fn plan_expiration_update(
@@ -4037,4 +4070,41 @@ fn uniform_windows_clip_every_position_and_check_time_coverage() {
     incoming.times[2] = EventTime::from_micros(10);
     incoming.groups[0] = GroupId::new(3).unwrap();
     assert!(Probe::uniform_fanout(side, &incoming, bounds, false).is_none());
+}
+
+#[test]
+fn p9_fix_empty_side_adopts_expiration_vec_without_copy() {
+    let side = Side::empty();
+    let cap = incoming_expiration_capacity(&side, 10_000).unwrap();
+    assert_eq!(cap, 16_384);
+    let mut incoming = Vec::with_capacity(cap);
+    for i in 0..10_000u64 {
+        incoming.push(LocatorEntry {
+            group: GroupId::new(usize::try_from(i % 64).unwrap()).unwrap(),
+            time: EventTime::from_micros(i64::try_from(i).unwrap()),
+            row_id: i,
+            locator: RowLocator {
+                run: RunId(0),
+                row: u16::try_from(i % 4_096).unwrap(),
+                witnessed: false,
+            },
+        });
+    }
+    let original_ptr = incoming.as_ptr();
+    let original_cap = incoming.capacity();
+    let (update, new_bytes, replaced_bytes) = plan_append_expiration(&side, incoming).unwrap();
+    assert_eq!(replaced_bytes, 0);
+    assert_eq!(new_bytes, original_cap * size_of::<LocatorEntry>());
+    match update {
+        ExpirationUpdate::Replace(deque) => {
+            assert_eq!(deque.len(), 10_000);
+            assert_eq!(deque.capacity(), original_cap);
+            assert_eq!(deque.as_slices().0.as_ptr(), original_ptr);
+        }
+        ExpirationUpdate::Append { .. } => {
+            panic!(
+                "empty side must adopt incoming Vec directly without copying into a new VecDeque"
+            )
+        }
+    }
 }

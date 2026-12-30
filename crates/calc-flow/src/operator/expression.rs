@@ -1413,4 +1413,92 @@ mod tests {
             expected.table_payload().unwrap().batches()
         );
     }
+
+    #[tokio::test]
+    async fn p9_fix_sync_scaled_projection_keeps_single_record_batch() {
+        use std::collections::BTreeSet;
+
+        use datafusion::arrow::array::{Float64Array, UInt64Array};
+
+        use crate::{CancellationToken, EdgeBudget, StreamJobContext};
+
+        struct Metrics;
+        impl crate::operator::LateMetricSink for Metrics {
+            fn record(&self, _delta: crate::operator::LateMetricDelta) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let rows = 32_768usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::UInt64, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0..rows as u64)),
+                Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                    100.0 + f64::from(u16::try_from(i % 257).unwrap()) / 8.0
+                }))),
+            ],
+        )
+        .unwrap();
+        let input = Batch::table(vec![rec], BatchMetadata::default()).unwrap();
+        let job = StreamJobContext::new(
+            1,
+            "p9-fix-scaled-proj",
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        );
+        let operator = ExpressionOperator::new(
+            "scaled_proj",
+            "",
+            vec!["seq".into(), "price * 2.0 + 1.0 AS value".into()],
+            None,
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            Port::with_schema_ref("input", crate::BatchKind::Table, true, Some(schema)).unwrap(),
+            table_port("output").unwrap(),
+        )
+        .unwrap();
+        let mut reference = operator.clone();
+        let PreparedExpression::Sync(mut sync) = operator
+            .prepare_sync(&PrepareContext::new(&job))
+            .await
+            .unwrap()
+        else {
+            panic!("scaled projection must prepare synchronously");
+        };
+        let context = SyncContext::new(
+            &job,
+            Arc::from("scaled_proj"),
+            EdgeBudget::default(),
+            Arc::new(Metrics),
+        );
+        let mut emitter = Emitter::new(
+            Arc::from("scaled_proj"),
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        let actual = sync.evaluate_batch(&input, &context, &mut emitter).unwrap();
+        assert_eq!(
+            actual.table_payload().unwrap().batches().len(),
+            1,
+            "serial 1T scaled projection should keep one contiguous RecordBatch instead of 8192-row chunks"
+        );
+        let expected = reference.process_standalone(input).await.unwrap();
+        let expected_rows: usize = expected
+            .table_payload()
+            .unwrap()
+            .batches()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(actual.num_rows(), expected_rows);
+    }
 }

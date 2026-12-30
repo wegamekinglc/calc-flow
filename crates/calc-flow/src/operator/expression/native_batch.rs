@@ -39,6 +39,10 @@ use ir::{BoolExpr, BoundNativeExpr, OutputCol, float_has_heavy_op};
 /// Keeps each 64-bit output vector at 64 KiB (strictly below glibc's 128 KiB
 /// `M_MMAP_THRESHOLD`) so warm runs stay L2-resident without kernel page faults.
 const CHUNK_ROWS: usize = 8_192;
+/// Streaming 1-lane sync projection chunk size (512 KiB per f64 column): keeps
+/// multi-batch 10M streams off large-mmap page faults while cutting 1M Arrow
+/// `RecordBatch` export fragmentation by 8x (16 vs 123 batches).
+const STREAM_SYNC_CHUNK_ROWS: usize = 65_536;
 const PROJ_MIN_PARALLEL_ROWS: usize = 131_072;
 const FILTER_MIN_PARALLEL_ROWS: usize = 65_536;
 const LIGHT_ROWS_PER_LANE: usize = 262_144;
@@ -133,7 +137,13 @@ impl BoundNativeExpr {
     /// batch, returning `Ok(None)` on domain fallback or SQL size limit overflow.
     pub(crate) fn try_execute_sync(&self, batch: &Batch) -> Result<Option<Batch>> {
         let table = batch.table_payload()?;
-        let Ok((mut out_records, schema)) = execute_serial(self, table.batches()) else {
+        let chunk_rows = if self.filter.is_some() {
+            CHUNK_ROWS
+        } else {
+            STREAM_SYNC_CHUNK_ROWS
+        };
+        let Ok((mut out_records, schema)) = execute_serial_with(self, table.batches(), chunk_rows)
+        else {
             return Ok(None);
         };
         if out_records.is_empty() {
@@ -347,22 +357,30 @@ pub(super) fn eval_chunk(
     }
 }
 
-pub(super) fn build_chunks(records: &[RecordBatch]) -> Vec<(usize, Range<usize>)> {
+pub(super) fn build_chunks_with(
+    records: &[RecordBatch],
+    chunk_rows: usize,
+) -> Vec<(usize, Range<usize>)> {
     let mut chunks = Vec::new();
     for (b_idx, batch) in records.iter().enumerate() {
         let rows = batch.num_rows();
-        for start in (0..rows).step_by(CHUNK_ROWS) {
-            chunks.push((b_idx, start..(start + CHUNK_ROWS).min(rows)));
+        for start in (0..rows).step_by(chunk_rows) {
+            chunks.push((b_idx, start..(start + chunk_rows).min(rows)));
         }
     }
     chunks
 }
 
-fn execute_serial(
+pub(super) fn build_chunks(records: &[RecordBatch]) -> Vec<(usize, Range<usize>)> {
+    build_chunks_with(records, CHUNK_ROWS)
+}
+
+fn execute_serial_with(
     bound: &BoundNativeExpr,
     records: &[RecordBatch],
+    chunk_rows: usize,
 ) -> std::result::Result<(Vec<RecordBatch>, SchemaRef), EvalFallback> {
-    let chunks = build_chunks(records);
+    let chunks = build_chunks_with(records, chunk_rows);
     let mut out = Vec::with_capacity(chunks.len());
     for (b_idx, range) in chunks {
         if let Some(rec) = eval_chunk(bound, &records[b_idx], &range)? {
@@ -370,6 +388,13 @@ fn execute_serial(
         }
     }
     Ok((out, Arc::clone(&bound.schema)))
+}
+
+fn execute_serial(
+    bound: &BoundNativeExpr,
+    records: &[RecordBatch],
+) -> std::result::Result<(Vec<RecordBatch>, SchemaRef), EvalFallback> {
+    execute_serial_with(bound, records, CHUNK_ROWS)
 }
 
 async fn execute_parallel_async(

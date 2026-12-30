@@ -43,7 +43,7 @@ impl RollingOperator {
             max_ingress_rows.is_none_or(|rows| rows >= super::kernel::ENTITY_PARALLEL_MIN_ROWS)
                 && plan.prefers_entity_parallel_over_sync()
         };
-        eligible && job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
+        eligible && job.morsel_owner().is_some() && job.runtime_morsel_worker_count() >= 2
     }
 
     pub(crate) fn into_sync(self) -> SyncRollingOperator {

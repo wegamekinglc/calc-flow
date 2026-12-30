@@ -486,6 +486,58 @@ impl RollingOperator {
         Ok(Some((plan, state)))
     }
 
+    fn select_ordered_morsel_pool<'a>(
+        &self,
+        input: &RecordBatch,
+        context: &'a StreamOperatorContext<'a>,
+    ) -> std::result::Result<(&'a JobMorselOwner, usize), RollingWork> {
+        let Some(owner) = context.job().morsel_owner() else {
+            return Err(RollingWork::ParallelFallbackNoWorkClient);
+        };
+        if let Some(reason) = self.compiled.kernel_plan.entity_parallel_fallback(input) {
+            return Err(reason);
+        }
+        let cpus = owner.parallelism(context.job().runtime_morsel_worker_count());
+        if cpus < 2 {
+            return Err(RollingWork::ParallelFallbackCpuLimit);
+        }
+        Ok((owner, cpus))
+    }
+
+    async fn run_parallel_ordered_update(
+        &self,
+        owner: &JobMorselOwner,
+        cpus: usize,
+        input: &RecordBatch,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<StreamKernelUpdate> {
+        let observer = context.rolling_metrics();
+        let prior = self
+            .state
+            .typed_kernel_state
+            .as_deref()
+            .expect("state initialized above");
+        let prepared = self.compiled.kernel_plan.prepare_ordered_stream_inputs(
+            prior,
+            input,
+            context.operator_id(),
+            observer,
+        )?;
+        let prepared = match prepared.qualify_parallel(cpus) {
+            Ok(prepared) => prepared,
+            Err((prepared, reason)) => {
+                note_rolling_work(observer, reason);
+                return prepared.finish_serial(observer);
+            }
+        };
+        let Some(reservation) =
+            reserve_ordered_morsels(owner, input.num_rows(), &prepared, observer)
+        else {
+            return prepared.finish_serial(observer);
+        };
+        dispatch_ordered_morsels(owner, prepared, reservation, context).await
+    }
+
     async fn prepare_ordered_update(
         &mut self,
         input: &RecordBatch,
@@ -505,84 +557,12 @@ impl RollingOperator {
         ) {
             return update;
         }
-        let plan = &self.compiled.kernel_plan;
-        let prior = self
-            .state
-            .typed_kernel_state
-            .as_deref()
-            .expect("state initialized above");
-        let Some(owner) = context.job().morsel_owner() else {
-            return self.serial_ordered_update(
-                input,
-                node_id,
-                observer,
-                RollingWork::ParallelFallbackNoWorkClient,
-            );
-        };
-        if let Some(reason) = plan.entity_parallel_fallback(input) {
-            return self.serial_ordered_update(input, node_id, observer, reason);
-        }
-        let cpus = owner.parallelism(context.job().morsel_worker_count());
-        if cpus < 2 {
-            return self.serial_ordered_update(
-                input,
-                node_id,
-                observer,
-                RollingWork::ParallelFallbackCpuLimit,
-            );
-        }
-        let prepared = plan.prepare_ordered_stream_inputs(prior, input, node_id, observer)?;
-        let prepared = match prepared.qualify_parallel(cpus) {
-            Ok(prepared) => prepared,
-            Err((prepared, reason)) => {
-                if let Some(recorder) = observer {
-                    recorder.add(reason, 1);
-                }
-                return prepared.finish_serial(observer);
+        match self.select_ordered_morsel_pool(input, context) {
+            Ok((owner, cpus)) => {
+                self.run_parallel_ordered_update(owner, cpus, input, context)
+                    .await
             }
-        };
-        let scratch = prepared.scratch();
-        let Some(bytes) = scratch
-            .accounted_bytes()
-            .filter(|bytes| owner.admits(input.num_rows(), *bytes))
-        else {
-            if let Some(recorder) = observer {
-                recorder.add(RollingWork::ParallelFallbackScratchUnrepresentable, 1);
-            }
-            return prepared.finish_serial(observer);
-        };
-        let Some(reservation) = owner.reserve_numeric(input.num_rows(), bytes) else {
-            if let Some(recorder) = observer {
-                recorder.add(RollingWork::ParallelFallbackOwnerBusy, 1);
-            }
-            return prepared.finish_serial(observer);
-        };
-        match prepared.split() {
-            Ok((seed, requests)) => {
-                let stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
-                let Some(task_id) = context.task_id() else {
-                    return Err(internal_error(
-                        "managed rolling morsels require a supervised task identity",
-                    ));
-                };
-                let task_name = format!("operator:{}", context.operator_id());
-                let mut exits =
-                    run_ordered_morsels(owner, requests, reservation, observer, task_id, task_name)
-                        .await?;
-                drop(stage);
-                let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
-                merge_numeric_results(
-                    seed,
-                    exits.as_mut_slice(),
-                    &context.job().job_id().to_string(),
-                )
-            }
-            Err(prepared) => {
-                if let Some(recorder) = observer {
-                    recorder.add(RollingWork::ParallelFallbackLanePartitionRejected, 1);
-                }
-                prepared.finish_serial(observer)
-            }
+            Err(reason) => self.serial_ordered_update(input, node_id, observer, reason),
         }
     }
 
@@ -1263,6 +1243,68 @@ fn abandoned_lane_failure<T>(
         Err(error) => error,
     };
     Some(error)
+}
+
+fn note_rolling_work(observer: Option<&RollingMetricsRecorder>, reason: RollingWork) {
+    if let Some(recorder) = observer {
+        recorder.add(reason, 1);
+    }
+}
+
+fn reserve_ordered_morsels(
+    owner: &JobMorselOwner,
+    rows: usize,
+    prepared: &super::kernel::entity_parallel::EligibleOrderedKernel<'_>,
+    observer: Option<&RollingMetricsRecorder>,
+) -> Option<Arc<NumericReservation>> {
+    let Some(bytes) = prepared
+        .scratch()
+        .accounted_bytes()
+        .filter(|bytes| owner.admits(rows, *bytes))
+    else {
+        note_rolling_work(
+            observer,
+            RollingWork::ParallelFallbackScratchUnrepresentable,
+        );
+        return None;
+    };
+    let Some(reservation) = owner.reserve_numeric(rows, bytes) else {
+        note_rolling_work(observer, RollingWork::ParallelFallbackOwnerBusy);
+        return None;
+    };
+    Some(reservation)
+}
+
+async fn dispatch_ordered_morsels(
+    owner: &JobMorselOwner,
+    prepared: super::kernel::entity_parallel::EligibleOrderedKernel<'_>,
+    reservation: Arc<NumericReservation>,
+    context: &StreamOperatorContext<'_>,
+) -> Result<StreamKernelUpdate> {
+    let observer = context.rolling_metrics();
+    let (seed, requests) = match prepared.split() {
+        Ok(parts) => parts,
+        Err(prepared) => {
+            note_rolling_work(observer, RollingWork::ParallelFallbackLanePartitionRejected);
+            return prepared.finish_serial(observer);
+        }
+    };
+    let stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
+    let Some(task_id) = context.task_id() else {
+        return Err(internal_error(
+            "managed rolling morsels require a supervised task identity",
+        ));
+    };
+    let task_name = format!("operator:{}", context.operator_id());
+    let mut exits =
+        run_ordered_morsels(owner, requests, reservation, observer, task_id, task_name).await?;
+    drop(stage);
+    let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+    merge_numeric_results(
+        seed,
+        exits.as_mut_slice(),
+        &context.job().job_id().to_string(),
+    )
 }
 
 pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(

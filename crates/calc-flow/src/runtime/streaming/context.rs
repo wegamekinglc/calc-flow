@@ -208,16 +208,27 @@ impl StreamJobContext {
         #[cfg(test)]
         let available = self.gather.parallelism();
         #[cfg(not(test))]
-        let available = {
-            let hw = *self
-                .available_parallelism
-                .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
-            tokio::runtime::Handle::try_current()
-                .map_or(hw, |handle| hw.min(handle.metrics().num_workers().max(1)))
-        };
+        let available = *self
+            .available_parallelism
+            .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         self.morsels
             .get()
             .map_or(available, |owner| owner.parallelism(available))
+    }
+
+    pub(crate) fn runtime_morsel_worker_count(&self) -> usize {
+        let workers = self.morsel_worker_count();
+        #[cfg(test)]
+        {
+            workers
+        }
+        #[cfg(not(test))]
+        {
+            let tokio_workers = tokio::runtime::Handle::try_current()
+                .ok()
+                .map(|h| h.metrics().num_workers());
+            effective_runtime_workers(workers, tokio_workers)
+        }
     }
 
     pub(crate) fn managed_morsel_owner(&self) -> &super::morsel_pool::JobMorselOwner {
@@ -425,5 +436,25 @@ pub(super) async fn wait_for_task_gate(
                 message: closed_message.into(),
             })?,
         }
+    }
+}
+
+fn effective_runtime_workers(morsel_workers: usize, tokio_workers: Option<usize>) -> usize {
+    tokio_workers
+        .map_or(1, |workers| workers.max(1))
+        .min(morsel_workers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_runtime_workers;
+
+    #[test]
+    fn p9_fix_effective_runtime_workers_clamps_to_tokio_width() {
+        assert_eq!(effective_runtime_workers(4, Some(1)), 1);
+        assert_eq!(effective_runtime_workers(4, Some(4)), 4);
+        assert_eq!(effective_runtime_workers(2, Some(8)), 2);
+        assert_eq!(effective_runtime_workers(4, Some(0)), 1);
+        assert_eq!(effective_runtime_workers(4, None), 1);
     }
 }
