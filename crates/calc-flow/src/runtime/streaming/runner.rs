@@ -230,11 +230,7 @@ impl JobCore {
             .try_with(|probe| probe.available)
             .unwrap_or_else(|_| gather_work.parallelism());
         #[cfg(not(test))]
-        let morsel_workers = {
-            let hw = std::thread::available_parallelism().map_or(1, usize::from);
-            tokio::runtime::Handle::try_current()
-                .map_or(hw, |handle| hw.min(handle.metrics().num_workers().max(1)))
-        };
+        let morsel_workers = std::thread::available_parallelism().map_or(1, usize::from);
         let morsels = JobMorselOwner::new(
             job_id,
             morsel_workers,

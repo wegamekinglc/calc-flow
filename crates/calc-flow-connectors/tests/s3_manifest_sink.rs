@@ -209,9 +209,22 @@ async fn test_multipart_staging_prepares_a_pinned_two_part_object() {
     writer.close().await.unwrap();
 }
 
+fn incompressible_mb(seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::with_capacity(1024 * 1024);
+    for _ in 0..(1024 * 1024 / 8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out
+}
+
 fn large_batch() -> Batch {
     use arrow::array::{ArrayRef, BinaryArray};
-    let buffers = (0..6).map(|row| vec![row; 1024 * 1024]).collect::<Vec<_>>();
+    let buffers = (0..6_u64).map(incompressible_mb).collect::<Vec<_>>();
     let data = BinaryArray::from_iter_values(buffers.iter().map(Vec::as_slice));
     let record = RecordBatch::try_from_iter([("payload", Arc::new(data) as ArrayRef)]).unwrap();
     Batch::table(
@@ -247,4 +260,29 @@ async fn test_concurrent_identical_multipart_uploads_pin_the_same_version() {
     assert_eq!(left.unwrap(), right.unwrap());
     first.close().await.unwrap();
     second.close().await.unwrap();
+}
+
+#[test]
+fn test_large_batch_exceeds_multipart_threshold_with_snappy_parquet() {
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::WriterProperties;
+
+    let batch = large_batch();
+    let table = batch.table_payload().unwrap();
+    let mut encoded = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut encoded, table.schema().clone(), Some(props))
+        .expect("create snappy parquet writer");
+    for record in table.batches() {
+        writer.write(record).expect("write record");
+    }
+    writer.close().expect("close writer");
+    assert!(
+        encoded.len() > 5 * 1024 * 1024,
+        "large_batch() must exceed 5 MiB even after default Snappy Parquet compression, got {} bytes",
+        encoded.len()
+    );
 }
