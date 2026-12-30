@@ -9,6 +9,15 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-30 — Fix a name collision between Python `Program` outputs and
+  internal nodes created by common subexpression elimination (CSE).
+  Only sessions where an older plan merged an output with a CSE node of
+  the same name need replay. For those sessions, keep the old checkpoint
+  directory intact and [start a session in a new directory](docs/table-engine/streaming-guide.md#upgrade-python-sessions-with-shared-expressions).
+  Replay input batches and any explicit watermarks in their original order.
+  Valid Join v1 plans that output the join directly can resume from their
+  existing checkpoints.
+
 - 2026-12-30 — Prepare `calc-flow` and the portable `calc-flow-python`
   distribution for version `2026.12.30`. Streaming joins now respect both
   runtime and job worker limits. Interval joins batch adjacent matches
