@@ -291,9 +291,6 @@ impl MySqlSource {
             .conn
             .take()
             .ok_or_else(|| fail("read", "source is not open"))?;
-        if self.load_schema(&mut conn).await? != self.schema {
-            return Err(fail("read", "source schema changed"));
-        }
         let rows = self.fetch(&mut conn).await?;
         let event = self.finish_page(&mut conn, &rows).await?;
         self.conn = Some(conn);

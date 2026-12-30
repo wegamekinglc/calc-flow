@@ -5,6 +5,8 @@
 //! whose row count exceeds the limit — and compares an explicit schema
 //! against the file's stored Arrow schema before any row is emitted.
 
+use std::io::{BufWriter, Write};
+
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use calc_flow::{
@@ -12,6 +14,7 @@ use calc_flow::{
 };
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
 use crate::arrow_schema::{bounded_table_batch, codec_error, schema_from_spec};
@@ -78,7 +81,7 @@ impl ParquetCodec {
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))
     }
 
-    pub(crate) fn encode_to_writer<W: std::io::Write + Send>(
+    pub(crate) fn encode_to_writer<W: Write + Send>(
         &self,
         batch: &Batch,
         destination: W,
@@ -90,20 +93,23 @@ impl ParquetCodec {
                 "Parquet encodes table batches only",
             )
         })?;
-        let mut writer = ArrowWriter::try_new(
-            destination,
-            payload.schema().clone(),
-            Some(WriterProperties::default()),
-        )
-        .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let buffered = BufWriter::with_capacity(256 * 1024, destination);
+        let mut writer = ArrowWriter::try_new(buffered, payload.schema().clone(), Some(properties))
+            .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
         for record in payload.batches() {
             writer
                 .write(record)
                 .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
         }
-        writer
+        let buffered = writer
             .into_inner()
-            .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))
+            .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
+        buffered
+            .into_inner()
+            .map_err(|error| codec_error(&self.identity, "encode", &error.into_error().to_string()))
     }
 }
 
@@ -184,5 +190,52 @@ impl FormatEncoder for ParquetCodec {
 
     fn encode(&self, batch: &Batch) -> Result<Vec<u8>> {
         self.encode_to_writer(batch, Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Float64Array, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use calc_flow::BatchMetadata;
+    use std::sync::Arc;
+
+    #[test]
+    fn p9_s34_snappy_compression_shrinks_and_roundtrips() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("sym", DataType::Utf8, false),
+            Field::new("px", DataType::Float64, false),
+        ]));
+        let n = 4096_u32;
+        let ids: Vec<i64> = (0..i64::from(n)).collect();
+        let syms: Vec<&str> = (0..n)
+            .map(|i| if i % 2 == 0 { "AAPL" } else { "MSFT" })
+            .collect();
+        let pxs: Vec<f64> = (0..n).map(|i| 100.0 + f64::from(i % 10)).collect();
+        let record = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(syms)),
+                Arc::new(Float64Array::from(pxs)),
+            ],
+        )
+        .unwrap();
+        let raw_bytes = record.get_array_memory_size();
+        let batch = Batch::table(vec![record.clone()], BatchMetadata::default()).unwrap();
+        let codec = ParquetCodec::new(IDENTITY_VERSION).unwrap();
+        let encoded = codec.encode(&batch).unwrap();
+        assert!(
+            encoded.len() < raw_bytes / 2,
+            "Snappy Parquet ({} B) should be <50% of raw memory ({} B)",
+            encoded.len(),
+            raw_bytes
+        );
+        let bounds = DecodeBounds::new(10_000, 16 * 1024 * 1024).unwrap();
+        let decoded = codec.decode(&encoded, &bounds, &[]).unwrap();
+        let out = &decoded.table_payload().unwrap().batches()[0];
+        assert_eq!(out, &record);
     }
 }

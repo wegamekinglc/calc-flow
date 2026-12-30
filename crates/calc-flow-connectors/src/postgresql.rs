@@ -664,7 +664,7 @@ impl PostgresSource {
             }
             return Ok(self.on_empty_batch());
         }
-        let event = self.build_data_event(&rows)?;
+        let event = self.build_data_event(rows).await?;
         Ok(Some(event))
     }
 
@@ -676,14 +676,26 @@ impl PostgresSource {
         Some(SourceEvent::Idle)
     }
 
-    fn build_data_event(&mut self, rows: &[Row]) -> Result<SourceEvent> {
-        let batch = self.assemble_batch(rows)?;
+    async fn build_data_event(&mut self, rows: Vec<Row>) -> Result<SourceEvent> {
+        let row_count = rows.len();
+        self.advance_cursor(&rows);
+        let record = if row_count >= 128 {
+            let columns = self.columns.clone();
+            tokio::task::spawn_blocking(move || {
+                record_batch(&columns, &rows).map_err(|error| fail("read", &error.to_string()))
+            })
+            .await
+            .map_err(|error| fail("read", &error.to_string()))??
+        } else {
+            record_batch(&self.columns, &rows).map_err(|error| fail("read", &error.to_string()))?
+        };
+        let batch = self.wrap_record(record)?;
         if self.config.mode == PgSourceMode::Snapshot {
             self.snapshot_offset = self
                 .snapshot_offset
-                .checked_add(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+                .checked_add(u64::try_from(row_count).unwrap_or(u64::MAX))
                 .ok_or_else(|| fail("cursor", "snapshot offset exhausted"))?;
-            if u64::try_from(rows.len()).unwrap_or(u64::MAX) < self.config.max_batch_rows {
+            if u64::try_from(row_count).unwrap_or(u64::MAX) < self.config.max_batch_rows {
                 self.exhausted = true;
             }
         }
@@ -691,10 +703,7 @@ impl PostgresSource {
         Ok(SourceEvent::Data { batch, cursor })
     }
 
-    fn assemble_batch(&mut self, rows: &[Row]) -> Result<Batch> {
-        let batch =
-            record_batch(&self.columns, rows).map_err(|error| fail("read", &error.to_string()))?;
-        self.advance_cursor(rows);
+    fn wrap_record(&mut self, batch: arrow::record_batch::RecordBatch) -> Result<Batch> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -1370,6 +1379,7 @@ pub struct PostgresSink {
     client: Option<Client>,
     connection_driver: Option<ConnectionDriver>,
     pending_url: Option<String>,
+    cached_statement: Option<(String, tokio_postgres::Statement)>,
 }
 
 impl PostgresSink {
@@ -1392,6 +1402,7 @@ impl PostgresSink {
             client: None,
             connection_driver: None,
             pending_url: None,
+            cached_statement: None,
         })
     }
 
@@ -1434,26 +1445,49 @@ impl StreamSink for PostgresSink {
             .map(|field| pg_identifier(field.name()))
             .collect::<Result<Vec<_>>>()?;
         let single_row = self.single_row_sql(&names)?;
+        let has_rows = payload.batches().iter().any(|record| record.num_rows() > 0);
         let client = self
             .client
             .as_mut()
             .ok_or_else(|| fail("write", "write before open"))?;
+        if let Some(sql) = single_row {
+            if !has_rows {
+                return Ok(());
+            }
+            let cached = match &self.cached_statement {
+                Some((cached_sql, statement)) if cached_sql == &sql => statement.clone(),
+                _ => {
+                    let statement = client
+                        .prepare(&sql)
+                        .await
+                        .map_err(|error| fail("write", &error.to_string()))?;
+                    self.cached_statement = Some((sql, statement.clone()));
+                    statement
+                }
+            };
+            let transaction = client
+                .transaction()
+                .await
+                .map_err(|error| fail("write", &error.to_string()))?;
+            write_single_rows_prepared(&transaction, &cached, names.len(), payload.batches())
+                .await?;
+            return transaction
+                .commit()
+                .await
+                .map_err(|error| fail("write", &error.to_string()));
+        }
         let transaction = client
             .transaction()
             .await
             .map_err(|error| fail("write", &error.to_string()))?;
-        if let Some(sql) = single_row {
-            write_single_rows(&transaction, &sql, names.len(), payload.batches()).await
-        } else {
-            append::write_groups(
-                &transaction,
-                &self.config.table,
-                &names,
-                payload.batches(),
-                self.append_statement_rows,
-            )
-            .await
-        }?;
+        append::write_groups(
+            &transaction,
+            &self.config.table,
+            &names,
+            payload.batches(),
+            self.append_statement_rows,
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -1461,24 +1495,17 @@ impl StreamSink for PostgresSink {
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.cached_statement = None;
         settle_connection(&mut self.client, &mut self.connection_driver).await
     }
 }
 
-async fn write_single_rows(
+async fn write_single_rows_prepared(
     transaction: &tokio_postgres::Transaction<'_>,
-    sql: &str,
+    statement: &tokio_postgres::Statement,
     width: usize,
     records: &[arrow::record_batch::RecordBatch],
 ) -> Result<()> {
-    let has_rows = records.iter().any(|record| record.num_rows() > 0);
-    if !has_rows {
-        return Ok(());
-    }
-    let statement = transaction
-        .prepare(sql)
-        .await
-        .map_err(|error| fail("write", &error.to_string()))?;
     let mut values = Vec::with_capacity(width);
     for record in records {
         for row in 0..record.num_rows() {
@@ -1491,7 +1518,7 @@ async fn write_single_rows(
             }
             let params = values.iter().map(|value| value as &(dyn ToSql + Sync));
             transaction
-                .execute_raw(&statement, params)
+                .execute_raw(statement, params)
                 .await
                 .map_err(|error| fail("write", &error.to_string()))?;
         }

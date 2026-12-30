@@ -372,10 +372,10 @@ fn col_ctor(dt: &DataType) -> Option<ColCtor> {
         .or_else(|| scalar_ctor(dt))
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipSignedCol(i64, i64);
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipSignedCol {
     fn parse_value(
         &mut self,
@@ -398,10 +398,10 @@ impl FastCol for SkipSignedCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipUnsignedCol(u64);
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipUnsignedCol {
     fn parse_value(
         &mut self,
@@ -424,10 +424,10 @@ impl FastCol for SkipUnsignedCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipFloat32Col;
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipFloat32Col {
     fn parse_value(
         &mut self,
@@ -447,10 +447,10 @@ impl FastCol for SkipFloat32Col {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipFloat64Col;
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipFloat64Col {
     fn parse_value(
         &mut self,
@@ -470,10 +470,10 @@ impl FastCol for SkipFloat64Col {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipBoolCol;
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipBoolCol {
     fn parse_value(
         &mut self,
@@ -493,10 +493,10 @@ impl FastCol for SkipBoolCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 struct SkipStrCol;
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 impl FastCol for SkipStrCol {
     fn parse_value(
         &mut self,
@@ -515,10 +515,10 @@ impl FastCol for SkipStrCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 type SkipCtor = fn() -> Box<dyn FastCol>;
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 fn signed_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::Int8 => Some(|| Box::new(SkipSignedCol(i64::from(i8::MIN), i64::from(i8::MAX)))),
@@ -533,7 +533,7 @@ fn signed_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 fn unsigned_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::UInt8 => Some(|| Box::new(SkipUnsignedCol(u64::from(u8::MAX)))),
@@ -544,7 +544,7 @@ fn unsigned_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 fn scalar_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::Float32 => Some(|| Box::new(SkipFloat32Col)),
@@ -555,7 +555,7 @@ fn scalar_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 fn skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     signed_skip_ctor(dt)
         .or_else(|| unsigned_skip_ctor(dt))
@@ -565,7 +565,7 @@ fn skip_ctor(dt: &DataType) -> Option<SkipCtor> {
 struct FastField {
     name: Box<[u8]>,
     ctor: ColCtor,
-    #[cfg(any(feature = "kafka", feature = "file"))]
+    #[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
     skip_ctor: SkipCtor,
     nullable: bool,
 }
@@ -578,7 +578,7 @@ fn compile_field(field: &Field) -> Option<FastField> {
     Some(FastField {
         name: name.to_vec().into_boxed_slice(),
         ctor: col_ctor(field.data_type())?,
-        #[cfg(any(feature = "kafka", feature = "file"))]
+        #[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
         skip_ctor: skip_ctor(field.data_type())?,
         nullable: field.is_nullable(),
     })
@@ -658,7 +658,7 @@ impl FastGroupDecoder {
         })
     }
 
-    #[cfg(any(feature = "kafka", feature = "file"))]
+    #[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
     pub(super) fn new_projected(
         schema: &SchemaRef,
         projection: &[usize],
@@ -876,7 +876,7 @@ fn finish_bounded(col: &mut dyn FastCol, rows: usize) -> ArrayRef {
     }
 }
 
-#[cfg(any(feature = "kafka", feature = "file"))]
+#[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
 fn validate_projection(projection: &[usize], num_fields: usize) -> Option<u64> {
     if projection.is_empty() {
         return None;
@@ -1036,7 +1036,7 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    #[cfg(any(feature = "kafka", feature = "file"))]
+    #[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
     fn skip_string(&mut self, scratch: &mut String) -> Result<(), FastError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
@@ -1476,7 +1476,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "kafka", feature = "file"))]
+    #[cfg(any(feature = "kafka", feature = "file", feature = "jetstream"))]
     #[test]
     fn projected_decoder_skips_unused_columns_while_validating_strictly() {
         let schema = all_types_schema();

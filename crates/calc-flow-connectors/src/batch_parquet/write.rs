@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use futures_util::StreamExt;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
 use parquet::file::metadata::{KeyValue, RowGroupMetaData};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use sha2::{Digest, Sha256};
@@ -290,7 +292,7 @@ impl WriteRequest {
 
     fn consume(
         &self,
-        writer: &mut ArrowWriter<File>,
+        writer: &mut ArrowWriter<BufWriter<File>>,
         mut receive: Receiver<Input>,
         ready: oneshot::Sender<()>,
     ) -> Result<(u64, String)> {
@@ -319,7 +321,7 @@ impl WriteRequest {
 
     fn consume_loop(
         &self,
-        writer: &mut ArrowWriter<File>,
+        writer: &mut ArrowWriter<BufWriter<File>>,
         receive: &mut Receiver<Input>,
         hash_tx: &std::sync::mpsc::SyncSender<RecordBatch>,
         max_groups: usize,
@@ -336,7 +338,7 @@ impl WriteRequest {
         }
     }
 
-    fn seal(&self, writer: ArrowWriter<File>, temporary: &NamedTempFile) -> Result<u64> {
+    fn seal(&self, writer: ArrowWriter<BufWriter<File>>, temporary: &NamedTempFile) -> Result<u64> {
         self.check_cancelled()?;
         let metadata = writer.close().map_err(|error| failure("write", error))?;
         if metadata.memory_size() > DEFAULT_BATCH_BYTES {
@@ -359,24 +361,27 @@ impl WriteRequest {
         Ok(bytes)
     }
 
-    fn writer(&self, temporary: &NamedTempFile) -> Result<ArrowWriter<File>> {
+    fn writer(&self, temporary: &NamedTempFile) -> Result<ArrowWriter<BufWriter<File>>> {
         let file = temporary
             .as_file()
             .try_clone()
             .map_err(|error| failure("open", error))?;
+        let buffered = BufWriter::with_capacity(256 * 1024, file);
         let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_write_batch_size(8192)
             .set_max_row_group_row_count(Some(self.options.row_group_rows))
             .set_max_row_group_bytes(Some(self.options.row_group_bytes))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(true)
             .build();
-        ArrowWriter::try_new(file, Arc::clone(&self.schema), Some(properties))
+        ArrowWriter::try_new(buffered, Arc::clone(&self.schema), Some(properties))
             .map_err(|error| failure("open", error))
     }
 
     fn write_batch_pipelined(
         &self,
-        writer: &mut ArrowWriter<File>,
+        writer: &mut ArrowWriter<BufWriter<File>>,
         hash_tx: &std::sync::mpsc::SyncSender<RecordBatch>,
         batch: &RecordBatch,
         max_groups: usize,
@@ -396,8 +401,8 @@ impl WriteRequest {
         }
         let mut offset = 0;
         while offset < batch.num_rows() {
-            // One new group per row is the worst case. Reserve room for the
-            // currently buffered group as well.
+            // Reserve room for the currently buffered group as well. Each
+            // `row_group_rows` span can flush at most one row group.
             let free = max_groups.saturating_sub(writer.flushed_row_groups().len() + 1);
             if free == 0 {
                 return Err(failure(
@@ -405,10 +410,17 @@ impl WriteRequest {
                     "Parquet output exceeds the row-group metadata budget",
                 ));
             }
-            let rows = (batch.num_rows() - offset).min(free);
-            writer
-                .write(&batch.slice(offset, rows))
-                .map_err(|error| failure("write", error))?;
+            let max_rows = free.saturating_mul(self.options.row_group_rows).max(free);
+            let rows = (batch.num_rows() - offset).min(max_rows);
+            if offset == 0 && rows == batch.num_rows() {
+                writer
+                    .write(batch)
+                    .map_err(|error| failure("write", error))?;
+            } else {
+                writer
+                    .write(&batch.slice(offset, rows))
+                    .map_err(|error| failure("write", error))?;
+            }
             offset += rows;
         }
         Ok(())
@@ -674,9 +686,12 @@ fn publication_digest(
     Ok(digest.finish())
 }
 
+const DIGEST_BUFFER_BYTES: usize = 64 * 1024;
+
 struct ContentDigest {
     hasher: Sha256,
     converter: RowConverter,
+    buf: Vec<u8>,
     rows: u64,
 }
 
@@ -703,6 +718,7 @@ impl ContentDigest {
         Ok(Self {
             hasher,
             converter,
+            buf: Vec::with_capacity(DIGEST_BUFFER_BYTES),
             rows: 0,
         })
     }
@@ -713,7 +729,23 @@ impl ContentDigest {
             .convert_columns(batch.columns())
             .map_err(|error| failure("write", error))?;
         for row in &rows {
-            hash_bytes(&mut self.hasher, row.as_ref());
+            let bytes = row.as_ref();
+            let needed = size_of::<u64>().saturating_add(bytes.len());
+            if self.buf.len().saturating_add(needed) > DIGEST_BUFFER_BYTES && !self.buf.is_empty() {
+                self.hasher.update(&self.buf);
+                self.buf.clear();
+            }
+            if needed > DIGEST_BUFFER_BYTES {
+                hash_bytes(&mut self.hasher, bytes);
+            } else {
+                self.buf
+                    .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                self.buf.extend_from_slice(bytes);
+            }
+        }
+        if !self.buf.is_empty() {
+            self.hasher.update(&self.buf);
+            self.buf.clear();
         }
         self.rows = self
             .rows

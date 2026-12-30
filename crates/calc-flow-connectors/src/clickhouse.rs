@@ -228,12 +228,6 @@ impl ClickHouseSourceConfig {
     }
 
     fn validate_arrow_schema(&self, schema: &arrow::datatypes::Schema) -> Result<()> {
-        if self.mode != ChSourceMode::Snapshot {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "read_format".into(),
-                message: "arrow_stream requires snapshot mode".into(),
-            });
-        }
         for field in schema.fields() {
             arrow_stream::validate_column(field)?;
         }
@@ -716,6 +710,15 @@ impl ClickHouseSource {
         match self.read_format {
             ChReadFormat::JsonEachRow => {
                 let bytes = self.query_body(url, &sql, &params).await?;
+                if bytes.len() >= 16_384 {
+                    let config = self.config.clone();
+                    let schema = self.cached_arrow_schema()?;
+                    return tokio::task::spawn_blocking(move || {
+                        decode_raw_json_page_owned(&config, schema, &bytes)
+                    })
+                    .await
+                    .map_err(|error| fail("read", &error.to_string()))?;
+                }
                 self.decode_raw_json_page(&bytes)
             }
             ChReadFormat::ArrowStream => self.fetch_arrow_page(url, &sql, &params).await,
@@ -734,32 +737,7 @@ impl ClickHouseSource {
     }
 
     fn decode_raw_json_page(&self, bytes: &[u8]) -> Result<Option<SourcePage>> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| fail("read", "ClickHouse response is not UTF-8"))?;
-        let Some(last_line) = self.validate_raw_json_rows(text)? else {
-            return Ok(None);
-        };
-        let cursor = self.cursor_from_raw_line(last_line)?;
-        let records = self.decode_arrow_json_bytes(bytes)?;
-        Ok(Some(SourcePage { records, cursor }))
-    }
-
-    fn cursor_from_raw_line(&self, line: &str) -> Result<(String, String)> {
-        let last: Value = serde_json::from_str(line)
-            .map_err(|error| fail("read", &format!("invalid JSONEachRow: {error}")))?;
-        self.cursor_pair_from_json(
-            &last,
-            &self.config.cursor_column,
-            &self.config.tie_breaker_column,
-        )
-    }
-
-    fn decode_arrow_json_bytes(&self, bytes: &[u8]) -> Result<Vec<RecordBatch>> {
-        let arrow_schema = self.cached_arrow_schema()?;
-        let bounds = DecodeBounds::new(self.config.max_batch_rows, self.config.max_batch_bytes)?;
-        let codec = crate::json_lines::JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
-        let decoded = codec.decode_with_cached_schema(bytes, &bounds, arrow_schema)?;
-        Ok(decoded.table_payload()?.batches().to_vec())
+        decode_raw_json_page_owned(&self.config, self.cached_arrow_schema()?, bytes)
     }
 
     fn cached_arrow_schema(&self) -> Result<SchemaRef> {
@@ -769,38 +747,6 @@ impl ClickHouseSource {
                 crate::arrow_schema::schema_from_spec(&self.config.columns)
             }
         }
-    }
-
-    fn validate_raw_json_rows<'a>(&self, text: &'a str) -> Result<Option<&'a str>> {
-        let spec = self.json_row_spec();
-        let mut seen = vec![false; spec.len()];
-        let mut last_line = None;
-        for line in text.lines().filter(|line| !line.is_empty()) {
-            validate_raw_json_line(line, &spec, &mut seen)?;
-            last_line = Some(line);
-        }
-        Ok(last_line)
-    }
-
-    fn json_row_spec(&self) -> Vec<(&str, Option<(u8, i8)>)> {
-        let fields = match &self.capabilities.schema {
-            SourceSchema::Exact(schema) => schema.fields().as_ref(),
-            SourceSchema::DynamicOrUnknown => &[],
-        };
-        self.config
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let decimal = fields
-                    .get(index)
-                    .and_then(|field| match *field.data_type() {
-                        DataType::Decimal128(precision, scale) => Some((precision, scale)),
-                        _ => None,
-                    });
-                (column.name.as_str(), decimal)
-            })
-            .collect()
     }
 
     async fn fetch_arrow_page(
@@ -932,6 +878,63 @@ impl ClickHouseSource {
             );
         }
         Cursor::unbound(page.to_be_bytes().to_vec(), payload)
+    }
+}
+
+fn decode_raw_json_page_owned(
+    config: &ClickHouseSourceConfig,
+    arrow_schema: SchemaRef,
+    bytes: &[u8],
+) -> Result<Option<SourcePage>> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| fail("read", "ClickHouse response is not UTF-8"))?;
+    let spec: Vec<(&str, Option<(u8, i8)>)> = config
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let decimal =
+                arrow_schema
+                    .fields()
+                    .get(index)
+                    .and_then(|field| match *field.data_type() {
+                        DataType::Decimal128(precision, scale) => Some((precision, scale)),
+                        _ => None,
+                    });
+            (column.name.as_str(), decimal)
+        })
+        .collect();
+    let mut seen = vec![false; spec.len()];
+    let mut last_line = None;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        validate_raw_json_line(line, &spec, &mut seen)?;
+        last_line = Some(line);
+    }
+    let Some(last_line) = last_line else {
+        return Ok(None);
+    };
+    let last: Value = serde_json::from_str(last_line)
+        .map_err(|error| fail("read", &format!("invalid JSONEachRow: {error}")))?;
+    let cursor = (
+        json_cursor_field(&last, &config.cursor_column)?,
+        json_cursor_field(&last, &config.tie_breaker_column)?,
+    );
+    let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
+    let codec = crate::json_lines::JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
+    let decoded = codec.decode_with_cached_schema(bytes, &bounds, arrow_schema)?;
+    let records = decoded.table_payload()?.batches().to_vec();
+    Ok(Some(SourcePage { records, cursor }))
+}
+
+fn json_cursor_field(row: &Value, name: &str) -> Result<String> {
+    match row.get(name) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(Value::Number(value)) => Ok(value.to_string()),
+        Some(Value::Bool(value)) => Ok(value.to_string()),
+        _ => Err(fail(
+            "read",
+            &format!("ClickHouse cursor column {name:?} is missing or unsupported"),
+        )),
     }
 }
 
@@ -1487,6 +1490,25 @@ mod tests {
     #[test]
     fn snapshot_data_pages_opt_in_to_arrow_stream() {
         let mut options = config_options();
+        options.insert("read_format".into(), serde_json::json!("arrow_stream"));
+        options.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "updated_at", "data_type": "int64", "nullable": false},
+                {"name": "id", "data_type": "uint64", "nullable": false}
+            ]),
+        );
+        let mut source = ClickHouseSource::from_options(&options).unwrap();
+        source.cursor_type = Some("Int64".into());
+        source.tie_breaker_type = Some("UInt64".into());
+        let (sql, _) = source.build_query(source.config.max_batch_rows).unwrap();
+        assert!(sql.ends_with("FORMAT ArrowStream"), "{sql}");
+    }
+
+    #[test]
+    fn p9_s34_incremental_data_pages_support_arrow_stream() {
+        let mut options = config_options();
+        options.insert("mode".into(), serde_json::json!("incremental_query"));
         options.insert("read_format".into(), serde_json::json!("arrow_stream"));
         options.insert(
             "columns".into(),

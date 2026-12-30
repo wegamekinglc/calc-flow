@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use arrow::datatypes::SchemaRef;
 use async_nats::{
@@ -16,17 +16,20 @@ use calc_flow::{
     ReplayPositioning, Result, SourceBoundedness, SourceCapabilities, SourceDeliveryCapability,
     SourceEvent, SourceSchema, StreamSource,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
 
 use super::{IO_TIMEOUT, Settings, fail};
+use crate::fixed_json::FixedGroupDecoder;
 
 const PULL_WAIT: Duration = Duration::from_millis(200);
 const PENDING_WAIT: Duration = Duration::from_millis(25);
 const MAX_ACK_WAIT: Duration = Duration::from_secs(3);
 const RECOVER_WAIT: Duration = Duration::from_secs(5);
 const HEADROOM_BYTES: usize = 4096;
+const MAX_INFLIGHT_MESSAGES: usize = 4096;
+const MAX_ACK_CONCURRENCY: usize = 16;
 
 #[derive(Clone)]
 struct Identity {
@@ -103,7 +106,8 @@ struct Pending {
 struct AckState {
     identity: Identity,
     durable: u64,
-    pending: Option<Pending>,
+    max_pending: usize,
+    pending: VecDeque<Pending>,
 }
 
 #[derive(Default)]
@@ -113,35 +117,35 @@ struct Acknowledger {
 }
 
 impl Acknowledger {
-    async fn has_pending(&self) -> bool {
-        self.state
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|state| state.pending.is_some())
+    async fn available_credit(&self) -> usize {
+        self.state.lock().await.as_ref().map_or(0, |state| {
+            state.max_pending.saturating_sub(state.pending.len())
+        })
     }
 
-    async fn wait_if_pending(&self) -> bool {
+    async fn wait_if_exhausted(&self) -> usize {
         let notified = self.cleared.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.has_pending().await {
-            return false;
+        let credit = self.available_credit().await;
+        if credit > 0 {
+            return credit;
         }
         let _ = tokio::time::timeout(PENDING_WAIT, notified).await;
-        self.has_pending().await
+        self.available_credit().await
     }
 
-    async fn hold(&self, sequence: u64, message: Message) -> Result<()> {
-        let (_, acker) = message.split();
+    async fn hold_batch(&self, entries: Vec<(u64, Acker)>) -> Result<()> {
         let mut guard = self.state.lock().await;
         let state = guard
             .as_mut()
             .ok_or_else(|| fail("poll", "JetStream source is closed"))?;
-        if state.pending.is_some() {
+        if state.pending.len().saturating_add(entries.len()) > state.max_pending {
             return Err(fail("poll", "JetStream pending credit exhausted"));
         }
-        state.pending = Some(Pending { sequence, acker });
+        for (sequence, acker) in entries {
+            state.pending.push_back(Pending { sequence, acker });
+        }
         Ok(())
     }
 }
@@ -149,30 +153,50 @@ impl Acknowledger {
 #[async_trait]
 impl DurableCursorAcknowledger for Acknowledger {
     async fn acknowledge(&self, cursor: &Cursor) -> Result<()> {
-        let mut guard = self.state.lock().await;
-        let state = guard
-            .as_mut()
-            .ok_or_else(|| fail("ack", "JetStream source is closed"))?;
-        let sequence = state.identity.sequence(cursor)?;
-        if state.durable == sequence {
-            return Ok(());
-        }
-        let pending = state
-            .pending
-            .as_ref()
-            .filter(|pending| pending.sequence == sequence)
-            .ok_or_else(|| {
-                fail(
+        let to_ack = {
+            let mut guard = self.state.lock().await;
+            let state = guard
+                .as_mut()
+                .ok_or_else(|| fail("ack", "JetStream source is closed"))?;
+            let sequence = state.identity.sequence(cursor)?;
+            if sequence <= state.durable {
+                return Ok(());
+            }
+            let count = state
+                .pending
+                .iter()
+                .take_while(|pending| pending.sequence <= sequence)
+                .count();
+            if count == 0
+                || state
+                    .pending
+                    .get(count - 1)
+                    .is_none_or(|last| last.sequence != sequence)
+            {
+                return Err(fail(
                     "ack",
                     "durable cursor does not match the pending JetStream message",
-                )
-            })?;
-        tokio::time::timeout(IO_TIMEOUT, pending.acker.double_ack())
-            .await
-            .map_err(|_| fail("ack", "JetStream ACK reply timed out"))?
-            .map_err(|_| fail("ack", "JetStream ACK failed"))?;
-        state.durable = sequence;
-        state.pending = None;
+                ));
+            }
+            let drained: Vec<Pending> = state.pending.drain(..count).collect();
+            (sequence, drained)
+        };
+        let (sequence, drained) = to_ack;
+        futures_util::stream::iter(drained.into_iter().map(|pending| async move {
+            tokio::time::timeout(IO_TIMEOUT, pending.acker.double_ack())
+                .await
+                .map_err(|_| fail("ack", "JetStream ACK reply timed out"))?
+                .map_err(|_| fail("ack", "JetStream ACK failed"))
+        }))
+        .buffer_unordered(MAX_ACK_CONCURRENCY)
+        .try_collect::<Vec<()>>()
+        .await?;
+        let mut guard = self.state.lock().await;
+        if let Some(state) = guard.as_mut()
+            && sequence > state.durable
+        {
+            state.durable = sequence;
+        }
         drop(guard);
         self.cleared.notify_waiters();
         Ok(())
@@ -184,6 +208,7 @@ struct Active {
     consumer: PullConsumer,
     identity: Identity,
     seen: u64,
+    group_decoder: std::sync::Mutex<Option<FixedGroupDecoder>>,
 }
 
 pub(super) struct Source {
@@ -211,20 +236,29 @@ impl Source {
         let identity = Identity::new(&self.settings, stream.cached_info(), consumer_info);
         let durable = resume.map_or(Ok(0), |cursor| identity.sequence(cursor))?;
         let floor = validated_floor(stream.cached_info(), consumer_info, durable, terminal)?;
+        let max_pending = usize::try_from(consumer_info.config.max_ack_pending)
+            .unwrap_or(MAX_INFLIGHT_MESSAGES)
+            .clamp(1, MAX_INFLIGHT_MESSAGES);
         *self.ack.state.lock().await = Some(AckState {
             identity: identity.clone(),
             durable: floor,
-            pending: None,
+            max_pending,
+            pending: VecDeque::new(),
         });
         if let Some(cursor) = resume.filter(|_| floor != durable) {
-            self.recover_ack(&consumer, &identity, durable, cursor)
+            self.recover_ack(&consumer, &identity, floor, durable, cursor)
                 .await?;
         }
+        let group_decoder = std::sync::Mutex::new(FixedGroupDecoder::new(
+            &self.schema,
+            self.settings.rows.min(max_pending),
+        ));
         Ok(Active {
             stream,
             consumer,
             identity,
             seen: durable,
+            group_decoder,
         })
     }
 
@@ -258,19 +292,41 @@ impl Source {
         &self,
         consumer: &PullConsumer,
         identity: &Identity,
-        sequence: u64,
+        floor: u64,
+        durable: u64,
         cursor: &Cursor,
     ) -> Result<()> {
-        let message = pull(consumer, self.settings.bytes, RECOVER_WAIT)
-            .await?
-            .ok_or_else(|| fail("open", "durable JetStream message could not be redelivered"))?;
-        if identity.message_sequence(&message)? != sequence {
-            return Err(fail(
+        let missing = usize::try_from(durable.saturating_sub(floor)).map_err(|_| {
+            fail(
                 "open",
-                "JetStream redelivery differs from the durable cursor",
-            ));
+                "JetStream recovery window exceeds addressable memory",
+            )
+        })?;
+        let mut expected = next_sequence(floor)?;
+        let mut held = Vec::with_capacity(missing);
+        while held.len() < missing {
+            let remaining = missing - held.len();
+            let pulled = pull_batch(consumer, remaining, self.settings.bytes, RECOVER_WAIT).await?;
+            if pulled.is_empty() {
+                return Err(fail(
+                    "open",
+                    "durable JetStream message could not be redelivered",
+                ));
+            }
+            for message in pulled {
+                let seq = identity.message_sequence(&message)?;
+                if seq != expected {
+                    return Err(fail(
+                        "open",
+                        "JetStream redelivery differs from the durable cursor",
+                    ));
+                }
+                let (_, acker) = message.split();
+                held.push((seq, acker));
+                expected = next_sequence(seq)?;
+            }
         }
-        self.ack.hold(sequence, message).await?;
+        self.ack.hold_batch(held).await?;
         self.ack.acknowledge(cursor).await
     }
 }
@@ -309,14 +365,17 @@ impl StreamSource for Source {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
-        if self.ack.wait_if_pending().await {
+        let credit = self.ack.wait_if_exhausted().await;
+        if credit == 0 {
             return Ok(Some(SourceEvent::Idle));
         }
         let active = self
             .active
             .as_mut()
             .ok_or_else(|| fail("poll", "JetStream source is closed"))?;
-        let event = active.poll(&self.schema, &self.settings, &self.ack).await?;
+        let event = active
+            .poll(&self.schema, &self.settings, &self.ack, credit)
+            .await?;
         Ok(Some(event))
     }
 
@@ -339,37 +398,62 @@ impl Active {
         schema: &SchemaRef,
         settings: &Settings,
         ack: &Acknowledger,
+        credit: usize,
     ) -> Result<SourceEvent> {
         let expected = next_sequence(self.seen)?;
-        let Some(message) = pull(&self.consumer, settings.bytes, PULL_WAIT).await? else {
+        let limit = credit.min(settings.rows).max(1);
+        let messages = pull_batch(&self.consumer, limit, settings.bytes, PULL_WAIT).await?;
+        if messages.is_empty() {
             self.validate_idle(expected).await?;
             return Ok(SourceEvent::Idle);
-        };
-        self.admit(message, schema, settings, ack, expected).await
+        }
+        self.admit_batch(messages, schema, settings, ack, expected)
+            .await
     }
 
-    async fn admit(
+    async fn admit_batch(
         &mut self,
-        message: Message,
+        messages: Vec<Message>,
         schema: &SchemaRef,
         settings: &Settings,
         ack: &Acknowledger,
-        expected: u64,
+        mut expected: u64,
     ) -> Result<SourceEvent> {
-        let sequence = self.identity.message_sequence(&message)?;
-        if sequence <= self.seen {
+        let mut fresh = Vec::with_capacity(messages.len());
+        for message in messages {
+            let sequence = self.identity.message_sequence(&message)?;
+            if sequence <= self.seen {
+                continue;
+            }
+            if sequence != expected {
+                return Err(fail(
+                    "poll",
+                    "expected JetStream stream sequence was lost or skipped",
+                ));
+            }
+            if message.payload.len() > settings.bytes {
+                return Err(fail(
+                    "decode",
+                    "JetStream payload exceeds the configured byte limit",
+                ));
+            }
+            fresh.push((sequence, message));
+            expected = next_sequence(sequence)?;
+        }
+        let Some(&(last_sequence, _)) = fresh.last() else {
             return Ok(SourceEvent::Idle);
-        }
-        if sequence != expected {
-            return Err(fail(
-                "poll",
-                "expected JetStream stream sequence was lost or skipped",
-            ));
-        }
-        let batch = decode(&message, schema, settings)?;
-        let cursor = self.identity.cursor(sequence)?;
-        ack.hold(sequence, message).await?;
-        self.seen = sequence;
+        };
+        let batch = decode_batch(&self.group_decoder, &fresh, schema, settings)?;
+        let cursor = self.identity.cursor(last_sequence)?;
+        let ackers = fresh
+            .into_iter()
+            .map(|(seq, msg)| {
+                let (_, acker) = msg.split();
+                (seq, acker)
+            })
+            .collect();
+        ack.hold_batch(ackers).await?;
+        self.seen = last_sequence;
         Ok(SourceEvent::Data { batch, cursor })
     }
 
@@ -396,36 +480,86 @@ impl Active {
     }
 }
 
-async fn pull(
+async fn pull_batch(
     consumer: &PullConsumer,
+    max_messages: usize,
     max_bytes: usize,
     wait: Duration,
-) -> Result<Option<Message>> {
+) -> Result<Vec<Message>> {
     let mut messages = consumer
         .batch()
-        .max_messages(1)
+        .max_messages(max_messages)
         .max_bytes(pull_byte_limit(max_bytes))
         .expires(wait)
         .messages()
         .await
         .map_err(|_| fail("poll", "JetStream pull request failed"))?;
-    messages
-        .next()
-        .await
-        .transpose()
-        .map_err(|_| fail("poll", "JetStream pull delivery failed"))
+    let mut out = Vec::with_capacity(max_messages.min(256));
+    while let Some(item) = messages.next().await {
+        let message = item.map_err(|_| fail("poll", "JetStream pull delivery failed"))?;
+        out.push(message);
+    }
+    Ok(out)
 }
 
-fn decode(message: &Message, schema: &SchemaRef, settings: &Settings) -> Result<Batch> {
-    if message.payload.len() > settings.bytes {
-        return Err(fail(
-            "decode",
-            "JetStream payload exceeds the configured byte limit",
-        ));
-    }
-    let record = crate::fixed_json::decode(&message.payload, schema, settings.rows, settings.bytes)
+fn decode_batch(
+    group_decoder: &std::sync::Mutex<Option<FixedGroupDecoder>>,
+    messages: &[(u64, Message)],
+    schema: &SchemaRef,
+    settings: &Settings,
+) -> Result<Batch> {
+    if messages.len() == 1 {
+        let record = crate::fixed_json::decode(
+            &messages[0].1.payload,
+            schema,
+            settings.rows,
+            settings.bytes,
+        )
         .map_err(|reason| fail("decode", reason))?;
-    Batch::table(vec![record], BatchMetadata::default())
+        return Batch::table(vec![record], BatchMetadata::default());
+    }
+    if let Ok(mut guard) = group_decoder.lock()
+        && let Some(decoder) = guard.as_mut()
+    {
+        let mut total_rows = 0_usize;
+        let mut all_ok = true;
+        for (_, msg) in messages {
+            if let Some(n) = decoder.push_payload(
+                &msg.payload,
+                schema,
+                settings.rows.saturating_sub(total_rows),
+            ) {
+                total_rows += n;
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            if let Some(record) = decoder.flush()
+                && record.get_array_memory_size() <= settings.bytes
+            {
+                return Batch::table(vec![record], BatchMetadata::default());
+            }
+        } else {
+            // Reinitialize clean decoder on fallback so no partial rows remain.
+            *guard = FixedGroupDecoder::new(schema, settings.rows);
+        }
+    }
+    let mut records = Vec::with_capacity(messages.len());
+    let mut total_rows = 0_usize;
+    let mut total_bytes = 0_usize;
+    for (_, msg) in messages {
+        let record = crate::fixed_json::decode(&msg.payload, schema, settings.rows, settings.bytes)
+            .map_err(|reason| fail("decode", reason))?;
+        total_rows = total_rows.saturating_add(record.num_rows());
+        total_bytes = total_bytes.saturating_add(record.get_array_memory_size());
+        if total_rows > settings.rows || total_bytes > settings.bytes {
+            return Err(fail("decode", "JetStream batch exceeds configured limits"));
+        }
+        records.push(record);
+    }
+    Batch::table(records, BatchMetadata::default())
 }
 
 fn validate_stream(info: &stream::Info, bytes: usize) -> Result<()> {
@@ -458,10 +592,10 @@ fn validate_consumer(info: &consumer::Info, settings: &Settings) -> Result<()> {
             "JetStream requires the configured named durable pull consumer",
         ));
     }
-    if config.ack_policy != AckPolicy::Explicit || config.max_ack_pending != 1 {
+    if config.ack_policy != AckPolicy::Explicit || config.max_ack_pending < 1 {
         return Err(fail(
             "open",
-            "JetStream requires explicit ACK and max_ack_pending=1",
+            "JetStream requires explicit ACK and positive max_ack_pending",
         ));
     }
     validate_delivery(config)?;
@@ -533,9 +667,9 @@ fn resume_floor(info: &consumer::Info, durable: u64) -> Result<u64> {
     if floor == durable {
         return Ok(floor);
     }
-    if next_sequence(floor)? == durable
-        && info.delivered.stream_sequence == durable
-        && info.num_ack_pending == 1
+    let pending = durable.saturating_sub(floor);
+    if info.delivered.stream_sequence >= durable
+        && u64::try_from(info.num_ack_pending).unwrap_or(0) >= pending
     {
         return Ok(floor);
     }
@@ -569,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn acknowledger_wait_returns_immediately_when_idle_or_notified() {
         let ack = Arc::new(Acknowledger::default());
-        assert!(!ack.wait_if_pending().await);
+        assert_eq!(ack.wait_if_exhausted().await, 0);
 
         let notified = ack.cleared.notified();
         tokio::pin!(notified);
@@ -578,5 +712,46 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(5), notified)
             .await
             .expect("notify wakes immediately");
+    }
+
+    #[test]
+    fn p9_s34_consumer_validation_accepts_pipelined_max_ack_pending() {
+        let settings = Settings {
+            server: "nats://127.0.0.1:4222".parse().unwrap(),
+            tls: false,
+            tls_ca: None,
+            stream: "quotes".into(),
+            consumer: "cf".into(),
+            rows: 1024,
+            bytes: 1 << 20,
+        };
+        let mut info: consumer::Info = serde_json::from_value(json!({
+            "stream_name": "quotes",
+            "name": "cf",
+            "created": "1970-01-01T00:00:00Z",
+            "config": {
+                "durable_name": "cf",
+                "ack_policy": "explicit",
+                "deliver_policy": "all",
+                "ack_wait": 1_000_000_000,
+                "max_deliver": -1,
+                "max_ack_pending": 256
+            },
+            "delivered": { "consumer_seq": 0, "stream_seq": 0 },
+            "ack_floor": { "consumer_seq": 0, "stream_seq": 0 },
+            "num_ack_pending": 0,
+            "num_redelivered": 0,
+            "num_waiting": 0,
+            "num_pending": 0
+        }))
+        .unwrap();
+        validate_consumer(&info, &settings).expect("max_ack_pending=256 is accepted");
+        info.config.max_ack_pending = 0;
+        assert!(validate_consumer(&info, &settings).is_err());
+
+        info.ack_floor.stream_sequence = 10;
+        info.delivered.stream_sequence = 25;
+        info.num_ack_pending = 15;
+        assert_eq!(resume_floor(&info, 25).unwrap(), 10);
     }
 }
