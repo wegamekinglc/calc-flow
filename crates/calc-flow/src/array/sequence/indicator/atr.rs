@@ -264,12 +264,13 @@ impl<'a> Inputs<'a> {
     }
 
     fn dense_floats(self) -> Option<DenseAtr<'a>> {
-        let Self::Separate([high, low, close]) = self else {
+        let Self::Separate(views) = self else {
             return None;
         };
-        if high.has_nulls() || low.has_nulls() || close.has_nulls() {
+        if views.iter().any(ArrayView::has_nulls) {
             return None;
         }
+        let [high, low, close] = views;
         match (
             high.packed_float()?,
             low.packed_float()?,

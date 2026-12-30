@@ -461,6 +461,25 @@ fn validate_native_vector_descriptor(
     Ok(())
 }
 
+fn validate_native_batch_input(
+    batch: &Bound<'_, PyBatch>,
+    expected: calc_flow::array::ArrayDType,
+    path: &str,
+) -> PyResult<calc_flow::Batch> {
+    let inner = batch.get().clone_inner()?;
+    let bad = || PyTypeError::new_err(format!("{path}.backend: expected a native array payload"));
+    if inner.kind() != calc_flow::BatchKind::Array {
+        return Err(bad());
+    }
+    let payload = inner.external_payload().map_err(|_| bad())?;
+    let array = payload
+        .as_any()
+        .downcast_ref::<calc_flow::array::NativeArray>()
+        .ok_or_else(bad)?;
+    validate_native_vector_descriptor(array, expected, path)?;
+    Ok(inner)
+}
+
 fn native_array_input_batch(
     values: &Bound<'_, PyAny>,
     expected_dtype: &str,
@@ -477,25 +496,7 @@ fn native_array_input_batch(
         .map_err(crate::error::to_py_err);
     }
     if let Ok(batch) = values.cast::<PyBatch>() {
-        let inner = batch.get().clone_inner()?;
-        if inner.kind() != calc_flow::BatchKind::Array {
-            return Err(PyTypeError::new_err(format!(
-                "{path}.backend: expected a native array payload"
-            )));
-        }
-        let payload = inner.external_payload().map_err(|_| {
-            PyTypeError::new_err(format!("{path}.backend: expected a native array payload"))
-        })?;
-        let Some(array) = payload
-            .as_any()
-            .downcast_ref::<calc_flow::array::NativeArray>()
-        else {
-            return Err(PyTypeError::new_err(format!(
-                "{path}.backend: expected a native array payload"
-            )));
-        };
-        validate_native_vector_descriptor(array, expected, path)?;
-        return Ok(inner);
+        return validate_native_batch_input(batch, expected, path);
     }
     Err(PyTypeError::new_err(format!(
         "{path}.backend: expected NativeArray or native array Batch"

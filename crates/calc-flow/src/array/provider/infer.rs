@@ -52,20 +52,24 @@ pub(super) fn plan(program: Program) -> Result<Plan> {
     Ok(plan)
 }
 
-fn compute_release_schedule(plan: &Plan) -> Vec<SmallVec<[usize; 4]>> {
-    let node_count = plan.program.nodes.len();
-    let mut pinned = vec![false; node_count];
-    for (idx, node) in plan.program.nodes.iter().enumerate() {
-        if matches!(node, Node::Input { .. }) {
-            pinned[idx] = true;
-        }
-    }
+fn pinned_node_mask(plan: &Plan) -> Vec<bool> {
+    let mut pinned: Vec<bool> = plan
+        .program
+        .nodes
+        .iter()
+        .map(|node| matches!(node, Node::Input { .. }))
+        .collect();
     for output in &plan.program.outputs {
         if let Some(&idx) = plan.indices.get(&output.node) {
             pinned[idx] = true;
         }
     }
-    let mut last_use: Vec<Option<usize>> = vec![None; node_count];
+    pinned
+}
+
+fn compute_release_schedule(plan: &Plan) -> Vec<SmallVec<[usize; 4]>> {
+    let pinned = pinned_node_mask(plan);
+    let mut last_use: Vec<Option<usize>> = vec![None; pinned.len()];
     for (pos, &node_idx) in plan.order.iter().enumerate().rev() {
         for reference in plan.program.nodes[node_idx].references() {
             if let Some(&dep) = plan.indices.get(reference)

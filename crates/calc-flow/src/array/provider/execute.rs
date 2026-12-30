@@ -196,6 +196,99 @@ impl Run<'_> {
         }
     }
 
+    fn try_reuse_unary(
+        &mut self,
+        function: Unary,
+        input: &str,
+        release: &[usize],
+        options: &ArrayExecutionOptions,
+        check: Check<'_>,
+    ) -> Result<Option<NativeArray>> {
+        if matches!(function, Unary::LogicalNot) {
+            return Ok(None);
+        }
+        let arg_idx = self.plan.indices[input];
+        if !release.contains(&arg_idx) {
+            return Ok(None);
+        }
+        let Some(owned) = self.try_take_owned_f64(arg_idx) else {
+            return Ok(None);
+        };
+        check()?;
+        let out = eval_unary_owned(function, owned, options)?;
+        check()?;
+        Ok(Some(out))
+    }
+
+    fn can_reuse_operand_pair(
+        &self,
+        target_idx: usize,
+        target: &str,
+        other: &str,
+        release: &[usize],
+    ) -> Result<bool> {
+        if !release.contains(&target_idx) {
+            return Ok(false);
+        }
+        let target_view = operand(target, self.plan, &self.values)?.view();
+        let other_view = operand(other, self.plan, &self.values)?.view();
+        Ok(elementwise::can_reuse_left(target_view, other_view))
+    }
+
+    fn select_binary_reuse_operand<'b>(
+        &self,
+        function: Binary,
+        left: &'b str,
+        right: &'b str,
+        release: &[usize],
+    ) -> Result<Option<(usize, &'b str)>> {
+        let left_idx = self.plan.indices[left];
+        let right_idx = self.plan.indices[right];
+        if left_idx == right_idx {
+            return Ok(None);
+        }
+        if self.can_reuse_operand_pair(left_idx, left, right, release)? {
+            return Ok(Some((left_idx, right)));
+        }
+        if matches!(function, Binary::Add | Binary::Multiply)
+            && self.can_reuse_operand_pair(right_idx, right, left, release)?
+        {
+            return Ok(Some((right_idx, left)));
+        }
+        Ok(None)
+    }
+
+    fn try_reuse_binary(
+        &mut self,
+        function: Binary,
+        left: &str,
+        right: &str,
+        release: &[usize],
+        options: &ArrayExecutionOptions,
+        check: Check<'_>,
+    ) -> Result<Option<NativeArray>> {
+        let is_arith = matches!(
+            function,
+            Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
+        );
+        if !is_arith {
+            return Ok(None);
+        }
+        let Some((take_idx, other_id)) =
+            self.select_binary_reuse_operand(function, left, right, release)?
+        else {
+            return Ok(None);
+        };
+        let Some(owned) = self.try_take_owned_f64(take_idx) else {
+            return Ok(None);
+        };
+        check()?;
+        let other_view = operand(other_id, self.plan, &self.values)?.view();
+        let out = eval_binary_owned(function, owned, other_view, options)?;
+        check()?;
+        Ok(Some(out))
+    }
+
     fn try_evaluate_reusing(
         &mut self,
         node: &Node,
@@ -206,72 +299,13 @@ impl Run<'_> {
         match node {
             Node::Unary {
                 function, input, ..
-            } if !matches!(function, Unary::LogicalNot) => {
-                let arg_idx = self.plan.indices[input];
-                if !release.contains(&arg_idx) {
-                    return Ok(None);
-                }
-                let Some(owned) = self.try_take_owned_f64(arg_idx) else {
-                    return Ok(None);
-                };
-                check()?;
-                let out = match function {
-                    Unary::Neg => elementwise::neg_owned(owned, options),
-                    Unary::Abs => elementwise::abs_owned(owned, options),
-                    Unary::Sqrt => elementwise::sqrt_owned(owned, options),
-                    Unary::Log => elementwise::log_owned(owned, options),
-                    Unary::Exp => elementwise::exp_owned(owned, options),
-                    Unary::LogicalNot => unreachable!(),
-                }?;
-                check()?;
-                Ok(Some(out))
-            }
+            } => self.try_reuse_unary(*function, input, release, options, check),
             Node::Binary {
-                function:
-                    function @ (Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide),
+                function,
                 left,
                 right,
                 ..
-            } => {
-                let left_idx = self.plan.indices[left];
-                let right_idx = self.plan.indices[right];
-                if left_idx == right_idx {
-                    return Ok(None);
-                }
-                let reuse_left = release.contains(&left_idx)
-                    && elementwise::can_reuse_left(
-                        operand(left, self.plan, &self.values)?.view(),
-                        operand(right, self.plan, &self.values)?.view(),
-                    );
-                let reuse_right = !reuse_left
-                    && matches!(function, Binary::Add | Binary::Multiply)
-                    && release.contains(&right_idx)
-                    && elementwise::can_reuse_left(
-                        operand(right, self.plan, &self.values)?.view(),
-                        operand(left, self.plan, &self.values)?.view(),
-                    );
-                let (take_idx, other_id) = if reuse_left {
-                    (left_idx, right.as_str())
-                } else if reuse_right {
-                    (right_idx, left.as_str())
-                } else {
-                    return Ok(None);
-                };
-                let Some(owned) = self.try_take_owned_f64(take_idx) else {
-                    return Ok(None);
-                };
-                check()?;
-                let other_view = operand(other_id, self.plan, &self.values)?.view();
-                let out = match function {
-                    Binary::Add => elementwise::add_owned(owned, other_view, options),
-                    Binary::Subtract => elementwise::subtract_owned(owned, other_view, options),
-                    Binary::Multiply => elementwise::multiply_owned(owned, other_view, options),
-                    Binary::Divide => elementwise::divide_owned(owned, other_view, options),
-                    _ => unreachable!(),
-                }?;
-                check()?;
-                Ok(Some(out))
-            }
+            } => self.try_reuse_binary(*function, left, right, release, options, check),
             _ => Ok(None),
         }
     }
@@ -335,6 +369,52 @@ fn try_run_fused(
     Ok(Some(BTreeMap::from([(output_name, batch)])))
 }
 
+fn eval_unary_owned(
+    function: Unary,
+    owned: elementwise::OwnedF64,
+    options: &ArrayExecutionOptions,
+) -> Result<NativeArray> {
+    match function {
+        Unary::Neg => elementwise::neg_owned(owned, options),
+        Unary::Abs => elementwise::abs_owned(owned, options),
+        Unary::Sqrt => elementwise::sqrt_owned(owned, options),
+        Unary::Log => elementwise::log_owned(owned, options),
+        Unary::Exp => elementwise::exp_owned(owned, options),
+        Unary::LogicalNot => unreachable!("logical not filtered before reuse"),
+    }
+}
+
+fn eval_binary_owned(
+    function: Binary,
+    owned: elementwise::OwnedF64,
+    other: ArrayView<'_>,
+    options: &ArrayExecutionOptions,
+) -> Result<NativeArray> {
+    match function {
+        Binary::Add => elementwise::add_owned(owned, other, options),
+        Binary::Subtract => elementwise::subtract_owned(owned, other, options),
+        Binary::Multiply => elementwise::multiply_owned(owned, other, options),
+        Binary::Divide => elementwise::divide_owned(owned, other, options),
+        _ => unreachable!("non-arithmetic binary filtered before reuse"),
+    }
+}
+
+fn execute_unfused_steps(
+    run: &mut Run<'_>,
+    inputs: &BTreeMap<String, Batch>,
+    prepared: &Prepared,
+    check: Check<'_>,
+) -> Result<()> {
+    for (pos, &index) in run.plan.order.iter().enumerate() {
+        check()?;
+        run.values[index] = Some(run.step(pos, index, inputs, prepared.costs[index], check)?);
+        for &dead in &run.plan.release[pos] {
+            run.values[dead] = None;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     plan: &Plan,
     inputs: &BTreeMap<String, Batch>,
@@ -351,13 +431,7 @@ pub(super) fn run(
         retained: 0,
         observed: borrowed_data(inputs)?,
     };
-    for (pos, &index) in plan.order.iter().enumerate() {
-        check()?;
-        run.values[index] = Some(run.step(pos, index, inputs, prepared.costs[index], check)?);
-        for &dead in &plan.release[pos] {
-            run.values[dead] = None;
-        }
-    }
+    execute_unfused_steps(&mut run, inputs, prepared, check)?;
     check()?;
     run.publish()
 }

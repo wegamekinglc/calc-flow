@@ -229,6 +229,28 @@ fn describe_argument_types(types: &[DataType]) -> String {
     }
 }
 
+fn call_python_callback(
+    py: Python<'_>,
+    root: &Arc<PythonRoot>,
+    callback_arguments: &[ArrayRef],
+) -> PyResult<Py<PyAny>> {
+    match callback_arguments {
+        [] => root.object().call0(py),
+        [single] => {
+            let arg = arrow_compat::export_array(py, single.as_ref())?;
+            root.object().call1(py, (arg,))
+        }
+        many => {
+            let py_arguments = many
+                .iter()
+                .map(|array| arrow_compat::export_array(py, array.as_ref()))
+                .collect::<PyResult<Vec<_>>>()?;
+            let tuple = PyTuple::new(py, py_arguments)?;
+            root.object().call1(py, tuple)
+        }
+    }
+}
+
 fn invoke_python_udf(
     identity: &str,
     root: &Arc<PythonRoot>,
@@ -240,25 +262,54 @@ fn invoke_python_udf(
     let (callback_arguments, length, all_scalar) =
         normalize_arguments(identity, expected_inputs, argument_count, arguments)?;
     Python::attach(|py| {
-        let output = match callback_arguments.as_slice() {
-            [] => root.object().call0(py)?,
-            [single] => {
-                let arg = arrow_compat::export_array(py, single.as_ref())?;
-                root.object().call1(py, (arg,))?
-            }
-            many => {
-                let py_arguments = many
-                    .iter()
-                    .map(|array| arrow_compat::export_array(py, array.as_ref()))
-                    .collect::<PyResult<Vec<_>>>()?;
-                let tuple = PyTuple::new(py, py_arguments)?;
-                root.object().call1(py, tuple)?
-            }
-        };
+        let output = call_python_callback(py, root, &callback_arguments)?;
         python_output_to_columnar(py, output.bind(py), expected_return, length, all_scalar)
             .map_err(PyValueError::new_err)
     })
     .map_err(|error| error.to_string())
+}
+
+fn resolve_argument_length(
+    identity: &str,
+    arguments: &[ColumnarValue],
+) -> Result<Option<usize>, String> {
+    let mut expected_len: Option<usize> = None;
+    for value in arguments {
+        if let ColumnarValue::Array(array) = value {
+            match expected_len {
+                Some(prev) if array.len() != prev => {
+                    return Err(format!("{identity} received arrays with unequal lengths"));
+                }
+                None => expected_len = Some(array.len()),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(expected_len)
+}
+
+fn coerce_argument_array(
+    identity: &str,
+    value: &ColumnarValue,
+    expected: &DataType,
+    length: usize,
+) -> Result<ArrayRef, String> {
+    let actual = match value {
+        ColumnarValue::Array(array) => array.data_type().clone(),
+        ColumnarValue::Scalar(value) => value.data_type(),
+    };
+    if &actual != expected {
+        return Err(format!(
+            "{identity} argument Arrow type must be {}; received {actual}",
+            arrow_type_name(expected)
+        ));
+    }
+    match value {
+        ColumnarValue::Array(array) => Ok(Arc::clone(array)),
+        ColumnarValue::Scalar(value) => value
+            .to_array_of_size(length)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 fn normalize_arguments(
@@ -286,43 +337,14 @@ fn normalize_arguments(
             arguments.len()
         ));
     }
-    let mut expected_len: Option<usize> = None;
-    for value in arguments {
-        if let ColumnarValue::Array(array) = value {
-            if let Some(prev) = expected_len {
-                if array.len() != prev {
-                    return Err(format!("{identity} received arrays with unequal lengths"));
-                }
-            } else {
-                expected_len = Some(array.len());
-            }
-        }
-    }
+    let expected_len = resolve_argument_length(identity, arguments)?;
     let length = expected_len.unwrap_or(1);
-    let all_scalar = expected_len.is_none();
     let arrays = arguments
         .iter()
         .zip(expected_inputs)
-        .map(|(value, expected)| {
-            let actual = match value {
-                ColumnarValue::Array(array) => array.data_type().clone(),
-                ColumnarValue::Scalar(value) => value.data_type(),
-            };
-            if &actual != expected {
-                return Err(format!(
-                    "{identity} argument Arrow type must be {}; received {actual}",
-                    arrow_type_name(expected)
-                ));
-            }
-            match value {
-                ColumnarValue::Array(array) => Ok(Arc::clone(array)),
-                ColumnarValue::Scalar(value) => value
-                    .to_array_of_size(length)
-                    .map_err(|error| error.to_string()),
-            }
-        })
+        .map(|(value, expected)| coerce_argument_array(identity, value, expected, length))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((arrays, length, all_scalar))
+    Ok((arrays, length, expected_len.is_none()))
 }
 
 fn python_scalar_value<'py>(

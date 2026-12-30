@@ -164,6 +164,53 @@ fn for_each_chunk_mut_checked_serial<T>(
     Ok(())
 }
 
+fn run_checked_lane_team<T: Send>(
+    first: &mut [T],
+    rest: &mut [T],
+    lane_len: usize,
+    lane_band: usize,
+    check: &mut dyn FnMut() -> crate::Result<()>,
+    work_ref: &(impl Fn(usize, &mut [T]) + Sync),
+) -> crate::Result<()> {
+    let gate = BandGate::new();
+    std::thread::scope(|scope| {
+        let mut lane_offset = lane_len;
+        for slice in rest.chunks_mut(lane_len) {
+            let start = lane_offset;
+            lane_offset += slice.len();
+            let gate_ref = &gate;
+            scope.spawn(move || run_worker_bands(slice, start, lane_band, gate_ref, work_ref));
+        }
+        let guard = GateGuard::new(&gate);
+        let mut sub_offset = 0_usize;
+        for (band_idx, sub) in first.chunks_mut(lane_band).enumerate() {
+            check()?;
+            gate.allow_through(band_idx + 1);
+            work_ref(sub_offset, sub);
+            sub_offset += sub.len();
+        }
+        guard.finish();
+        Ok(())
+    })
+}
+
+fn run_worker_bands<T>(
+    slice: &mut [T],
+    start: usize,
+    lane_band: usize,
+    gate: &BandGate,
+    work: &(impl Fn(usize, &mut [T]) + Sync),
+) {
+    let mut sub_offset = 0_usize;
+    for (band_idx, sub) in slice.chunks_mut(lane_band).enumerate() {
+        if !gate.wait_band(band_idx) {
+            return;
+        }
+        work(start + sub_offset, sub);
+        sub_offset += sub.len();
+    }
+}
+
 /// Processes `output` in checked super-bands, invoking `check` on the caller
 /// thread between bands and parallelizing across `lanes` workers using a
 /// single scoped worker team for the entire operation.
@@ -194,36 +241,7 @@ pub(crate) fn for_each_chunk_mut_checked<T: Send>(
     }
     let lane_band = band.div_ceil(lanes).max(step).div_ceil(step) * step;
     let (first, rest) = output.split_at_mut(lane_len);
-    let work_ref = &work;
-    let gate = BandGate::new();
-    std::thread::scope(|scope| {
-        let mut lane_offset = lane_len;
-        for slice in rest.chunks_mut(lane_len) {
-            let start = lane_offset;
-            lane_offset += slice.len();
-            let gate_ref = &gate;
-            scope.spawn(move || {
-                let mut sub_offset = 0_usize;
-                for (band_idx, sub) in slice.chunks_mut(lane_band).enumerate() {
-                    if !gate_ref.wait_band(band_idx) {
-                        return;
-                    }
-                    work_ref(start + sub_offset, sub);
-                    sub_offset += sub.len();
-                }
-            });
-        }
-        let guard = GateGuard::new(&gate);
-        let mut sub_offset = 0_usize;
-        for (band_idx, sub) in first.chunks_mut(lane_band).enumerate() {
-            check()?;
-            gate.allow_through(band_idx + 1);
-            work_ref(sub_offset, sub);
-            sub_offset += sub.len();
-        }
-        guard.finish();
-        Ok(())
-    })
+    run_checked_lane_team(first, rest, lane_len, lane_band, check, &work)
 }
 
 /// Reduces `band` across `lanes` worker threads and merges lane partials on the
@@ -257,6 +275,78 @@ pub(crate) fn reduce_band_parallel<T: Sync, A: Send>(
     }
 }
 
+fn reduce_worker_bands<T, A>(
+    values: &[T],
+    band: usize,
+    lanes: usize,
+    worker_idx: usize,
+    gate: &BandGate,
+    map_ref: &(impl Fn(&[T]) -> A + Sync),
+) -> Vec<Option<A>> {
+    let mut out = Vec::with_capacity(values.len().div_ceil(band));
+    for (band_idx, band_slice) in values.chunks(band).enumerate() {
+        if !gate.wait_band(band_idx) {
+            break;
+        }
+        let chunk_len = band_slice.len().div_ceil(lanes).max(1);
+        out.push(band_slice.chunks(chunk_len).nth(worker_idx).map(map_ref));
+    }
+    out
+}
+
+type WorkerPartials<A> = Vec<Vec<Option<A>>>;
+
+fn reduce_checked_team<T: Sync, A: Send>(
+    values: &[T],
+    lanes: usize,
+    band: usize,
+    check: &mut dyn FnMut() -> crate::Result<()>,
+    map_ref: &(impl Fn(&[T]) -> A + Sync),
+) -> crate::Result<(Vec<A>, WorkerPartials<A>)> {
+    let gate = BandGate::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..lanes)
+            .map(|worker_idx| {
+                let gate_ref = &gate;
+                scope.spawn(move || {
+                    reduce_worker_bands(values, band, lanes, worker_idx, gate_ref, map_ref)
+                })
+            })
+            .collect();
+        let guard = GateGuard::new(&gate);
+        let mut caller_partials = Vec::with_capacity(values.len().div_ceil(band));
+        for (band_idx, band_slice) in values.chunks(band).enumerate() {
+            check()?;
+            gate.allow_through(band_idx + 1);
+            let chunk_len = band_slice.len().div_ceil(lanes).max(1);
+            let first = band_slice.chunks(chunk_len).next().unwrap_or(&[]);
+            caller_partials.push(map_ref(first));
+        }
+        guard.finish();
+        let workers = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("array reduction worker panicked"))
+            .collect();
+        crate::Result::Ok((caller_partials, workers))
+    })
+}
+
+fn merge_checked_partials<A>(
+    caller_partials: Vec<A>,
+    worker_partials: Vec<Vec<Option<A>>>,
+    mut merge: impl FnMut(A),
+) {
+    let mut worker_iters: Vec<_> = worker_partials.into_iter().map(Vec::into_iter).collect();
+    for part0 in caller_partials {
+        merge(part0);
+        for iter in &mut worker_iters {
+            if let Some(Some(part)) = iter.next() {
+                merge(part);
+            }
+        }
+    }
+}
+
 /// Reduces `values` in checked super-bands, checking cancellation on the caller
 /// thread before each band and merging deterministically with a single scoped
 /// worker team across all bands.
@@ -279,53 +369,9 @@ pub(crate) fn reduce_chunks_checked<T: Sync, A: Send>(
         }
         return Ok(());
     }
-    let num_bands = values.len().div_ceil(band);
-    let map_ref = &map_slice;
-    let gate = BandGate::new();
-    let (caller_partials, worker_partials): (Vec<A>, Vec<Vec<Option<A>>>) =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (1..lanes)
-                .map(|worker_idx| {
-                    let gate_ref = &gate;
-                    scope.spawn(move || {
-                        let mut out = Vec::with_capacity(num_bands);
-                        for (band_idx, band_slice) in values.chunks(band).enumerate() {
-                            if !gate_ref.wait_band(band_idx) {
-                                break;
-                            }
-                            let chunk_len = band_slice.len().div_ceil(lanes).max(1);
-                            let part = band_slice.chunks(chunk_len).nth(worker_idx).map(map_ref);
-                            out.push(part);
-                        }
-                        out
-                    })
-                })
-                .collect();
-            let guard = GateGuard::new(&gate);
-            let mut caller_partials = Vec::with_capacity(num_bands);
-            for (band_idx, band_slice) in values.chunks(band).enumerate() {
-                check()?;
-                gate.allow_through(band_idx + 1);
-                let chunk_len = band_slice.len().div_ceil(lanes).max(1);
-                let first = band_slice.chunks(chunk_len).next().unwrap_or(&[]);
-                caller_partials.push(map_ref(first));
-            }
-            guard.finish();
-            let workers = handles
-                .into_iter()
-                .map(|handle| handle.join().expect("array reduction worker panicked"))
-                .collect();
-            crate::Result::Ok((caller_partials, workers))
-        })?;
-    let mut worker_iters: Vec<_> = worker_partials.into_iter().map(Vec::into_iter).collect();
-    for part0 in caller_partials {
-        merge(part0);
-        for iter in &mut worker_iters {
-            if let Some(Some(part)) = iter.next() {
-                merge(part);
-            }
-        }
-    }
+    let (caller_partials, worker_partials) =
+        reduce_checked_team(values, lanes, band, check, &map_slice)?;
+    merge_checked_partials(caller_partials, worker_partials, merge);
     Ok(())
 }
 

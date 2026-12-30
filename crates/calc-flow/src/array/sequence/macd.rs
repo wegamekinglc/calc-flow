@@ -100,6 +100,27 @@ impl MacdState {
     ) -> Result<Prepared> {
         self.prepare(input, execution, captures, false, check)
     }
+    fn evaluate_input(
+        &self,
+        input: ArrayView<'_>,
+        buffers: &mut Buffers,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<MacdKernel> {
+        if !input.has_nulls()
+            && let Some(packed) = input.packed_float()
+        {
+            return match packed {
+                FloatValues::Float64(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options, buffers, check)
+                }
+                FloatValues::Float32(prices) => {
+                    evaluate_dense(self.kernel, prices, self.options, buffers, check)
+                }
+            };
+        }
+        self.evaluate(input, |values| buffers.push(values), check)
+    }
+
     fn prepare(
         &self,
         input: ArrayView<'_>,
@@ -118,20 +139,7 @@ impl MacdState {
                 check,
             );
         }
-        let kernel = if !input.has_nulls()
-            && let Some(packed) = input.packed_float()
-        {
-            match packed {
-                FloatValues::Float64(prices) => {
-                    evaluate_dense(self.kernel, prices, self.options, &mut buffers, check)?
-                }
-                FloatValues::Float32(prices) => {
-                    evaluate_dense(self.kernel, prices, self.options, &mut buffers, check)?
-                }
-            }
-        } else {
-            self.evaluate(input, |values| buffers.push(values), check)?
-        };
+        let kernel = self.evaluate_input(input, &mut buffers, check)?;
         let candidate = Some(Self {
             options: self.options,
             limits: self.limits,

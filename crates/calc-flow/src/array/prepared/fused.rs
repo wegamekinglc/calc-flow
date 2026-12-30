@@ -229,14 +229,15 @@ enum FusedInner {
 }
 
 fn fused_unary_kind(kind: Kind, allow_transcendental: bool) -> Option<FusedUnary> {
-    match kind {
-        Kind::Neg => Some(FusedUnary::Neg),
-        Kind::Abs => Some(FusedUnary::Abs),
-        Kind::Sqrt if allow_transcendental => Some(FusedUnary::Sqrt),
-        Kind::Log if allow_transcendental => Some(FusedUnary::Log),
-        Kind::Exp if allow_transcendental => Some(FusedUnary::Exp),
-        _ => None,
-    }
+    let op = match kind {
+        Kind::Neg => return Some(FusedUnary::Neg),
+        Kind::Abs => return Some(FusedUnary::Abs),
+        Kind::Sqrt => FusedUnary::Sqrt,
+        Kind::Log => FusedUnary::Log,
+        Kind::Exp => FusedUnary::Exp,
+        _ => return None,
+    };
+    allow_transcendental.then_some(op)
 }
 
 fn fused_binary_kind(kind: Kind) -> Option<FusedBinary> {
@@ -368,14 +369,15 @@ fn compile_prepared_kernel<T: FusedFloat>(
 }
 
 fn provider_unary_kind(function: ProviderUnary, allow_transcendental: bool) -> Option<FusedUnary> {
-    match function {
-        ProviderUnary::Neg => Some(FusedUnary::Neg),
-        ProviderUnary::Abs => Some(FusedUnary::Abs),
-        ProviderUnary::Sqrt if allow_transcendental => Some(FusedUnary::Sqrt),
-        ProviderUnary::Log if allow_transcendental => Some(FusedUnary::Log),
-        ProviderUnary::Exp if allow_transcendental => Some(FusedUnary::Exp),
-        _ => None,
-    }
+    let op = match function {
+        ProviderUnary::Neg => return Some(FusedUnary::Neg),
+        ProviderUnary::Abs => return Some(FusedUnary::Abs),
+        ProviderUnary::Sqrt => FusedUnary::Sqrt,
+        ProviderUnary::Log => FusedUnary::Log,
+        ProviderUnary::Exp => FusedUnary::Exp,
+        ProviderUnary::LogicalNot => return None,
+    };
+    allow_transcendental.then_some(op)
 }
 
 fn provider_binary_kind(function: ProviderBinary) -> Option<FusedBinary> {
@@ -407,6 +409,96 @@ fn provider_literal_f64(dtype: ProviderDType, value: &serde_json::Value) -> Opti
         .filter(|v| v.is_finite())
 }
 
+struct ProviderCompiler<'a, T: FusedFloat> {
+    indices: &'a BTreeMap<String, usize>,
+    descriptors: &'a [ProviderDescriptor],
+    expected_dtype: ProviderDType,
+    output_idx: usize,
+    allow_transcendental: bool,
+    slot_map: Vec<Option<FusedOperand<T>>>,
+    fused_steps: Vec<FusedStep<T>>,
+    next_temp: usize,
+}
+
+fn is_valid_binary_rhs<T: FusedFloat>(binary: FusedBinary, rhs: FusedOperand<T>) -> bool {
+    !matches!(binary, FusedBinary::Pow)
+        || matches!(rhs, FusedOperand::Lit(exp) if exp.is_valid_pow_exponent())
+}
+
+impl<T: FusedFloat> ProviderCompiler<'_, T> {
+    fn push_step(&mut self, idx: usize, op: FusedStepOp<T>) -> Option<()> {
+        let dst_temp = match assign_dst_temp(
+            idx,
+            self.output_idx,
+            &mut self.slot_map,
+            &mut self.next_temp,
+        )? {
+            DstSlot::Final => None,
+            DstSlot::Temp(t) => Some(t),
+        };
+        self.fused_steps.push(FusedStep { op, dst_temp });
+        Some(())
+    }
+
+    fn compile_unary(&mut self, idx: usize, function: ProviderUnary, input: &str) -> Option<()> {
+        if self.descriptors[idx].dtype != self.expected_dtype {
+            return None;
+        }
+        let unary = provider_unary_kind(function, self.allow_transcendental)?;
+        let arg = self.slot_map[*self.indices.get(input)?]?;
+        self.push_step(idx, FusedStepOp::Unary(unary, arg))
+    }
+
+    fn compile_binary(
+        &mut self,
+        idx: usize,
+        function: ProviderBinary,
+        left: &str,
+        right: &str,
+    ) -> Option<()> {
+        if self.descriptors[idx].dtype != self.expected_dtype {
+            return None;
+        }
+        let binary = provider_binary_kind(function)?;
+        let lhs = self.slot_map[*self.indices.get(left)?]?;
+        let rhs = self.slot_map[*self.indices.get(right)?]?;
+        if !is_valid_binary_rhs(binary, rhs) {
+            return None;
+        }
+        self.push_step(idx, FusedStepOp::Binary(binary, lhs, rhs))
+    }
+
+    fn compile_node(
+        &mut self,
+        idx: usize,
+        node: &ProviderNode,
+        input_positions: &BTreeMap<&str, usize>,
+        extract_literal: &impl Fn(ProviderDType, &serde_json::Value) -> Option<T>,
+    ) -> Option<()> {
+        match node {
+            ProviderNode::Input { name, .. } => {
+                self.slot_map[idx] =
+                    Some(FusedOperand::Input(*input_positions.get(name.as_str())?));
+                Some(())
+            }
+            ProviderNode::Literal { dtype, value, .. } => {
+                self.slot_map[idx] = Some(FusedOperand::Lit(extract_literal(*dtype, value)?));
+                Some(())
+            }
+            ProviderNode::Unary {
+                function, input, ..
+            } => self.compile_unary(idx, *function, input),
+            ProviderNode::Binary {
+                function,
+                left,
+                right,
+                ..
+            } => self.compile_binary(idx, *function, left, right),
+            _ => None,
+        }
+    }
+}
+
 fn compile_provider_kernel<T: FusedFloat>(
     program: &ProviderProgram,
     order: &[usize],
@@ -422,75 +514,48 @@ fn compile_provider_kernel<T: FusedFloat>(
         .enumerate()
         .map(|(i, inp)| (inp.name.as_str(), i))
         .collect();
-    let mut slot_map: Vec<Option<FusedOperand<T>>> = vec![None; program.nodes.len()];
-    let mut fused_steps = Vec::with_capacity(order.len());
-    let mut next_temp = 0usize;
-    let allow_transcendental = expected_dtype == ProviderDType::Float64;
-
+    let mut compiler = ProviderCompiler {
+        indices,
+        descriptors,
+        expected_dtype,
+        output_idx,
+        allow_transcendental: expected_dtype == ProviderDType::Float64,
+        slot_map: vec![None; program.nodes.len()],
+        fused_steps: Vec::with_capacity(order.len()),
+        next_temp: 0,
+    };
     for &idx in order {
-        let node = &program.nodes[idx];
-        match node {
-            ProviderNode::Input { name, .. } => {
-                let &pos = input_positions.get(name.as_str())?;
-                slot_map[idx] = Some(FusedOperand::Input(pos));
-            }
-            ProviderNode::Literal { dtype, value, .. } => {
-                slot_map[idx] = Some(FusedOperand::Lit(extract_literal(*dtype, value)?));
-            }
-            ProviderNode::Unary {
-                function, input, ..
-            } => {
-                if descriptors[idx].dtype != expected_dtype {
-                    return None;
-                }
-                let unary = provider_unary_kind(*function, allow_transcendental)?;
-                let arg = slot_map[*indices.get(input)?]?;
-                let dst_temp =
-                    match assign_dst_temp(idx, output_idx, &mut slot_map, &mut next_temp)? {
-                        DstSlot::Final => None,
-                        DstSlot::Temp(t) => Some(t),
-                    };
-                fused_steps.push(FusedStep {
-                    op: FusedStepOp::Unary(unary, arg),
-                    dst_temp,
-                });
-            }
-            ProviderNode::Binary {
-                function,
-                left,
-                right,
-                ..
-            } => {
-                if descriptors[idx].dtype != expected_dtype {
-                    return None;
-                }
-                let binary = provider_binary_kind(*function)?;
-                let lhs = slot_map[*indices.get(left)?]?;
-                let rhs = slot_map[*indices.get(right)?]?;
-                if matches!(binary, FusedBinary::Pow)
-                    && !matches!(rhs, FusedOperand::Lit(exp) if exp.is_valid_pow_exponent())
-                {
-                    return None;
-                }
-                let dst_temp =
-                    match assign_dst_temp(idx, output_idx, &mut slot_map, &mut next_temp)? {
-                        DstSlot::Final => None,
-                        DstSlot::Temp(t) => Some(t),
-                    };
-                fused_steps.push(FusedStep {
-                    op: FusedStepOp::Binary(binary, lhs, rhs),
-                    dst_temp,
-                });
-            }
-            _ => return None,
-        }
+        compiler.compile_node(idx, &program.nodes[idx], &input_positions, &extract_literal)?;
     }
-    (fused_steps.len() >= 2 && fused_steps.last().is_some_and(|s| s.dst_temp.is_none())).then_some(
-        FusedKernel {
-            steps: fused_steps,
-            temp_count: next_temp,
-        },
-    )
+    let valid = compiler.fused_steps.len() >= 2
+        && compiler
+            .fused_steps
+            .last()
+            .is_some_and(|s| s.dst_temp.is_none());
+    valid.then_some(FusedKernel {
+        steps: compiler.fused_steps,
+        temp_count: compiler.next_temp,
+    })
+}
+
+fn uniform_prepared_dtype(input_count: usize, descriptors: &[Descriptor]) -> Option<ArrayDType> {
+    if input_count == 0 {
+        return None;
+    }
+    let dtype = descriptors.first()?.dtype;
+    descriptors[..input_count]
+        .iter()
+        .all(|desc| desc.dtype == dtype)
+        .then_some(dtype)
+}
+
+fn uniform_provider_dtype(program: &ProviderProgram) -> Option<ProviderDType> {
+    let dtype = program.inputs.first()?.dtype;
+    program
+        .inputs
+        .iter()
+        .all(|inp| inp.dtype == dtype)
+        .then_some(dtype)
 }
 
 impl FusedFloatGraph {
@@ -504,17 +569,10 @@ impl FusedFloatGraph {
         let [output] = outputs else {
             return None;
         };
-        if output.slot < input_count || steps.len() < 2 || input_count == 0 {
+        if output.slot < input_count || steps.len() < 2 {
             return None;
         }
-        let dtype = descriptors[0].dtype;
-        if !descriptors[..input_count]
-            .iter()
-            .all(|desc| desc.dtype == dtype)
-        {
-            return None;
-        }
-        let inner = match dtype {
+        let inner = match uniform_prepared_dtype(input_count, descriptors)? {
             ArrayDType::Float64 => FusedInner::F64(compile_prepared_kernel(
                 input_count,
                 descriptors,
@@ -543,14 +601,8 @@ impl FusedFloatGraph {
         let [output] = program.outputs.as_slice() else {
             return None;
         };
-        if program.inputs.is_empty() {
-            return None;
-        }
+        let dtype = uniform_provider_dtype(program)?;
         let output_idx = *indices.get(&output.node)?;
-        let dtype = program.inputs[0].dtype;
-        if !program.inputs.iter().all(|inp| inp.dtype == dtype) {
-            return None;
-        }
         let inner = match dtype {
             ProviderDType::Float64 => FusedInner::F64(compile_provider_kernel(
                 program,

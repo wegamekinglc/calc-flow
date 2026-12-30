@@ -121,15 +121,11 @@ fn is_repeatable_arrow_producer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     let Ok(module) = value.get_type().module() else {
         return Ok(false);
     };
-    let Ok(name) = module.to_str() else {
+    let Ok(name) = module.to_cow() else {
         return Ok(false);
     };
-    Ok(name == "polars"
-        || name.starts_with("polars.")
-        || name == "arro3"
-        || name.starts_with("arro3.")
-        || name == "duckdb"
-        || name.starts_with("duckdb."))
+    let root = name.split('.').next().unwrap_or("");
+    Ok(matches!(root, "polars" | "arro3" | "duckdb"))
 }
 
 fn has_clean_arrow_c_schema(value: &Bound<'_, PyAny>) -> PyResult<bool> {
