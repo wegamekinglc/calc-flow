@@ -267,11 +267,7 @@ impl Run<'_> {
         options: &ArrayExecutionOptions,
         check: Check<'_>,
     ) -> Result<Option<NativeArray>> {
-        let is_arith = matches!(
-            function,
-            Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
-        );
-        if !is_arith {
+        if !is_reusable_binary(function) {
             return Ok(None);
         }
         let Some((take_idx, other_id)) =
@@ -382,6 +378,13 @@ fn eval_unary_owned(
         Unary::Exp => elementwise::exp_owned(owned, options),
         Unary::LogicalNot => unreachable!("logical not filtered before reuse"),
     }
+}
+
+fn is_reusable_binary(function: Binary) -> bool {
+    matches!(
+        function,
+        Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
+    )
 }
 
 fn eval_binary_owned(

@@ -558,6 +558,33 @@ fn uniform_provider_dtype(program: &ProviderProgram) -> Option<ProviderDType> {
         .then_some(dtype)
 }
 
+fn compile_prepared_inner(
+    dtype: ArrayDType,
+    input_count: usize,
+    descriptors: &[Descriptor],
+    step_kinds: &[Kind],
+    steps: &[Step],
+    output_slot: usize,
+) -> Option<FusedInner> {
+    match dtype {
+        ArrayDType::Float64 => Some(FusedInner::F64(compile_prepared_kernel(
+            input_count,
+            descriptors,
+            step_kinds,
+            steps,
+            output_slot,
+        )?)),
+        ArrayDType::Float32 => Some(FusedInner::F32(compile_prepared_kernel(
+            input_count,
+            descriptors,
+            step_kinds,
+            steps,
+            output_slot,
+        )?)),
+        _ => None,
+    }
+}
+
 impl FusedFloatGraph {
     pub(super) fn try_compile(
         input_count: usize,
@@ -572,23 +599,15 @@ impl FusedFloatGraph {
         if output.slot < input_count || steps.len() < 2 {
             return None;
         }
-        let inner = match uniform_prepared_dtype(input_count, descriptors)? {
-            ArrayDType::Float64 => FusedInner::F64(compile_prepared_kernel(
-                input_count,
-                descriptors,
-                step_kinds,
-                steps,
-                output.slot,
-            )?),
-            ArrayDType::Float32 => FusedInner::F32(compile_prepared_kernel(
-                input_count,
-                descriptors,
-                step_kinds,
-                steps,
-                output.slot,
-            )?),
-            _ => return None,
-        };
+        let dtype = uniform_prepared_dtype(input_count, descriptors)?;
+        let inner = compile_prepared_inner(
+            dtype,
+            input_count,
+            descriptors,
+            step_kinds,
+            steps,
+            output.slot,
+        )?;
         Some(Self { inner })
     }
 
