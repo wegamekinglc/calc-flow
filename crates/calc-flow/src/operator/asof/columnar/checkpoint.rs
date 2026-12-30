@@ -121,86 +121,118 @@ impl CheckpointSegmentCache {
 }
 
 impl ColumnarState {
-    pub(in crate::operator::asof) fn capture(
+    fn capture_keys_segment(
         &self,
+        cache: &mut CheckpointSegmentCache,
         limit: usize,
-    ) -> Result<BTreeMap<String, StateSegment>> {
-        if self.next_run == 0
+        cache_cap: usize,
+    ) -> Result<StateSegment> {
+        if let Some((len, seg)) = &cache.keys
+            && *len == self.keys.len()
+            && seg.bytes().len() <= limit
+        {
+            return Ok(seg.clone());
+        }
+        let record = self.key_record()?;
+        let bytes = codec::encode_batch(&record, limit)?;
+        let seg = StateSegment::new(bytes);
+        cache.try_cache_keys(self.keys.len(), &seg, cache_cap);
+        Ok(seg)
+    }
+
+    fn capture_identity_segment(
+        run: &Run,
+        key: (u8, u64),
+        large_sequence: bool,
+        cache: &mut CheckpointSegmentCache,
+        limit: usize,
+        cache_cap: usize,
+    ) -> Result<StateSegment> {
+        let live_counts = run.live_counts();
+        if let Some((pr, ir, seg)) = cache.identities.get(&key)
+            && (*pr, *ir) == live_counts
+            && seg.bytes().len() <= limit
+        {
+            return Ok(seg.clone());
+        }
+        let identity = identity_record(run, large_sequence)?;
+        let bytes = codec::encode_batch(&identity, limit)?;
+        let seg = StateSegment::new(bytes);
+        cache.try_cache_identity(key, live_counts, &seg, cache_cap);
+        Ok(seg)
+    }
+
+    fn capture_payload_segment(
+        payload: &RecordBatch,
+        key: (u8, u64),
+        cache: &mut CheckpointSegmentCache,
+        limit: usize,
+        cache_cap: usize,
+    ) -> Result<StateSegment> {
+        if let Some(seg) = cache.payloads.get(&key)
+            && seg.bytes().len() <= limit
+        {
+            return Ok(seg.clone());
+        }
+        let bytes = codec::encode_batch(payload, limit)?;
+        let seg = StateSegment::new(bytes);
+        cache.try_cache_payload(key, &seg, cache_cap);
+        Ok(seg)
+    }
+
+    fn capture_side_runs(
+        side: usize,
+        runs: &BTreeMap<u64, Run>,
+        cache: &mut CheckpointSegmentCache,
+        limit: usize,
+        segments: &mut BTreeMap<String, StateSegment>,
+        descriptors: &mut Vec<RunDescriptor>,
+    ) -> Result<()> {
+        let side_u8 = u8::from(side == 1);
+        let cache_cap = limit / 2;
+        for (&run_id, run) in runs {
+            let large_sequence = matches!(run.sequences(), SequenceColumn::LargeBinary(_));
+            let key = (side_u8, run_id);
+            let id_seg =
+                Self::capture_identity_segment(run, key, large_sequence, cache, limit, cache_cap)?;
+            segments.insert(identity_id(side, run_id), id_seg);
+            let (payload_charge, identity_charge) = run.charges();
+            let has_payload = if let Some(payload) = run.payload_record() {
+                let pay_seg = Self::capture_payload_segment(payload, key, cache, limit, cache_cap)?;
+                segments.insert(payload_id(side, run_id), pay_seg);
+                true
+            } else {
+                false
+            };
+            descriptors.push(RunDescriptor {
+                side: side_u8,
+                run: run_id,
+                rows: run.rows() as u64,
+                large_sequence,
+                payload: has_payload,
+                payload_charge: if has_payload {
+                    payload_charge as u64
+                } else {
+                    0
+                },
+                identity_charge: identity_charge as u64,
+            });
+        }
+        Ok(())
+    }
+
+    fn is_empty_for_checkpoint(&self) -> bool {
+        self.next_run == 0
             && self.keys.is_empty()
             && self.left_runs.is_empty()
             && self.right_runs.is_empty()
-        {
-            return Ok(BTreeMap::new());
-        }
-        let mut cache = self.checkpoint_cache.lock();
-        cache.prune(&self.left_runs, &self.right_runs, self.keys.len());
-        let cache_cap = limit / 2;
-        let mut segments = BTreeMap::new();
-        if !self.keys.is_empty() {
-            let segment = if let Some((len, seg)) = &cache.keys
-                && *len == self.keys.len()
-                && seg.bytes().len() <= limit
-            {
-                seg.clone()
-            } else {
-                let record = self.key_record()?;
-                let bytes = codec::encode_batch(&record, limit)?;
-                let seg = StateSegment::new(bytes);
-                cache.try_cache_keys(self.keys.len(), &seg, cache_cap);
-                seg
-            };
-            segments.insert(KEYS_ID.into(), segment);
-        }
-        let mut descriptors = Vec::new();
-        for (side, runs) in [(0_usize, &self.left_runs), (1_usize, &self.right_runs)] {
-            let side_u8 = u8::from(side == 1);
-            for (&run_id, run) in runs {
-                let large_sequence = matches!(run.sequences(), SequenceColumn::LargeBinary(_));
-                let identity_id = identity_id(side, run_id);
-                let live_counts = run.live_counts();
-                let id_seg = if let Some((pr, ir, seg)) = cache.identities.get(&(side_u8, run_id))
-                    && (*pr, *ir) == live_counts
-                    && seg.bytes().len() <= limit
-                {
-                    seg.clone()
-                } else {
-                    let identity = identity_record(run, large_sequence)?;
-                    let bytes = codec::encode_batch(&identity, limit)?;
-                    let seg = StateSegment::new(bytes);
-                    cache.try_cache_identity((side_u8, run_id), live_counts, &seg, cache_cap);
-                    seg
-                };
-                segments.insert(identity_id, id_seg);
-                let (payload_charge, identity_charge) = run.charges();
-                if let Some(payload) = run.payload_record() {
-                    let pay_seg = if let Some(seg) = cache.payloads.get(&(side_u8, run_id))
-                        && seg.bytes().len() <= limit
-                    {
-                        seg.clone()
-                    } else {
-                        let bytes = codec::encode_batch(payload, limit)?;
-                        let seg = StateSegment::new(bytes);
-                        cache.try_cache_payload((side_u8, run_id), &seg, cache_cap);
-                        seg
-                    };
-                    segments.insert(payload_id(side, run_id), pay_seg);
-                }
-                descriptors.push(RunDescriptor {
-                    side: side_u8,
-                    run: run_id,
-                    rows: run.rows() as u64,
-                    large_sequence,
-                    payload: run.payload_record().is_some(),
-                    payload_charge: if run.payload_record().is_some() {
-                        payload_charge as u64
-                    } else {
-                        0
-                    },
-                    identity_charge: identity_charge as u64,
-                });
-            }
-        }
-        drop(cache);
+    }
+
+    fn encode_control_segment(
+        &self,
+        descriptors: Vec<RunDescriptor>,
+        limit: usize,
+    ) -> Result<StateSegment> {
         let control = Control {
             version: 1,
             next_run: self.next_run,
@@ -217,7 +249,43 @@ impl ColumnarState {
                     &error.to_string(),
                 )
             })?;
-        segments.insert(CONTROL_ID.into(), StateSegment::new(bytes));
+        Ok(StateSegment::new(bytes))
+    }
+
+    pub(in crate::operator::asof) fn capture(
+        &self,
+        limit: usize,
+    ) -> Result<BTreeMap<String, StateSegment>> {
+        if self.is_empty_for_checkpoint() {
+            return Ok(BTreeMap::new());
+        }
+        let mut cache = self.checkpoint_cache.lock();
+        cache.prune(&self.left_runs, &self.right_runs, self.keys.len());
+        let mut segments = BTreeMap::new();
+        if !self.keys.is_empty() {
+            let seg = self.capture_keys_segment(&mut cache, limit, limit / 2)?;
+            segments.insert(KEYS_ID.into(), seg);
+        }
+        let mut descriptors = Vec::new();
+        Self::capture_side_runs(
+            0,
+            &self.left_runs,
+            &mut cache,
+            limit,
+            &mut segments,
+            &mut descriptors,
+        )?;
+        Self::capture_side_runs(
+            1,
+            &self.right_runs,
+            &mut cache,
+            limit,
+            &mut segments,
+            &mut descriptors,
+        )?;
+        drop(cache);
+        let control_seg = self.encode_control_segment(descriptors, limit)?;
+        segments.insert(CONTROL_ID.into(), control_seg);
         Ok(segments)
     }
 

@@ -796,6 +796,18 @@ fn decode_entity_pages(
     Ok((pages, retained_bytes))
 }
 
+fn read_entity_page_record(
+    snapshot: &OperatorStateSnapshot,
+    entry: &PageEntry,
+    packs: &BTreeMap<String, pack::PagePack>,
+) -> Result<RecordBatch> {
+    if is_packed_page(entry) {
+        packs[&pack::segment_key(&entry.handle)].page(entry)
+    } else {
+        read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)
+    }
+}
+
 fn decode_entity_page(
     snapshot: &OperatorStateSnapshot,
     entry: &PageEntry,
@@ -805,11 +817,7 @@ fn decode_entity_page(
     entity_count: usize,
     window: usize,
 ) -> Result<PageRef> {
-    let record = if is_packed_page(entry) {
-        packs[&pack::segment_key(&entry.handle)].page(entry)?
-    } else {
-        read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?
-    };
+    let record = read_entity_page_record(snapshot, entry, packs)?;
     match (entry.kind.as_str(), entry.column.as_str()) {
         ("keyed", "0") => validate_keyed_page(&record, keyed_pages, entity_count)?,
         ("ring", "0") => validate_ring_page(&record, ring_rows, entity_count, window)?,

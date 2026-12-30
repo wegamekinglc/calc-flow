@@ -81,6 +81,30 @@ impl NodeFrame {
     }
 }
 
+async fn load_terminal_sql_snapshot(
+    node: &RuntimeStreamNode,
+    checkpoint: &OpenedCheckpointRuntime,
+    context: &StreamJobContext,
+) -> Result<crate::OperatorStateSnapshot> {
+    let id = node.operator_id.as_str();
+    if let Some(selected_v4) = &checkpoint.selected_v4 {
+        let snapshot =
+            super::checkpoint_v4::load_operator_snapshot(checkpoint, &selected_v4.manifest, node)
+                .await?;
+        return terminal_snapshot_v4(node, &selected_v4.manifest.operators[id], snapshot);
+    }
+    let selected = checkpoint
+        .selected
+        .as_ref()
+        .expect("selected terminal manifest");
+    let entry = &selected.manifest.operators()[id];
+    let snapshot = checkpoint
+        .transaction
+        .load_operator_state_cancellable(id, entry, context.cancellation())
+        .await?;
+    terminal_snapshot(node, entry, snapshot)
+}
+
 pub(super) async fn restore_terminal(
     plan: &mut StreamRuntimePlanParts,
     frames: &mut TerminalSqlFrames,
@@ -89,7 +113,6 @@ pub(super) async fn restore_terminal(
     owner: &JobSqlRecoveryOwner,
     launch_cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, OperatorProgress>> {
-    let selected = checkpoint.selected.as_ref();
     frames.remaining = Some(std::mem::take(&mut plan.nodes).into_iter());
     let mut statuses = BTreeMap::new();
     let mut order = 0;
@@ -101,24 +124,7 @@ pub(super) async fn restore_terminal(
             order += 1;
             continue;
         }
-        let id = node.operator_id.as_str();
-        let snapshot = if let Some(selected_v4) = &checkpoint.selected_v4 {
-            super::checkpoint_v4::load_operator_snapshot(checkpoint, &selected_v4.manifest, node)
-                .await?
-        } else {
-            let selected = selected.expect("selected terminal manifest");
-            let entry = &selected.manifest.operators()[id];
-            checkpoint
-                .transaction
-                .load_operator_state_cancellable(id, entry, context.cancellation())
-                .await?
-        };
-        let snapshot = if let Some(selected) = &checkpoint.selected_v4 {
-            terminal_snapshot_v4(node, &selected.manifest.operators[id], snapshot)?
-        } else {
-            let selected = selected.expect("selected terminal manifest");
-            terminal_snapshot(node, &selected.manifest.operators()[id], snapshot)?
-        };
+        let snapshot = load_terminal_sql_snapshot(node, checkpoint, context).await?;
         frames
             .restore_candidate(snapshot, order, context, owner, launch_cancel)
             .await?;

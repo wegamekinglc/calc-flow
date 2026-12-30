@@ -690,6 +690,23 @@ pub(crate) fn load_native(
     load_native_with_reader(manifest, owner, 1, &mut |handle| store.read_object(handle))
 }
 
+fn load_native_page(
+    store: &V4Store,
+    page: &PageEntry,
+    reservation: &Arc<dyn std::any::Any + Send + Sync>,
+) -> Result<LoadedNativePage> {
+    if page.column == METADATA_COLUMN {
+        let ObjectPayload::Bytes(bytes) = store.read_object_owned(&page.handle)? else {
+            return Err(mismatch("native page is not a binary object".into()));
+        };
+        return Ok(LoadedNativePage::Metadata(bytes));
+    }
+    let segment = store
+        .read_object_segment_owned(&page.handle)?
+        .with_owner(Arc::clone(reservation));
+    Ok(LoadedNativePage::Segment(segment))
+}
+
 pub(crate) fn load_native_parallel(
     store: &V4Store,
     manifest: &V4Manifest,
@@ -716,16 +733,7 @@ pub(crate) fn load_native_parallel(
     })?;
     let reservation: Arc<dyn std::any::Any + Send + Sync> = Arc::new(budget.reserve(total_bytes)?);
     let loaded = super::store::run_parallel_map(&pages, max_workers, |page| {
-        if page.column == METADATA_COLUMN {
-            let ObjectPayload::Bytes(bytes) = store.read_object_owned(&page.handle)? else {
-                return Err(mismatch("native page is not a binary object".into()));
-            };
-            return Ok(LoadedNativePage::Metadata(bytes));
-        }
-        let segment = store
-            .read_object_segment_owned(&page.handle)?
-            .with_owner(Arc::clone(&reservation));
-        Ok(LoadedNativePage::Segment(segment))
+        load_native_page(store, page, &reservation)
     })?;
     assemble_native_segments(pages, loaded, state_fingerprint)
 }

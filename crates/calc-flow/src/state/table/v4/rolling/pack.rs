@@ -157,6 +157,10 @@ fn flush_pack_chunk(
     Ok(())
 }
 
+fn pack_chunk_full(chunk_len: usize, chunk_bytes: usize, cost: usize) -> bool {
+    chunk_len > 0 && (chunk_len >= MAX_PAGES || chunk_bytes.saturating_add(cost) > MAX_PACK_BYTES)
+}
+
 pub(super) fn pack_objects(
     objects: Vec<NewObject>,
     identities: &PageIdentities,
@@ -180,9 +184,7 @@ pub(super) fn pack_objects(
             standalone.push(object);
             continue;
         }
-        if !chunk.is_empty()
-            && (chunk.len() >= MAX_PAGES || chunk_bytes.saturating_add(cost) > MAX_PACK_BYTES)
-        {
+        if pack_chunk_full(chunk.len(), chunk_bytes, cost) {
             flush_pack_chunk(
                 &mut chunk,
                 identities,

@@ -1074,6 +1074,53 @@ async fn settle_pending_retention(
     Ok(())
 }
 
+#[cfg(test)]
+fn check_maintenance_fault(
+    checkpoint: &OpenedCheckpointRuntime,
+    point: CheckpointFaultPoint,
+    cancellation: &CancellationToken,
+    message: &str,
+) -> crate::Result<()> {
+    match checkpoint.inject_fault(point, cancellation) {
+        Ok(false) => Ok(()),
+        Err(error) => {
+            checkpoint
+                .status
+                .fail(CheckpointFailureCategory::Maintenance);
+            Err(error)
+        }
+        Ok(true) => {
+            checkpoint
+                .status
+                .fail(CheckpointFailureCategory::Maintenance);
+            Err(CalcFlowError::Internal {
+                message: message.into(),
+            })
+        }
+    }
+}
+
+async fn retain_terminal_epoch(
+    checkpoint: &OpenedCheckpointRuntime,
+    cancellation: &CancellationToken,
+    metrics: &MetricsRecorder,
+    epoch: Epoch,
+) -> crate::Result<()> {
+    #[cfg(not(test))]
+    let _ = cancellation;
+    let removed = checkpoint_v4_retention::retain(checkpoint).await?;
+    #[cfg(test)]
+    check_maintenance_fault(
+        checkpoint,
+        CheckpointFaultPoint::Compaction,
+        cancellation,
+        "injected compaction failure",
+    )?;
+    metrics.record_checkpoint_orphan_cleanup(removed)?;
+    checkpoint.status.complete(epoch);
+    Ok(())
+}
+
 async fn retain_completed_epoch(
     checkpoint: &OpenedCheckpointRuntime,
     cancellation: &CancellationToken,
@@ -1086,55 +1133,25 @@ async fn retain_completed_epoch(
     let _ = cancellation;
     checkpoint.status.sinks_committed(epoch);
     #[cfg(test)]
-    match checkpoint.inject_fault(CheckpointFaultPoint::Retention, cancellation) {
-        Ok(false) => {}
-        Err(error) => {
-            checkpoint
-                .status
-                .fail(CheckpointFailureCategory::Maintenance);
-            return Err(error);
-        }
-        Ok(true) => {
-            checkpoint
-                .status
-                .fail(CheckpointFailureCategory::Maintenance);
-            return Err(CalcFlowError::Internal {
-                message: "injected retention failure".into(),
-            });
-        }
-    }
+    check_maintenance_fault(
+        checkpoint,
+        CheckpointFaultPoint::Retention,
+        cancellation,
+        "injected retention failure",
+    )?;
     settle_pending_retention(pending_retention, metrics).await?;
     if terminal {
-        let removed = checkpoint_v4_retention::retain(checkpoint).await?;
-        #[cfg(test)]
-        if !matches!(
-            checkpoint.inject_fault(CheckpointFaultPoint::Compaction, cancellation),
-            Ok(false)
-        ) {
-            checkpoint
-                .status
-                .fail(CheckpointFailureCategory::Maintenance);
-            return Err(CalcFlowError::Internal {
-                message: "injected compaction failure".into(),
-            });
-        }
-        metrics.record_checkpoint_orphan_cleanup(removed)?;
-        checkpoint.status.complete(epoch);
-        return Ok(());
+        return retain_terminal_epoch(checkpoint, cancellation, metrics, epoch).await;
     }
-    let sweep = checkpoint_v4_retention::prune_manifests_for_background(checkpoint).await?;
+    let sweep =
+        checkpoint_v4_retention::prune_manifests_for_background(checkpoint, epoch.as_u64()).await?;
     #[cfg(test)]
-    if !matches!(
-        checkpoint.inject_fault(CheckpointFaultPoint::Compaction, cancellation),
-        Ok(false)
-    ) {
-        checkpoint
-            .status
-            .fail(CheckpointFailureCategory::Maintenance);
-        return Err(CalcFlowError::Internal {
-            message: "injected compaction failure".into(),
-        });
-    }
+    check_maintenance_fault(
+        checkpoint,
+        CheckpointFaultPoint::Compaction,
+        cancellation,
+        "injected compaction failure",
+    )?;
     checkpoint.status.complete(epoch);
     if let Some(sweep) = sweep {
         *pending_retention = Some(tokio::spawn(async move {

@@ -13,78 +13,108 @@ use super::{
 };
 
 impl WindowKeySharding {
+    async fn try_prepare_sharded_delta(
+        &mut self,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
+        let WindowShardMode::Sharded(lanes) = &self.mode else {
+            return Ok(false);
+        };
+        let delta_ops = collect_sharded_delta_operations(&self.serial, lanes);
+        if delta_ops.is_empty() {
+            self.serial.state.checkpoint_marks.clear();
+            return Ok(true);
+        }
+        let delta_bytes = u64::try_from(delta_ops.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(256);
+        let Some(cost) = admitted_cost(delta_ops.len(), delta_bytes, context) else {
+            return Ok(false);
+        };
+        let work = WindowEncodingWork {
+            operations: delta_ops,
+            spec: self.serial.spec.clone(),
+            compiled: self.serial.compiled.clone(),
+            pipeline_fingerprint: context.job().fingerprint().to_owned(),
+            operator_id: context.operator_id().to_owned(),
+        };
+        let bytes = execute_managed(
+            context.job(),
+            context.operator_id(),
+            context.task_id(),
+            ManagedMorsel::new(work, cost, WindowEncodingWork::run),
+            std::convert::identity,
+        )
+        .await?;
+        self.serial
+            .finish_pending_encoding(PendingEncodingKind::Delta, bytes);
+        Ok(true)
+    }
+
+    async fn try_prepare_sharded_base(
+        &mut self,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
+        let WindowShardMode::Sharded(lanes) = &self.mode else {
+            return Ok(false);
+        };
+        let rows = lanes.replicas.iter().try_fold(0_usize, |sum, replica| {
+            sum.checked_add(replica.state.accumulators.len())
+                .ok_or_else(checkpoint_work_overflow)
+        })?;
+        let Some(cost) = admitted_cost(rows, self.serial.state.accumulator_bytes, context) else {
+            return Ok(false);
+        };
+        let bytes = if rows == 0 {
+            None
+        } else {
+            let work = CanonicalBase {
+                replicas: lanes.replicas.each_ref().map(Arc::clone),
+                rows,
+                pipeline_fingerprint: context.job().fingerprint().to_owned(),
+                operator_id: context.operator_id().to_owned(),
+            };
+            execute_managed(
+                context.job(),
+                context.operator_id(),
+                context.task_id(),
+                ManagedMorsel::new(work, cost, CanonicalBase::encode),
+                std::convert::identity,
+            )
+            .await?
+        };
+        self.serial
+            .finish_pending_encoding(PendingEncodingKind::Base, bytes);
+        Ok(true)
+    }
+
+    fn sharded_needs_base(&self, has_marks: bool) -> Result<bool> {
+        let has_existing_base = !self.serial.state.retained_inventory.segments().is_empty()
+            || !self.serial.state.prepared_segments.is_empty();
+        Ok(!has_existing_base || self.serial.compaction_due(has_marks)?)
+    }
+
+    async fn try_prepare_sharded(&mut self, context: &StreamOperatorContext<'_>) -> Result<bool> {
+        let has_marks = !self.serial.state.checkpoint_marks.is_empty();
+        if !has_marks && self.serial.state.replace_retained_on_checkpoint {
+            return Ok(true);
+        }
+        if !self.sharded_needs_base(has_marks)?
+            && (!has_marks || self.try_prepare_sharded_delta(context).await?)
+        {
+            return Ok(true);
+        }
+        self.try_prepare_sharded_base(context).await
+    }
+
     pub(super) async fn prepare_managed_checkpoint(
         &mut self,
         context: &StreamOperatorContext<'_>,
     ) -> Result<()> {
         self.serial.observe_context(context)?;
         self.serial.install_context_identity(context);
-        if let WindowShardMode::Sharded(lanes) = &self.mode {
-            let has_marks = !self.serial.state.checkpoint_marks.is_empty();
-            if !has_marks && self.serial.state.replace_retained_on_checkpoint {
-                return Ok(());
-            }
-            let has_existing_base = !self.serial.state.retained_inventory.segments().is_empty()
-                || !self.serial.state.prepared_segments.is_empty();
-            let needs_base = !has_existing_base || self.serial.compaction_due(has_marks)?;
-            if !needs_base {
-                if !has_marks {
-                    return Ok(());
-                }
-                let delta_ops = collect_sharded_delta_operations(&self.serial, lanes);
-                if delta_ops.is_empty() {
-                    self.serial.state.checkpoint_marks.clear();
-                    return Ok(());
-                }
-                let delta_bytes = u64::try_from(delta_ops.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(256);
-                if let Some(cost) = admitted_cost(delta_ops.len(), delta_bytes, context) {
-                    let work = WindowEncodingWork {
-                        operations: delta_ops,
-                        spec: self.serial.spec.clone(),
-                        compiled: self.serial.compiled.clone(),
-                        pipeline_fingerprint: context.job().fingerprint().to_owned(),
-                        operator_id: context.operator_id().to_owned(),
-                    };
-                    let bytes = execute_managed(
-                        context.job(),
-                        context.operator_id(),
-                        context.task_id(),
-                        ManagedMorsel::new(work, cost, WindowEncodingWork::run),
-                        std::convert::identity,
-                    )
-                    .await?;
-                    self.serial
-                        .finish_pending_encoding(PendingEncodingKind::Delta, bytes);
-                    return Ok(());
-                }
-            }
-            let rows = lanes.replicas.iter().try_fold(0_usize, |sum, replica| {
-                sum.checked_add(replica.state.accumulators.len())
-                    .ok_or_else(checkpoint_work_overflow)
-            })?;
-            if let Some(cost) = admitted_cost(rows, self.serial.state.accumulator_bytes, context) {
-                let bytes = if rows == 0 {
-                    None
-                } else {
-                    let work = CanonicalBase {
-                        replicas: lanes.replicas.each_ref().map(Arc::clone),
-                        rows,
-                        pipeline_fingerprint: context.job().fingerprint().to_owned(),
-                        operator_id: context.operator_id().to_owned(),
-                    };
-                    execute_managed(
-                        context.job(),
-                        context.operator_id(),
-                        context.task_id(),
-                        ManagedMorsel::new(work, cost, CanonicalBase::encode),
-                        std::convert::identity,
-                    )
-                    .await?
-                };
-                self.serial
-                    .finish_pending_encoding(PendingEncodingKind::Base, bytes);
+        if matches!(&self.mode, WindowShardMode::Sharded(_)) {
+            if self.try_prepare_sharded(context).await? {
                 return Ok(());
             }
             self.demote(true);
