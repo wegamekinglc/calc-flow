@@ -5,6 +5,7 @@ Moved verbatim from ``symbolic/lower.py``."""
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from typing_extensions import Never
@@ -876,6 +877,10 @@ def _lower_stream_join_program(
     _check_stream_join_outputs(program, join)
     _check_stream_join_inputs(program, join)
     plan = _stream_join_plan(program, analyzer, join)
+    direct_output = _direct_stream_join_output(program, plan)
+    if direct_output:
+        # The join itself is terminal. Its logical alias must not rename upstream tiers.
+        options = replace(options, cse_ids=None)
     upstream_project = _stream_join_upstream_project(
         program,
         plan,
@@ -892,7 +897,7 @@ def _lower_stream_join_program(
             plan.sides[1].schema,
         )
     )
-    if _direct_stream_join_output(program, plan):
+    if direct_output:
         return upstream_project
     _wire_stream_join_downstream(
         program,
