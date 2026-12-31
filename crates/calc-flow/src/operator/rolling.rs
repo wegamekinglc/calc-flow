@@ -4562,41 +4562,6 @@ impl FloatRowsExtrema {
             .map(|(position, _)| self.position - position)
     }
 
-    #[inline]
-    fn advance_dense(&mut self, value: f64, window_u64: u64) -> u64 {
-        let index = self.position + 1;
-        self.position = index;
-        if self.retained_rows == self.window {
-            let leaving = index - window_u64;
-            if self
-                .candidates
-                .front()
-                .is_some_and(|&(position, _)| position == leaving)
-            {
-                self.candidates.pop_front();
-            }
-        } else {
-            self.retained_rows += 1;
-        }
-        let descending = self.descending;
-        while self.candidates.back().is_some_and(|&(_, previous)| {
-            if descending {
-                previous < value
-            } else {
-                previous > value
-            }
-        }) {
-            self.candidates.pop_back();
-        }
-        self.candidates.push_back((index, value));
-        index
-            - self
-                .candidates
-                .front()
-                .expect("dense sample leaves a candidate")
-                .0
-    }
-
     fn valid_count(&self) -> u64 {
         u64::try_from(self.retained_rows - self.missing.len()).expect("allocated rows fit u64")
     }
