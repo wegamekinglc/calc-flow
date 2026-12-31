@@ -35,8 +35,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Batch;
 
+#[path = "dimension_fast.rs"]
+mod fast;
+
+use fast::{
+    InnerProbe, Utf8DimMap, expand_periodic_rows, probe_prim_inner_fast, probe_utf8_inner_fast,
+    probe_utf8_left_fast, try_eval_fused_contiguous, try_eval_fused_periodic,
+};
+
 const MAX_DIM_ROWS: usize = 65_536;
-const CHUNK_ROWS: usize = 32_768;
+/// Keeps every 64-bit output array at 128,000 B (strictly below glibc's 128 KiB
+/// `M_MMAP_THRESHOLD`) and divides 64,000-row batches evenly into 4 chunks so
+/// warm runs stay heap-resident without kernel zero-page faults.
+const CHUNK_ROWS: usize = 16_000;
 const MIN_PARALLEL_ROWS: usize = 32_768;
 const MAX_LANES: usize = 8;
 
@@ -77,7 +88,7 @@ enum DimOutput {
 
 #[derive(Debug)]
 enum DimKeyMap {
-    Utf8(HashMap<Box<[u8]>, u32, RandomState>),
+    Utf8(Utf8DimMap),
     Int64(HashMap<i64, u32, RandomState>),
     UInt64(HashMap<u64, u32, RandomState>),
 }
@@ -402,20 +413,7 @@ fn resolve_outputs(
 
 fn build_utf8_map(col: &dyn Array, stop: &CancellationToken) -> Option<DimKeyMap> {
     let arr = col.as_any().downcast_ref::<StringArray>()?;
-    let offsets = arr.value_offsets();
-    let data = arr.value_data();
-    let mut map = HashMap::with_capacity_and_hasher(arr.len(), RandomState::new());
-    for row in 0..arr.len() {
-        if row.is_multiple_of(4096) && stop.is_cancelled() {
-            return None;
-        }
-        let idx = u32::try_from(row).ok()?;
-        let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
-        if map.insert(Box::<[u8]>::from(bytes), idx).is_some() {
-            return None;
-        }
-    }
-    Some(DimKeyMap::Utf8(map))
+    Utf8DimMap::build(arr, stop).map(DimKeyMap::Utf8)
 }
 
 fn build_prim_map<K: Copy + Eq + std::hash::Hash>(
@@ -454,26 +452,6 @@ fn build_key_map(
     }
 }
 
-fn probe_utf8_left(
-    arr: &StringArray,
-    start: usize,
-    len: usize,
-    map: &HashMap<Box<[u8]>, u32, RandomState>,
-) -> Vec<Option<u32>> {
-    let offsets = arr.value_offsets();
-    let data = arr.value_data();
-    let has_nulls = arr.null_count() != 0;
-    (start..start + len)
-        .map(|row| {
-            if has_nulls && !arr.is_valid(row) {
-                return None;
-            }
-            let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
-            map.get(bytes).copied()
-        })
-        .collect()
-}
-
 fn probe_prim_left<K: Copy + Eq + std::hash::Hash>(
     vals: &[K],
     valid: Option<&NullBuffer>,
@@ -498,7 +476,7 @@ fn probe_left_slice(
 ) -> Vec<Option<u32>> {
     let col = left_batch.column(left_key);
     match key_map {
-        DimKeyMap::Utf8(map) => probe_utf8_left(
+        DimKeyMap::Utf8(map) => probe_utf8_left_fast(
             col.as_any().downcast_ref::<StringArray>().expect("Utf8"),
             start,
             len,
@@ -513,52 +491,6 @@ fn probe_left_slice(
             probe_prim_left(arr.values(), arr.nulls(), start, len, map)
         }
     }
-}
-
-fn probe_utf8_inner(
-    arr: &StringArray,
-    start: usize,
-    len: usize,
-    map: &HashMap<Box<[u8]>, u32, RandomState>,
-) -> (Vec<u32>, Vec<u32>) {
-    let offsets = arr.value_offsets();
-    let data = arr.value_data();
-    let has_nulls = arr.null_count() != 0;
-    let mut left_rows = Vec::with_capacity(len);
-    let mut right_rows = Vec::with_capacity(len);
-    for row in start..start + len {
-        if has_nulls && !arr.is_valid(row) {
-            continue;
-        }
-        let bytes = &data[offsets[row].as_usize()..offsets[row + 1].as_usize()];
-        if let Some(&rr) = map.get(bytes) {
-            left_rows.push(u32::try_from(row).expect("row fits u32"));
-            right_rows.push(rr);
-        }
-    }
-    (left_rows, right_rows)
-}
-
-fn probe_prim_inner<K: Copy + Eq + std::hash::Hash>(
-    vals: &[K],
-    valid: Option<&NullBuffer>,
-    start: usize,
-    len: usize,
-    map: &HashMap<K, u32, RandomState>,
-) -> (Vec<u32>, Vec<u32>) {
-    let mut left_rows = Vec::with_capacity(len);
-    let mut right_rows = Vec::with_capacity(len);
-    for (offset, &key) in vals[start..start + len].iter().enumerate() {
-        let row = start + offset;
-        if valid.is_some_and(|n| !n.is_valid(row)) {
-            continue;
-        }
-        if let Some(&rr) = map.get(&key) {
-            left_rows.push(u32::try_from(row).expect("row fits u32"));
-            right_rows.push(rr);
-        }
-    }
-    (left_rows, right_rows)
 }
 
 fn probe_inner_slice(
@@ -567,10 +499,10 @@ fn probe_inner_slice(
     start: usize,
     len: usize,
     key_map: &DimKeyMap,
-) -> (Vec<u32>, Vec<u32>) {
+) -> InnerProbe {
     let col = left_batch.column(left_key);
     match key_map {
-        DimKeyMap::Utf8(map) => probe_utf8_inner(
+        DimKeyMap::Utf8(map) => probe_utf8_inner_fast(
             col.as_any().downcast_ref::<StringArray>().expect("Utf8"),
             start,
             len,
@@ -578,11 +510,11 @@ fn probe_inner_slice(
         ),
         DimKeyMap::Int64(map) => {
             let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
-            probe_prim_inner(arr.values(), arr.nulls(), start, len, map)
+            probe_prim_inner_fast(arr.values(), arr.nulls(), start, len, map)
         }
         DimKeyMap::UInt64(map) => {
             let arr = col.as_any().downcast_ref::<UInt64Array>().expect("UInt64");
-            probe_prim_inner(arr.values(), arr.nulls(), start, len, map)
+            probe_prim_inner_fast(arr.values(), arr.nulls(), start, len, map)
         }
     }
 }
@@ -915,6 +847,15 @@ struct DimChunk {
     len: usize,
 }
 
+fn slice_left_col(left_batch: &RecordBatch, col: usize, chunk: DimChunk) -> ArrayRef {
+    let array = left_batch.column(col);
+    if chunk.start == 0 && chunk.len == left_batch.num_rows() {
+        Arc::clone(array)
+    } else {
+        array.slice(chunk.start, chunk.len)
+    }
+}
+
 fn eval_chunk_left(
     work: &DimJoinWork,
     chunk: DimChunk,
@@ -936,7 +877,7 @@ fn eval_chunk_left(
     let mut cols = Vec::with_capacity(work.outputs.len());
     for out in work.outputs.iter() {
         match out {
-            DimOutput::LeftCol(i) => cols.push(left_batch.column(*i).slice(chunk.start, chunk.len)),
+            DimOutput::LeftCol(i) => cols.push(slice_left_col(left_batch, *i, chunk)),
             DimOutput::RightCol(i) => {
                 let idx = right_idx.get_or_insert_with(|| UInt32Array::from(matches.clone()));
                 cols.push(take(work.right_batch.column(*i).as_ref(), idx, None)?);
@@ -948,6 +889,42 @@ fn eval_chunk_left(
         }
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), cols)?)
+}
+
+fn eval_periodic_inner_col(
+    out: &DimOutput,
+    work: &DimJoinWork,
+    left_batch: &RecordBatch,
+    chunk: DimChunk,
+    cycle: &[u32],
+    expanded: &mut Option<Vec<u32>>,
+) -> DataFusionResult<ArrayRef> {
+    match out {
+        DimOutput::LeftCol(i) => Ok(slice_left_col(left_batch, *i, chunk)),
+        DimOutput::FloatExpr(expr) => {
+            if let Some(fused) = try_eval_fused_periodic(
+                expr,
+                left_batch,
+                &work.right_batch,
+                chunk.start,
+                chunk.len,
+                cycle,
+            ) {
+                return Ok(fused);
+            }
+            let right_rows = expanded.get_or_insert_with(|| expand_periodic_rows(cycle, chunk.len));
+            let join_rows = JoinRows::InnerContiguous {
+                left_start: chunk.start,
+                right_rows,
+            };
+            let eval = eval_float_expr(expr, left_batch, &work.right_batch, join_rows);
+            Ok(finish_float_eval(eval, chunk.len))
+        }
+        DimOutput::RightCol(i) => {
+            let right_rows = expanded.get_or_insert_with(|| expand_periodic_rows(cycle, chunk.len));
+            gather_right_inner(work.right_batch.column(*i), right_rows)
+        }
+    }
 }
 
 struct InnerColCtx<'a> {
@@ -964,12 +941,9 @@ fn eval_inner_col(
     ctx: &InnerColCtx<'_>,
     left_idx: &mut Option<UInt32Array>,
 ) -> DataFusionResult<ArrayRef> {
-    let all_matched = ctx.right_rows.len() == ctx.chunk.len;
+    let all_matched = matches!(ctx.join_rows, JoinRows::InnerContiguous { .. });
     match out {
-        DimOutput::LeftCol(i) if all_matched => Ok(ctx
-            .left_batch
-            .column(*i)
-            .slice(ctx.chunk.start, ctx.chunk.len)),
+        DimOutput::LeftCol(i) if all_matched => Ok(slice_left_col(ctx.left_batch, *i, ctx.chunk)),
         DimOutput::LeftCol(i) => {
             let idx = left_idx.get_or_insert_with(|| {
                 UInt32Array::from_iter_values(ctx.left_rows.iter().copied())
@@ -980,45 +954,41 @@ fn eval_inner_col(
             gather_right_inner(ctx.work.right_batch.column(*i), ctx.right_rows)
         }
         DimOutput::FloatExpr(expr) => {
+            if let JoinRows::InnerContiguous {
+                left_start,
+                right_rows,
+            } = ctx.join_rows
+                && let Some(fused) = try_eval_fused_contiguous(
+                    expr,
+                    ctx.left_batch,
+                    &ctx.work.right_batch,
+                    left_start,
+                    right_rows,
+                )
+            {
+                return Ok(fused);
+            }
             let eval = eval_float_expr(expr, ctx.left_batch, &ctx.work.right_batch, ctx.join_rows);
             Ok(finish_float_eval(eval, ctx.right_rows.len()))
         }
     }
 }
 
-fn eval_chunk_inner(
+fn eval_chunk_inner_rows(
     work: &DimJoinWork,
+    left_batch: &RecordBatch,
     chunk: DimChunk,
+    left_rows: &[u32],
+    right_rows: &[u32],
+    join_rows: JoinRows<'_>,
     schema: &SchemaRef,
 ) -> DataFusionResult<Option<RecordBatch>> {
-    let left_batch = &work.left_batches[chunk.batch_idx];
-    let (left_rows, right_rows) = probe_inner_slice(
-        left_batch,
-        work.left_key,
-        chunk.start,
-        chunk.len,
-        &work.key_map,
-    );
-    if right_rows.is_empty() {
-        return Ok(None);
-    }
-    let join_rows = if right_rows.len() == chunk.len {
-        JoinRows::InnerContiguous {
-            left_start: chunk.start,
-            right_rows: &right_rows,
-        }
-    } else {
-        JoinRows::InnerFiltered {
-            left_rows: &left_rows,
-            right_rows: &right_rows,
-        }
-    };
     let ctx = InnerColCtx {
         work,
         left_batch,
         chunk,
-        left_rows: &left_rows,
-        right_rows: &right_rows,
+        left_rows,
+        right_rows,
         join_rows,
     };
     let mut left_idx = None;
@@ -1028,6 +998,59 @@ fn eval_chunk_inner(
         .map(|out| eval_inner_col(out, &ctx, &mut left_idx))
         .collect::<DataFusionResult<Vec<_>>>()?;
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), cols)?))
+}
+
+fn eval_chunk_inner(
+    work: &DimJoinWork,
+    chunk: DimChunk,
+    schema: &SchemaRef,
+) -> DataFusionResult<Option<RecordBatch>> {
+    let left_batch = &work.left_batches[chunk.batch_idx];
+    match probe_inner_slice(
+        left_batch,
+        work.left_key,
+        chunk.start,
+        chunk.len,
+        &work.key_map,
+    ) {
+        InnerProbe::Empty => Ok(None),
+        InnerProbe::PeriodicAllMatched(cycle) => {
+            let mut expanded = None;
+            let cols = work
+                .outputs
+                .iter()
+                .map(|out| {
+                    eval_periodic_inner_col(out, work, left_batch, chunk, &cycle, &mut expanded)
+                })
+                .collect::<DataFusionResult<Vec<_>>>()?;
+            Ok(Some(RecordBatch::try_new(Arc::clone(schema), cols)?))
+        }
+        InnerProbe::AllMatched(right_rows) => {
+            let join_rows = JoinRows::InnerContiguous {
+                left_start: chunk.start,
+                right_rows: &right_rows,
+            };
+            eval_chunk_inner_rows(work, left_batch, chunk, &[], &right_rows, join_rows, schema)
+        }
+        InnerProbe::Filtered {
+            left_rows,
+            right_rows,
+        } => {
+            let join_rows = JoinRows::InnerFiltered {
+                left_rows: &left_rows,
+                right_rows: &right_rows,
+            };
+            eval_chunk_inner_rows(
+                work,
+                left_batch,
+                chunk,
+                &left_rows,
+                &right_rows,
+                join_rows,
+                schema,
+            )
+        }
+    }
 }
 
 fn eval_chunk(
@@ -1224,27 +1247,23 @@ impl DimensionJoin {
         if self.lanes >= 2 && chunks.len() >= 2 {
             return self.execute_parallel(schema, &chunks, metrics);
         }
-        let work = Arc::clone(&self.work);
-        let out_schema = Arc::clone(&schema);
-        let stream = stream::iter(chunks).filter_map(move |chunk| {
-            let work = Arc::clone(&work);
-            let out_schema = Arc::clone(&out_schema);
-            let metrics = metrics.clone();
-            async move {
-                let timer = metrics.elapsed_compute().timer();
-                let res = eval_chunk(&work, chunk, &out_schema);
-                timer.done();
-                match res {
-                    Ok(Some(batch)) => {
-                        metrics.record_output(batch.num_rows());
-                        Some(Ok(batch))
-                    }
-                    Ok(None) => None,
-                    Err(err) => Some(Err(err)),
+        let timer = metrics.elapsed_compute().timer();
+        let mut records = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            match eval_chunk(&self.work, chunk, &schema) {
+                Ok(Some(batch)) => {
+                    metrics.record_output(batch.num_rows());
+                    records.push(Ok(batch));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    records.push(Err(err));
+                    break;
                 }
             }
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+        }
+        timer.done();
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(records)))
     }
 
     fn execute_parallel(
@@ -1253,7 +1272,7 @@ impl DimensionJoin {
         chunks: &[DimChunk],
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let per_group = chunks.len().div_ceil(self.lanes * 2).max(1);
+        let per_group = chunks.len().div_ceil(self.lanes).max(1);
         let groups: Vec<Vec<DimChunk>> =
             chunks.chunks(per_group).map(<[DimChunk]>::to_vec).collect();
         let work = Arc::clone(&self.work);
