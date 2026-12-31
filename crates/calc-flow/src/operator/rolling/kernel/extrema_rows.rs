@@ -303,6 +303,16 @@ struct StripLayout<'a> {
     window_u64: u64,
 }
 
+fn age_states(entities: &mut [Arc<TypedEntityState>]) -> Vec<&mut FloatRowsExtrema> {
+    entities
+        .iter_mut()
+        .map(|entity| match &mut Arc::make_mut(entity).groups[0] {
+            TypedWindowState::FloatRowsExtrema(state) => state,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
 fn eval_age_strip(
     layout: StripLayout<'_>,
     local_j: usize,
@@ -311,13 +321,7 @@ fn eval_age_strip(
 ) {
     let sw = strip.len();
     let global_j = layout.j_start + local_j;
-    let mut states: Vec<&mut FloatRowsExtrema> = strip
-        .iter_mut()
-        .map(|entity| match &mut Arc::make_mut(entity).groups[0] {
-            TypedWindowState::FloatRowsExtrema(state) => state,
-            _ => unreachable!(),
-        })
-        .collect();
+    let mut states = age_states(strip);
     for tick in 0..layout.ticks {
         let src = &layout.values[tick * layout.width + global_j..][..sw];
         let dst = &mut out[tick * layout.out_stride + local_j..][..sw];
@@ -454,6 +458,21 @@ impl<'a> Cycle<'a> {
         }
     }
 
+    fn eval_serial_ages(&self, states: &mut [Arc<TypedEntityState>], out: &mut [u64], window: u64) {
+        // Advance one queue at a time while keeping about 16 KiB of input
+        // and output hot. Whole cycles keep each entity at the same offset.
+        const BLOCK_ROWS: usize = 1024;
+        let rows = BLOCK_ROWS.div_ceil(self.width) * self.width;
+        let mut queues = age_states(states);
+        for (src, dst) in self.values.chunks(rows).zip(out.chunks_mut(rows)) {
+            for (id, queue) in queues.iter_mut().enumerate() {
+                for row in (id..src.len()).step_by(self.width) {
+                    dst[row] = queue.advance_dense(src[row], window);
+                }
+            }
+        }
+    }
+
     fn eval_u64_into(
         &self,
         states: &mut [Arc<TypedEntityState>],
@@ -466,6 +485,10 @@ impl<'a> Cycle<'a> {
         let window_u64 = u64::try_from(self.window).expect("window fits u64");
         let lanes = cycle_parallel_lanes(self.width, self.values.len());
         if lanes <= 1 {
+            if mode == CycleMode::Age {
+                self.eval_serial_ages(states, out, window_u64);
+                return;
+            }
             let layout = StripLayout {
                 values: self.values,
                 width: self.width,

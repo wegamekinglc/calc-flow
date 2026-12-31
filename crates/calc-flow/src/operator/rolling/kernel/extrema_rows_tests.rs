@@ -205,6 +205,44 @@ fn dense_extrema_process_a_complete_column_per_entity() {
 }
 
 #[test]
+fn direct_ages_preserve_ties_across_blocks_and_batches() {
+    // An odd cycle width leaves a short final block. Each entity sees
+    // repeated extrema inside the 20-row window, including across batches.
+    let width = 37;
+    let rows = width * 95;
+    let ids = (0..rows).map(|row| row % width).collect::<Vec<_>>();
+    let times = TimestampMicrosecondArray::from_iter_values(0..i64::try_from(rows).unwrap());
+    let values = Float64Array::from_iter_values(
+        (0..2 * rows).map(|row| f64::from(u32::try_from(row % 13).unwrap())),
+    );
+    for descending in [true, false] {
+        let mut plan = extrema_plan(descending, true);
+        plan.outputs[0].min_periods = 1;
+        let mut fast = (0..width)
+            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
+            .collect::<Vec<_>>();
+        let mut generic = fast.clone();
+        for start in [0, rows] {
+            let input = values.slice(start, rows);
+            let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
+            let inputs = TypedRowInputs {
+                entity_ids: &ids,
+                event_times: &times,
+                columns: &[TypedGroupInput::Single(input)],
+            };
+            let actual = super::extrema_rows::try_fill_direct(&plan, inputs, &mut fast, None)
+                .expect("complete dense cycles support direct output");
+            assert_eq!(actual.to_data(), expected.to_data());
+            for (a, b) in fast.iter().zip(&generic) {
+                assert_eq!(a.transition_count, b.transition_count);
+                assert_eq!(a.estimated_bytes(), b.estimated_bytes());
+                assert_eq!(format!("{:?}", a.groups), format!("{:?}", b.groups));
+            }
+        }
+    }
+}
+
+#[test]
 fn extrema_fall_back_for_partial_cycles_and_missing_history() {
     use super::extrema_rows::ROW_VISITS;
     let ids = (0..80).map(|row| row % 2).collect::<Vec<_>>();
