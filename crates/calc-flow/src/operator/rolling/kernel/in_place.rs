@@ -495,39 +495,80 @@ impl RollingKernelPlan {
             event_times: &event_times,
             entity_ids: &entity_ids,
         };
+        let result = self.eval_in_place_builders(
+            inputs,
+            &columns,
+            input.num_rows(),
+            state,
+            &mut in_place,
+            node_id,
+            observer,
+        );
+        let update = self.build_in_place_update(
+            in_place,
+            entity_ids,
+            entity_rows,
+            input.num_rows(),
+            last_identity,
+        );
+        complete_in_place_update(update, state, result)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal in-place execution borrows prepared inputs and state slices"
+    )]
+    fn eval_in_place_builders(
+        &self,
+        inputs: TypedRowInputs<'_>,
+        columns: &[TypedGroupInput],
+        input_rows: usize,
+        state: &mut RollingKernelState,
+        in_place: &mut InPlaceUpdate,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<Vec<ArrayRef>> {
         let mut builders = self
             .outputs
             .iter()
-            .map(|output| DerivedBuilder::new_with_inputs(*output, input.num_rows(), &columns))
+            .map(|output| DerivedBuilder::new_with_inputs(*output, input_rows, columns))
             .collect::<Result<Vec<_>>>()?;
-        let numeric_result = {
+        {
             let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
             fill_rows(
                 self,
                 inputs,
                 state,
-                &mut in_place,
+                in_place,
                 &mut builders,
                 node_id,
                 observer,
-            )
-        };
-        let result = numeric_result.and_then(|()| {
-            let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
-            builders
-                .into_iter()
-                .map(DerivedBuilder::finish)
-                .collect::<Result<Vec<_>>>()
-        });
-        let update = StreamKernelUpdate {
+            )?;
+        }
+        let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+        builders
+            .into_iter()
+            .map(DerivedBuilder::finish)
+            .collect::<Result<Vec<_>>>()
+    }
+
+    fn build_in_place_update(
+        &self,
+        in_place: InPlaceUpdate,
+        entity_ids: Vec<usize>,
+        entity_rows: EntityRows,
+        input_rows: usize,
+        last_identity: Option<Vec<u8>>,
+    ) -> StreamKernelUpdate {
+        StreamKernelUpdate {
             execution: RollingKernelExecution {
                 columns: Vec::new(),
                 entity_ids,
                 entity_rows,
                 metrics: RollingKernelMetrics {
                     entities: in_place.residents.len(),
-                    input_rows: input.num_rows(),
-                    output_rows: input.num_rows(),
+                    input_rows,
+                    output_rows: input_rows,
                     ..RollingKernelMetrics::default()
                 },
                 state: RollingKernelState {
@@ -536,10 +577,10 @@ impl RollingKernelPlan {
                     ..RollingKernelState::default()
                 },
             },
+            chunked_columns: None,
             in_place: Some(in_place),
             slab: None,
-        };
-        complete_in_place_update(update, state, result)
+        }
     }
 }
 

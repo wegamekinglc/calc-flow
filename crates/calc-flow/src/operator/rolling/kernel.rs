@@ -659,9 +659,28 @@ pub(super) struct EntityRow {
 /// Routing one input row stores both values inline.
 pub(super) type EntityRows = smallvec::SmallVec<[EntityRow; 1]>;
 
+pub(super) type ChunkedColumns = Vec<(std::ops::Range<usize>, Vec<ArrayRef>)>;
+
+pub(super) fn concat_chunked_columns(chunks: &ChunkedColumns) -> Vec<ArrayRef> {
+    let Some((_, first)) = chunks.first() else {
+        return Vec::new();
+    };
+    let col_count = first.len();
+    (0..col_count)
+        .map(|col_idx| {
+            let refs: Vec<&dyn Array> = chunks
+                .iter()
+                .map(|(_, cols)| cols[col_idx].as_ref())
+                .collect();
+            datafusion::arrow::compute::concat(&refs).expect("validated rolling chunk columns")
+        })
+        .collect()
+}
+
 /// A transactional update of only the entities touched by a stream batch.
 pub(crate) struct StreamKernelUpdate {
     execution: RollingKernelExecution,
+    chunked_columns: Option<ChunkedColumns>,
     in_place: Option<in_place::InPlaceUpdate>,
     slab: Option<slab::SlabUpdate>,
 }
@@ -687,7 +706,14 @@ impl StreamKernelUpdate {
         &self.execution.entity_rows
     }
 
+    pub(super) fn take_chunked_columns(&mut self) -> Option<ChunkedColumns> {
+        self.chunked_columns.take()
+    }
+
     pub(super) fn take_columns(&mut self) -> Vec<ArrayRef> {
+        if let Some(chunks) = self.chunked_columns.take() {
+            return concat_chunked_columns(&chunks);
+        }
         std::mem::take(&mut self.execution.columns)
     }
 
@@ -917,6 +943,7 @@ impl RollingKernelPlan {
         self.finish_typed_fill(fill, node_id, observer)
             .map(|execution| StreamKernelUpdate {
                 execution,
+                chunked_columns: None,
                 in_place: None,
                 slab: None,
             })
@@ -1431,6 +1458,7 @@ impl RollingKernelPlan {
             .map(|execution| {
                 Some(StreamKernelUpdate {
                     execution,
+                    chunked_columns: None,
                     in_place: None,
                     slab: None,
                 })

@@ -11,7 +11,7 @@
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use datafusion::arrow::{
-    array::{Array, ArrayRef, StringArray, TimestampMicrosecondArray},
+    array::{Array, ArrayRef, Float64Array, StringArray, TimestampMicrosecondArray},
     buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{SchemaRef, TimeUnit},
     record_batch::RecordBatch,
@@ -26,8 +26,8 @@ use super::{
     WindowKey, encode_group_key, internal_error, latest_window_start, logical_length,
     operator_error,
     periodic_slab_columns::{
-        SlabColKind, SlabColumnState, assemble_slot_lanes, eval_columns_slot_lane,
-        eval_columns_window_chunk,
+        FloatColKind, FloatColumnData, SlabColKind, SlabColumnState, assemble_slot_lanes,
+        eval_columns_slot_lane, eval_columns_window_chunk,
     },
     plan_assignments,
 };
@@ -61,6 +61,52 @@ pub(super) struct SlabRun {
     pub(super) pos: usize,
     pub(super) rows: usize,
 }
+
+const EXACT_SCALE: f64 = 1024.0;
+const MAX_EXACT_SCALED_SUM: f64 = 4_503_599_627_370_496.0;
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "conservative exact-binary64 upper bound"
+)]
+fn exact_abs_limit(max_terms: usize) -> f64 {
+    (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms.max(1) as f64
+}
+
+#[allow(
+    clippy::float_cmp,
+    reason = "exact binary fraction check requires strict IEEE-754 equality with trunc"
+)]
+#[inline]
+fn is_exact_f64(v: f64, max_abs: f64) -> bool {
+    (v * EXACT_SCALE).trunc() == v * EXACT_SCALE && v.abs() <= max_abs
+}
+
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless chunk checks enable SIMD vectorization across values"
+)]
+fn slice_all_exact_f64(values: &[f64], max_abs: f64) -> bool {
+    let (chunks, tail) = values.as_chunks::<8>();
+    for c in chunks {
+        let ok = is_exact_f64(c[0], max_abs)
+            & is_exact_f64(c[1], max_abs)
+            & is_exact_f64(c[2], max_abs)
+            & is_exact_f64(c[3], max_abs)
+            & is_exact_f64(c[4], max_abs)
+            & is_exact_f64(c[5], max_abs)
+            & is_exact_f64(c[6], max_abs)
+            & is_exact_f64(c[7], max_abs);
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter().all(|&v| is_exact_f64(v, max_abs))
+}
+
+#[cfg(test)]
+pub(super) static EXACT_SUM_FAST_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Dense row-major multi-aggregate accumulator slab for periodic tumbling windows.
 pub(super) struct PeriodicSlab {
@@ -862,6 +908,267 @@ fn run_fused_single_window_lane(
     )
 }
 
+struct RowPartitionedExactLane {
+    common: FusedSliceCommon,
+    row_range: Range<usize>,
+    window: (EventTime, EventTime),
+    max_abs: f64,
+}
+
+fn sum_exact_row_slice(
+    values: &[f64],
+    width: usize,
+    max_abs: f64,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Option<Vec<f64>>> {
+    let mut sums = vec![0.0_f64; width];
+    let block_rows = (BLOCK_ROWS / width).max(1) * width;
+    for block in values.chunks(block_rows) {
+        check()?;
+        if !slice_all_exact_f64(block, max_abs) {
+            return Ok(None);
+        }
+        for cycle in block.chunks_exact(width) {
+            for (dst, &v) in sums.iter_mut().zip(cycle) {
+                *dst += v;
+            }
+        }
+    }
+    Ok(Some(sums))
+}
+
+fn eval_exact_lane_cols(
+    job: &RowPartitionedExactLane,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Option<Vec<Vec<f64>>>> {
+    let mut per_col = Vec::with_capacity(job.common.agg_specs.len());
+    for &(col_idx, kind) in job.common.agg_specs.iter() {
+        let SlabColKind::Float(FloatColKind::Sum | FloatColKind::Avg) = kind else {
+            per_col.push(Vec::new());
+            continue;
+        };
+        let vals = &job
+            .common
+            .record
+            .column(col_idx)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("validated Float64 slab column")
+            .values()[job.row_range.clone()];
+        let Some(sums) = sum_exact_row_slice(vals, job.common.period, job.max_abs, check)? else {
+            return Ok(None);
+        };
+        per_col.push(sums);
+    }
+    Ok(Some(per_col))
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "ManagedMorsel worker callback takes job by value"
+)]
+fn run_row_partitioned_exact_lane(
+    job: RowPartitionedExactLane,
+    lease: &MorselLease,
+) -> Result<Option<Vec<Vec<f64>>>> {
+    let (keys, times) = job.common.key_and_time();
+    let check = || lease.check();
+    let (win_start, win_end) = job.window;
+    let valid = job
+        .common
+        .verify_slice(keys, times, &job.row_range, &check)?
+        && times[job.row_range.start] >= win_start.as_micros()
+        && times[job.row_range.end - 1] < win_end.as_micros();
+    if !valid {
+        return Ok(None);
+    }
+    eval_exact_lane_cols(&job, &check)
+}
+
+fn seed_max_exact_abs(seeds: &[SlabColumnState]) -> Option<f64> {
+    let max_limit = MAX_EXACT_SCALED_SUM / EXACT_SCALE;
+    let mut max_abs = 0.0_f64;
+    for seed in seeds {
+        let SlabColumnState::Float(fdata) = seed else {
+            continue;
+        };
+        let (FloatColumnData::Sum(sums) | FloatColumnData::Avg { sums, .. }) = fdata else {
+            return None;
+        };
+        for s in sums {
+            if s.correction != 0.0 || !is_exact_f64(s.sum, max_limit) {
+                return None;
+            }
+            max_abs = max_abs.max(s.sum.abs());
+        }
+    }
+    Some(max_abs)
+}
+
+fn exact_seed_headroom(
+    agg_specs: &[(usize, SlabColKind)],
+    first_seed: Option<&[SlabColumnState]>,
+    total_cycles: usize,
+) -> Option<f64> {
+    let supported = agg_specs.iter().all(|&(_, kind)| {
+        matches!(
+            kind,
+            SlabColKind::Float(FloatColKind::Sum | FloatColKind::Avg) | SlabColKind::Count
+        )
+    });
+    if !supported
+        || !agg_specs
+            .iter()
+            .any(|&(_, k)| matches!(k, SlabColKind::Float(_)))
+    {
+        return None;
+    }
+    let max_seed_abs = match first_seed {
+        Some(seeds) => seed_max_exact_abs(seeds)?,
+        None => 0.0,
+    };
+    let remaining = (MAX_EXACT_SCALED_SUM / EXACT_SCALE) - max_seed_abs;
+    if remaining <= 0.0 {
+        return None;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "conservative exact-binary64 upper bound"
+    )]
+    let limit = (remaining / total_cycles.max(1) as f64).min(exact_abs_limit(total_cycles));
+    Some(limit)
+}
+
+fn add_window_counts(prev: Option<&[u64]>, width: usize, cycles_u64: u64) -> Option<Vec<u64>> {
+    match prev {
+        Some(counts) => counts.iter().map(|&c| c.checked_add(cycles_u64)).collect(),
+        None => Some(vec![cycles_u64; width]),
+    }
+}
+
+fn finish_exact_float_col(
+    fkind: FloatColKind,
+    slots: &[usize],
+    seed: Option<&SlabColumnState>,
+    lane_parts: &[Vec<Vec<f64>>],
+    col_idx: usize,
+    cycles_u64: u64,
+) -> Option<SlabColumnState> {
+    let width = slots.len();
+    let mut sums = vec![0.0_f64; width];
+    for part in lane_parts {
+        for (dst, &v) in sums.iter_mut().zip(&part[col_idx]) {
+            *dst += v;
+        }
+    }
+    let (prev_sums, prev_counts) = match seed {
+        Some(SlabColumnState::Float(FloatColumnData::Sum(v))) => (Some(v.as_slice()), None),
+        Some(SlabColumnState::Float(FloatColumnData::Avg { sums: v, counts })) => {
+            (Some(v.as_slice()), Some(counts.as_slice()))
+        }
+        _ => (None, None),
+    };
+    let comp: Vec<CompensatedSum> = slots
+        .iter()
+        .enumerate()
+        .map(|(g, &slot)| CompensatedSum::new(prev_sums.map_or(0.0, |p| p[g].sum) + sums[slot]))
+        .collect();
+    if fkind == FloatColKind::Sum {
+        Some(SlabColumnState::Float(FloatColumnData::Sum(comp)))
+    } else {
+        let counts = add_window_counts(prev_counts, width, cycles_u64)?;
+        Some(SlabColumnState::Float(FloatColumnData::Avg {
+            sums: comp,
+            counts,
+        }))
+    }
+}
+
+fn finish_row_partitioned_exact_columns(
+    common: &FusedSliceCommon,
+    first_seed: Option<&[SlabColumnState]>,
+    lane_parts: &[Vec<Vec<f64>>],
+    total_cycles: usize,
+) -> Option<Vec<SlabColumnState>> {
+    let cycles_u64 = u64::try_from(total_cycles).ok()?;
+    let mut out = Vec::with_capacity(common.agg_specs.len());
+    for (col_idx, &(_, kind)) in common.agg_specs.iter().enumerate() {
+        let seed = first_seed.map(|s| &s[col_idx]);
+        let col = match kind {
+            SlabColKind::Count => {
+                let prev = match seed {
+                    Some(SlabColumnState::Count(c)) => Some(c.as_slice()),
+                    _ => None,
+                };
+                SlabColumnState::Count(add_window_counts(prev, common.period, cycles_u64)?)
+            }
+            SlabColKind::Float(fkind @ (FloatColKind::Sum | FloatColKind::Avg)) => {
+                finish_exact_float_col(fkind, &common.slots, seed, lane_parts, col_idx, cycles_u64)?
+            }
+            _ => return None,
+        };
+        out.push(col);
+    }
+    Some(out)
+}
+
+async fn try_execute_single_window_row_partitioned(
+    common: &FusedSliceCommon,
+    window: (EventTime, EventTime),
+    total_rows: usize,
+    first_seed: Option<&[SlabColumnState]>,
+    lanes: usize,
+    context: &StreamOperatorContext<'_>,
+) -> Result<Option<ComputedSlab>> {
+    let width = common.period;
+    let total_cycles = total_rows / width;
+    let Some(max_abs) = exact_seed_headroom(&common.agg_specs, first_seed, total_cycles) else {
+        return Ok(None);
+    };
+    let runner = ManagedMorselRunner::new(context.job(), Some(lanes))?;
+    let operator_id = context.operator_id();
+    let task_id = context.task_id();
+    let agg_count = common.agg_specs.len();
+    let mut futures = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        let row_start = (lane * total_cycles / lanes) * width;
+        let row_end = ((lane + 1) * total_cycles / lanes) * width;
+        let work = RowPartitionedExactLane {
+            common: common.clone(),
+            row_range: row_start..row_end,
+            window,
+            max_abs,
+        };
+        let cost = MorselCost {
+            rows: (row_end - row_start).max(1),
+            scratch_bytes: width * size_of::<f64>() * agg_count,
+            output_bytes: width * size_of::<f64>() * agg_count,
+        };
+        let morsel = ManagedMorsel::new(work, cost, run_row_partitioned_exact_lane);
+        futures.push(runner.execute(operator_id, task_id, morsel, |error| {
+            map_worker_error(operator_id, error)
+        }));
+    }
+    let parts = try_join_all(futures).await?;
+    let Some(lane_parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let Some(cols) =
+        finish_row_partitioned_exact_columns(common, first_seed, &lane_parts, total_cycles)
+    else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    EXACT_SUM_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let run = SlabRun {
+        start: window.0,
+        end: window.1,
+        pos: 0,
+        rows: total_rows,
+    };
+    Ok(Some((vec![run], cols)))
+}
+
 async fn execute_fused_single_window_parallel(
     common: FusedSliceCommon,
     window: (EventTime, EventTime),
@@ -870,6 +1177,18 @@ async fn execute_fused_single_window_parallel(
     lanes: usize,
     context: &StreamOperatorContext<'_>,
 ) -> Result<Option<ComputedSlab>> {
+    if let Some(hit) = try_execute_single_window_row_partitioned(
+        &common,
+        window,
+        total_rows,
+        first_seed.as_deref(),
+        lanes,
+        context,
+    )
+    .await?
+    {
+        return Ok(Some(hit));
+    }
     let width = common.period;
     let agg_count = common.agg_specs.len();
     let runner = ManagedMorselRunner::new(context.job(), Some(lanes))?;
@@ -1671,5 +1990,134 @@ mod tests {
             drain_concat(&fast, &mut fast_out),
             drain_concat(&reference, &mut ref_out)
         );
+    }
+
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "small bounded test fixture indices"
+    )]
+    fn p11_s43_window_batch(
+        schema: &Arc<Schema>,
+        rows: usize,
+        exact: bool,
+        batch_idx: usize,
+    ) -> Batch {
+        let width = 64_usize;
+        let base_tick = batch_idx * (rows / width);
+        let keys: Vec<String> = (0..width).map(|i| format!("S{i:03}")).collect();
+        let px: Vec<f64> = (0..rows)
+            .map(|r| {
+                if exact {
+                    100.0 + ((r + batch_idx * 7) % 257) as f64 / 8.0 + (r % width) as f64 / 8.0
+                } else {
+                    100.0 + (r % 257) as f64 * 0.1 + (r % width) as f64 * 0.01
+                }
+            })
+            .collect();
+        let rec = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..rows).map(|r| (base_tick + r / width) as i64 * 1_000_000),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|r| keys[r % width].as_str()),
+                )),
+                Arc::new(Float64Array::from(px)),
+            ],
+        )
+        .unwrap();
+        Batch::table(vec![rec], BatchMetadata::default()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_s43_single_window_parallel_exact_sum_and_fallback_match_rowwise() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("sym", DataType::Utf8, false),
+            Field::new("px", DataType::Float64, false),
+        ]));
+        let spec = WindowSpec {
+            event_time_column: "ts".into(),
+            group_by: vec!["sym".into()],
+            geometry: WindowGeometry::Tumbling {
+                size_micros: 100_000_000_000,
+            },
+            aggregates: vec![
+                AggregateSpec {
+                    function: AggregateFunction::Sum,
+                    column: "px".into(),
+                    output: "sum_px".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Avg,
+                    column: "px".into(),
+                    output: "avg_px".into(),
+                },
+                AggregateSpec {
+                    function: AggregateFunction::Count,
+                    column: "px".into(),
+                    output: "cnt_px".into(),
+                },
+            ],
+        };
+
+        for exact in [true, false] {
+            let launches = Arc::new(AtomicU64::new(0));
+            let owner = JobMorselOwner::new(935, 4, launches);
+            let job = StreamJobContext::new(
+                935,
+                "p11-s43-win",
+                JsonMap::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .with_morsel_owner(owner.clone());
+            let ctx = StreamOperatorContext::new(&job, "w", None);
+            let mut fast =
+                WindowAggregateOperator::new("w", Arc::clone(&schema), spec.clone()).unwrap();
+            let mut reference =
+                WindowAggregateOperator::new("w", Arc::clone(&schema), spec.clone()).unwrap();
+            reference.force_rowwise = true;
+            let mut fast_out = EdgeCollector::new(fast.output_ports().to_vec());
+            let mut ref_out = EdgeCollector::new(reference.output_ports().to_vec());
+
+            let before = super::EXACT_SUM_FAST_HITS.load(Ordering::Relaxed);
+            for batch_idx in 0..2 {
+                let batch = p11_s43_window_batch(&schema, 131_072, exact, batch_idx);
+                fast.process_data("input", batch.clone(), &ctx, &mut fast_out)
+                    .await
+                    .unwrap();
+                reference
+                    .process_data("input", batch, &ctx, &mut ref_out)
+                    .await
+                    .unwrap();
+            }
+            let after = super::EXACT_SUM_FAST_HITS.load(Ordering::Relaxed);
+            if exact {
+                assert!(
+                    after >= before + 2,
+                    "expected exact-float row-partitioned window sum fast path hits >= 2 across unseeded+seeded batches, got {}",
+                    after - before
+                );
+            }
+            fast.on_end(&ctx, &mut fast_out).await.unwrap();
+            reference.on_end(&ctx, &mut ref_out).await.unwrap();
+            assert_eq!(
+                drain_concat(&fast, &mut fast_out),
+                drain_concat(&reference, &mut ref_out)
+            );
+            owner.close_and_drain().await.unwrap();
+        }
     }
 }

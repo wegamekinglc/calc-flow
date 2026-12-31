@@ -176,19 +176,13 @@ fn on_time_bounds(allowed_lateness_micros: u64, watermark: i64) -> Option<(i64, 
     (lo <= hi).then_some((lo, hi))
 }
 
+const PARALLEL_ON_TIME_MIN_ROWS: usize = 262_144;
+
 #[allow(
     clippy::needless_bitwise_bool,
     reason = "branchless chunk checks enable SIMD vectorization across timestamps"
 )]
-fn timestamps_wholly_on_time(times: &[i64], allowed_lateness_micros: u64, watermark: i64) -> bool {
-    if times.is_empty() {
-        return true;
-    }
-    let Some((lo, hi)) = on_time_bounds(allowed_lateness_micros, watermark) else {
-        return false;
-    };
-    let span = hi.abs_diff(lo);
-    let lo_bits = lo.cast_unsigned();
+fn slice_timestamps_in_span(times: &[i64], lo_bits: u64, span: u64) -> bool {
     let (chunks, tail) = times.as_chunks::<8>();
     for chunk in chunks {
         let ok = (chunk[0].cast_unsigned().wrapping_sub(lo_bits) <= span)
@@ -205,6 +199,37 @@ fn timestamps_wholly_on_time(times: &[i64], allowed_lateness_micros: u64, waterm
     }
     tail.iter()
         .all(|&time| time.cast_unsigned().wrapping_sub(lo_bits) <= span)
+}
+
+fn timestamps_wholly_on_time(times: &[i64], allowed_lateness_micros: u64, watermark: i64) -> bool {
+    if times.is_empty() {
+        return true;
+    }
+    let Some((lo, hi)) = on_time_bounds(allowed_lateness_micros, watermark) else {
+        return false;
+    };
+    let span = hi.abs_diff(lo);
+    let lo_bits = lo.cast_unsigned();
+    let workers = if times.len() >= PARALLEL_ON_TIME_MIN_ROWS {
+        tokio::runtime::Handle::try_current()
+            .map_or(1, |handle| handle.metrics().num_workers())
+            .min(4)
+    } else {
+        1
+    };
+    if workers < 2 {
+        return slice_timestamps_in_span(times, lo_bits, span);
+    }
+    let chunk_len = times.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut iter = times.chunks(chunk_len);
+        let first = iter.next().unwrap_or(&[]);
+        let handles: Vec<_> = iter
+            .map(|slice| scope.spawn(move || slice_timestamps_in_span(slice, lo_bits, span)))
+            .collect();
+        let first_ok = slice_timestamps_in_span(first, lo_bits, span);
+        first_ok && handles.into_iter().all(|h| h.join().unwrap_or(false))
+    })
 }
 
 fn timestamps<'a>(
@@ -393,6 +418,89 @@ impl RollingOperator {
         Ok(())
     }
 
+    fn assemble_chunked_output_batches(
+        input: &RecordBatch,
+        chunks: super::kernel::ChunkedColumns,
+        schema: &Arc<datafusion::arrow::datatypes::Schema>,
+        operator_id: &str,
+        sequence: u64,
+        budget: crate::EdgeBudget,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<(Vec<Batch>, u64)> {
+        let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+        let mut records = Vec::with_capacity(chunks.len());
+        let mut total_rows = 0_usize;
+        for (range, cols) in chunks {
+            let len = range.len();
+            total_rows += len;
+            let columns: Vec<_> = input
+                .columns()
+                .iter()
+                .map(|c| c.slice(range.start, len))
+                .chain(cols)
+                .collect();
+            records.push(
+                RecordBatch::try_new(Arc::clone(schema), columns)
+                    .map_err(|error| operator_error(operator_id, &error.to_string()))?,
+            );
+        }
+        if let Some(recorder) = observer {
+            recorder.add(RollingWork::OutputRowsPrepared, total_rows);
+        }
+        drop(arrow_stage);
+        let _stage = observer.map(|recorder| recorder.stage(RollingStage::BudgetPreparation));
+        let batches =
+            Self::pack_sliced_output_records(records, total_rows, operator_id, sequence, budget)?;
+        let count = u64::try_from(batches.len())
+            .map_err(|_| operator_error(operator_id, "output chunk count overflowed"))?;
+        if let Some(recorder) = observer {
+            recorder.add(RollingWork::OutputChunksPrepared, batches.len());
+        }
+        let next_sequence = sequence
+            .checked_add(count)
+            .ok_or_else(|| operator_error(operator_id, "output sequence overflowed"))?;
+        Ok((batches, next_sequence))
+    }
+
+    fn pack_records_individually(
+        records: Vec<RecordBatch>,
+        operator_id: &str,
+        mut seq: u64,
+        budget: crate::EdgeBudget,
+    ) -> Result<Vec<Batch>> {
+        let mut out = Vec::new();
+        for record in records {
+            let part = chunk_output_record(&record, operator_id, seq, budget)?;
+            let count = u64::try_from(part.len())
+                .map_err(|_| operator_error(operator_id, "output chunk count overflowed"))?;
+            seq = seq
+                .checked_add(count)
+                .ok_or_else(|| operator_error(operator_id, "output sequence overflowed"))?;
+            out.extend(part);
+        }
+        Ok(out)
+    }
+
+    fn pack_sliced_output_records(
+        records: Vec<RecordBatch>,
+        total_rows: usize,
+        operator_id: &str,
+        sequence: u64,
+        budget: crate::EdgeBudget,
+    ) -> Result<Vec<Batch>> {
+        if total_rows == 0 {
+            return Ok(Vec::new());
+        }
+        if total_rows <= budget.max_rows {
+            let metadata = crate::BatchMetadata::new(operator_id, sequence, BTreeMap::new())?;
+            let combined = Batch::table(records.clone(), metadata)?;
+            if combined.estimated_bytes()? <= budget.max_bytes {
+                return Ok(vec![combined]);
+            }
+        }
+        Self::pack_records_individually(records, operator_id, sequence, budget)
+    }
+
     fn ordered_output_chunks(
         input: &RecordBatch,
         update: &mut StreamKernelUpdate,
@@ -401,10 +509,21 @@ impl RollingOperator {
         sequence: u64,
     ) -> Result<(Vec<Batch>, u64)> {
         let observer = context.rolling_metrics();
-        let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
         let schema = output_ports[0]
             .schema()
             .expect("rolling output has an exact schema");
+        if let Some(chunks) = update.take_chunked_columns() {
+            return Self::assemble_chunked_output_batches(
+                input,
+                chunks,
+                schema,
+                context.operator_id(),
+                sequence,
+                context.output_budget(),
+                observer,
+            );
+        }
+        let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
         let columns = input
             .columns()
             .iter()
@@ -698,10 +817,21 @@ impl RollingOperator {
         sequence: u64,
     ) -> Result<(Vec<Batch>, u64)> {
         let observer = context.rolling_metrics();
-        let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
         let schema = output_ports[0]
             .schema()
             .expect("rolling output has an exact schema");
+        if let Some(chunks) = update.take_chunked_columns() {
+            return Self::assemble_chunked_output_batches(
+                input,
+                chunks,
+                schema,
+                context.operator_id(),
+                sequence,
+                context.output_budget(),
+                observer,
+            );
+        }
+        let arrow_stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
         let columns = input
             .columns()
             .iter()

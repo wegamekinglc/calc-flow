@@ -69,23 +69,24 @@ fn try_prove_periodic_order_parallel(
     #[cfg(test)]
     UTF8_LAG_CHECKS.set(UTF8_LAG_CHECKS.get() + 1);
     let all_ok = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(lanes);
-        for lane in 0..lanes {
+        let check_lane = |lane: usize| {
             let c_start = lane * chunk_cycles;
             let c_end = ((lane + 1) * chunk_cycles).min(cycles);
             if c_start >= c_end {
-                continue;
+                return true;
             }
             let start = c_start * period;
             let end = c_end * period;
-            handles.push(scope.spawn(move || {
-                let boundary_ok = start == 0 || times[start - 1] < times[start];
-                boundary_ok
-                    && times_follow_cycles(&times[start..end], period)
-                    && verify_utf8_period_slice(entities, period, displacement, start..end)
-            }));
-        }
-        handles.into_iter().all(|h| h.join().unwrap_or(false))
+            let boundary_ok = start == 0 || times[start - 1] < times[start];
+            boundary_ok
+                && times_follow_cycles(&times[start..end], period)
+                && verify_utf8_period_slice(entities, period, displacement, start..end)
+        };
+        let handles: Vec<_> = (1..lanes)
+            .map(|lane| scope.spawn(move || check_lane(lane)))
+            .collect();
+        let first_ok = check_lane(0);
+        first_ok && handles.into_iter().all(|h| h.join().unwrap_or(false))
     });
     Some(all_ok && prove_periodic_tail(times, entities, period, cycles * period))
 }
@@ -127,12 +128,54 @@ pub(super) fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
     (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)
 }
 
+fn try_repeated_utf8_period_parallel(
+    entities: &StringArray,
+    period: usize,
+    displacement: i32,
+) -> Option<bool> {
+    let lanes = periodic_proof_lanes(entities.len(), period);
+    if lanes < 2 || displacement <= 0 {
+        return None;
+    }
+    let cycles = entities.len() / period;
+    let chunk_cycles = cycles.div_ceil(lanes);
+    let full = cycles * period;
+    let all_ok = std::thread::scope(|scope| {
+        let check_lane = |lane: usize| {
+            let c_start = lane * chunk_cycles;
+            let c_end = ((lane + 1) * chunk_cycles).min(cycles);
+            if c_start >= c_end {
+                return true;
+            }
+            verify_utf8_period_slice(
+                entities,
+                period,
+                displacement,
+                c_start * period..c_end * period,
+            )
+        };
+        let handles: Vec<_> = (1..lanes)
+            .map(|lane| scope.spawn(move || check_lane(lane)))
+            .collect();
+        let first_ok = check_lane(0);
+        first_ok && handles.into_iter().all(|h| h.join().unwrap_or(false))
+    });
+    let tail_ok = full == entities.len()
+        || (full..entities.len()).all(|r| entities.value(r) == entities.value(r - period));
+    Some(all_ok && tail_ok)
+}
+
 pub(super) fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
     let period = utf8_period_candidate(entities)?;
     let offsets = entities.value_offsets();
     let displacement = offsets[period] - offsets[0];
-    let repeated = utf8_byte_lag_matches(entities, displacement)?
-        && utf8_offset_lag_matches(offsets, period, displacement);
+    let repeated =
+        if let Some(ok) = try_repeated_utf8_period_parallel(entities, period, displacement) {
+            ok
+        } else {
+            utf8_byte_lag_matches(entities, displacement)?
+                && utf8_offset_lag_matches(offsets, period, displacement)
+        };
     repeated.then_some(period)
 }
 

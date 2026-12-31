@@ -449,6 +449,21 @@ impl SlabBuilder {
     }
 }
 
+pub(in crate::operator::rolling::kernel::slab) enum SlabOutputs {
+    Monolithic(Vec<ArrayRef>),
+    Chunked(super::ChunkedColumns),
+}
+
+impl SlabOutputs {
+    #[cfg(test)]
+    fn into_monolithic(self) -> Vec<ArrayRef> {
+        match self {
+            Self::Monolithic(cols) => cols,
+            Self::Chunked(chunks) => super::concat_chunked_columns(&chunks),
+        }
+    }
+}
+
 struct SlabInput {
     inputs: Vec<TypedGroupInput>,
     last_identity: Option<Vec<u8>>,
@@ -1162,23 +1177,26 @@ impl RollingKernelPlan {
         Ok(())
     }
 
-    fn try_fill_fast_columns(
+    fn try_fill_fast_outputs(
         &self,
         table: &mut StateTable,
         fast_args: &indicator::BatchFastArgs<'_>,
-    ) -> Result<Option<Vec<ArrayRef>>> {
+    ) -> Result<Option<SlabOutputs>> {
         if let Some(array) = self.try_fill_numeric_fast(
             table,
             fast_args.resolved,
             fast_args.locals,
             fast_args.inputs,
         )? {
-            return Ok(Some(vec![array]));
+            return Ok(Some(SlabOutputs::Monolithic(vec![array])));
         }
-        indicator::try_fill_indicators_fast(table, fast_args)
+        if let Some(chunks) = indicator::try_fill_ewma_chunked(table, fast_args)? {
+            return Ok(Some(SlabOutputs::Chunked(chunks)));
+        }
+        Ok(indicator::try_fill_indicators_fast(table, fast_args)?.map(SlabOutputs::Monolithic))
     }
 
-    fn fill_slab_rows(
+    fn fill_slab_outputs(
         &self,
         table: &mut StateTable,
         inputs: &[TypedGroupInput],
@@ -1186,7 +1204,7 @@ impl RollingKernelPlan {
         input_rows: usize,
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
-    ) -> Result<Vec<ArrayRef>> {
+    ) -> Result<SlabOutputs> {
         let track_positions = self.groups.iter().any(|group| {
             matches!(
                 group,
@@ -1207,9 +1225,9 @@ impl RollingKernelPlan {
             input_rows,
             node_id,
         };
-        if let Some(columns) = self.try_fill_fast_columns(table, &fast_args)? {
+        if let Some(outputs) = self.try_fill_fast_outputs(table, &fast_args)? {
             Self::record_serial_work(observer, input_rows);
-            return Ok(columns);
+            return Ok(outputs);
         }
         let mut builders = self
             .outputs
@@ -1232,7 +1250,25 @@ impl RollingKernelPlan {
             )?;
         }
         Self::record_serial_work(observer, input_rows);
-        builders.into_iter().map(SlabBuilder::finish).collect()
+        builders
+            .into_iter()
+            .map(SlabBuilder::finish)
+            .collect::<Result<Vec<_>>>()
+            .map(SlabOutputs::Monolithic)
+    }
+
+    #[cfg(test)]
+    fn fill_slab_rows(
+        &self,
+        table: &mut StateTable,
+        inputs: &[TypedGroupInput],
+        routing: &EntityRouting,
+        input_rows: usize,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.fill_slab_outputs(table, inputs, routing, input_rows, node_id, observer)
+            .map(SlabOutputs::into_monolithic)
     }
 
     fn record_serial_work(observer: Option<&RollingMetricsRecorder>, input_rows: usize) {
@@ -1307,7 +1343,7 @@ impl PendingSlab<'_> {
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<StreamKernelUpdate> {
-        let columns = plan.fill_slab_rows(
+        let outputs = plan.fill_slab_outputs(
             self.state.slab.as_mut().expect("slab initialized"),
             &self.batch.inputs,
             &self.routing,
@@ -1315,10 +1351,18 @@ impl PendingSlab<'_> {
             node_id,
             observer,
         )?;
-        Ok(self.finish(plan, columns))
+        Ok(self.finish_outputs(plan, outputs))
     }
 
-    fn finish(&mut self, plan: &RollingKernelPlan, columns: Vec<ArrayRef>) -> StreamKernelUpdate {
+    fn finish_outputs(
+        &mut self,
+        plan: &RollingKernelPlan,
+        outputs: SlabOutputs,
+    ) -> StreamKernelUpdate {
+        let (columns, chunked_columns) = match outputs {
+            SlabOutputs::Monolithic(cols) => (cols, None),
+            SlabOutputs::Chunked(chunks) => (Vec::new(), Some(chunks)),
+        };
         // Routing reserves for resident entities; delivery only retains the touched subset.
         let mut entity_rows = std::mem::take(&mut self.routing.rows);
         entity_rows.shrink_to_fit();
@@ -1346,6 +1390,7 @@ impl PendingSlab<'_> {
                 },
                 state: local,
             },
+            chunked_columns,
             in_place: None,
             slab: self.update.take(),
         }

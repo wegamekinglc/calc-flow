@@ -1,11 +1,19 @@
 //! Batch-resident & periodic-parallel slab fast paths for indicators, lag/delta, and cumulative ops.
 
-use std::sync::Arc;
+use std::{
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use datafusion::arrow::{
     array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array},
     buffer::NullBuffer,
 };
+
+const OUTPUT_CHUNK_ROWS: usize = 64_000;
 
 use super::{
     EntityRow, TypedCumulativeState, TypedEwmaState, TypedGroupInput, TypedGroupPlan,
@@ -1245,6 +1253,219 @@ fn step_ewma_vals_tick(
         }
     }
     out.extend_from_slice(vals);
+}
+
+fn ewma_chunked_start_count(
+    states: &[TypedEwmaState],
+    min_periods: u64,
+    ticks: usize,
+) -> Option<(u64, bool)> {
+    if let Some(count) = ewma_dense_count(states, min_periods, ticks) {
+        return Some((count, false));
+    }
+    let first = states.first()?;
+    if first.valid_count == 0
+        && min_periods <= 1
+        && first.alpha.to_bits() != 1.0_f64.to_bits()
+        && states.iter().all(|s| s.valid_count == 0)
+    {
+        return Some((0, true));
+    }
+    None
+}
+
+fn fill_ewma_block(
+    vals: &mut [f64],
+    values: &[f64],
+    geom: (usize, usize, usize, usize),
+    cur_count: &mut u64,
+    params: (bool, f64, bool),
+) -> Option<Vec<f64>> {
+    let (width, start, t_start, t_end) = geom;
+    let (cumulative, alpha, seed_first) = params;
+    let stride = vals.len();
+    let mut block = Vec::with_capacity((t_end - t_start) * stride);
+    let loop_start = if seed_first {
+        let src = &values[start..start + stride];
+        if !all_finite_f64(src) {
+            return None;
+        }
+        vals.copy_from_slice(src);
+        *cur_count = 1;
+        block.extend_from_slice(vals);
+        1
+    } else {
+        t_start
+    };
+    for tick in loop_start..t_end {
+        let src = &values[tick * width + start..][..stride];
+        if !all_finite_f64(src) {
+            return None;
+        }
+        *cur_count += 1;
+        step_ewma_vals_tick(vals, src, *cur_count, cumulative, alpha, &mut block);
+    }
+    Some(block)
+}
+
+fn run_ewma_lane_blocks(
+    states: &mut [TypedEwmaState],
+    values: &[f64],
+    geom: (usize, usize, usize, usize),
+    min_periods: u64,
+) -> Option<Vec<Vec<f64>>> {
+    let (width, start, ticks, chunk_ticks) = geom;
+    let (mut cur_count, seed_first_tick) = ewma_chunked_start_count(states, min_periods, ticks)?;
+    let alpha = states[0].alpha;
+    let cumulative = states[0].cumulative;
+    let mut vals: Vec<f64> = states.iter().map(|s| s.value).collect();
+    let mut blocks = Vec::with_capacity(ticks.div_ceil(chunk_ticks));
+    for t_start in (0..ticks).step_by(chunk_ticks) {
+        let t_end = (t_start + chunk_ticks).min(ticks);
+        let block = fill_ewma_block(
+            &mut vals,
+            values,
+            (width, start, t_start, t_end),
+            &mut cur_count,
+            (cumulative, alpha, t_start == 0 && seed_first_tick),
+        )?;
+        blocks.push(block);
+    }
+    for (state, val) in states.iter_mut().zip(vals) {
+        state.value = val;
+        state.valid_count = cur_count;
+    }
+    Some(blocks)
+}
+
+fn run_ewma_chunked_lanes(
+    trial: &mut [TypedEwmaState],
+    values: &[f64],
+    geom: (usize, usize, usize, usize),
+    min_periods: u64,
+    lanes: usize,
+) -> Option<Vec<Vec<Vec<f64>>>> {
+    let (width, stride, ticks, chunk_ticks) = geom;
+    let lane_res: Vec<Option<Vec<Vec<f64>>>> = std::thread::scope(|scope| {
+        let mut iter = trial.chunks_mut(stride).enumerate();
+        let (_, first_chunk) = iter.next().expect("lanes >= 2");
+        let handles: Vec<_> = iter
+            .map(|(lane_idx, chunk)| {
+                scope.spawn(move || {
+                    run_ewma_lane_blocks(
+                        chunk,
+                        values,
+                        (width, lane_idx * stride, ticks, chunk_ticks),
+                        min_periods,
+                    )
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(lanes);
+        out.push(run_ewma_lane_blocks(
+            first_chunk,
+            values,
+            (width, 0, ticks, chunk_ticks),
+            min_periods,
+        ));
+        for h in handles {
+            out.push(h.join().expect("ewma chunk worker panicked"));
+        }
+        out
+    });
+    lane_res.into_iter().collect()
+}
+
+type ChunkSlot = Mutex<Option<(Range<usize>, Vec<ArrayRef>)>>;
+
+fn interleave_ewma_blocks_parallel(
+    lane_blocks: &[Vec<Vec<f64>>],
+    width: usize,
+    stride: usize,
+    ticks: usize,
+    chunk_ticks: usize,
+    lanes: usize,
+) -> super::super::super::ChunkedColumns {
+    let block_count = lane_blocks[0].len();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<ChunkSlot> = (0..block_count).map(|_| Mutex::new(None)).collect();
+    let workers = lanes.min(block_count).max(1);
+    let run_worker = || loop {
+        let b_idx = next.fetch_add(1, Ordering::Relaxed);
+        if b_idx >= block_count {
+            break;
+        }
+        let t_start = b_idx * chunk_ticks;
+        let t_end = (t_start + chunk_ticks).min(ticks);
+        let b_ticks = t_end - t_start;
+        let mut out = Vec::with_capacity(b_ticks * width);
+        for local_t in 0..b_ticks {
+            let src_start = local_t * stride;
+            let src_end = src_start + stride;
+            for lane in lane_blocks {
+                out.extend_from_slice(&lane[b_idx][src_start..src_end]);
+            }
+        }
+        let arr: ArrayRef = Arc::new(Float64Array::new(out.into(), None));
+        *slots[b_idx].lock().expect("ewma chunk slot lock") =
+            Some((t_start * width..t_end * width, vec![arr]));
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run_worker)).collect();
+        run_worker();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("ewma slot").expect("ewma filled"))
+        .collect()
+}
+
+fn ewma_chunked_plan<'a>(
+    args: &'a BatchFastArgs<'a>,
+) -> Option<(TypedEwmaState, &'a Float64Array, usize)> {
+    if args.outputs.len() != 1 || args.input_rows <= OUTPUT_CHUNK_ROWS {
+        return None;
+    }
+    let (seed, input) = match_ewma_plan(args)?;
+    if input.null_count() != 0 {
+        return None;
+    }
+    let lanes = parallel_lanes_min(args.resolved.len(), args.locals, args.input_rows, 250_000);
+    (lanes >= 2).then_some((seed, input, lanes))
+}
+
+pub(in crate::operator::rolling::kernel::slab) fn try_fill_ewma_chunked(
+    table: &mut StateTable,
+    args: &BatchFastArgs<'_>,
+) -> Result<Option<super::super::super::ChunkedColumns>> {
+    let Some((seed, input, lanes)) = ewma_chunked_plan(args) else {
+        return Ok(None);
+    };
+    let mut trial = args
+        .resolved
+        .iter()
+        .map(|&entity| seed.load(table, entity, 1))
+        .collect::<Result<Vec<_>>>()?;
+    let width = trial.len();
+    let stride = width / lanes;
+    let ticks = args.input_rows / width;
+    let chunk_ticks = (OUTPUT_CHUNK_ROWS / width).max(1);
+    let Some(lane_blocks) = run_ewma_chunked_lanes(
+        &mut trial,
+        input.values(),
+        (width, stride, ticks, chunk_ticks),
+        args.outputs[0].min_periods,
+        lanes,
+    ) else {
+        return Ok(None);
+    };
+    let chunks =
+        interleave_ewma_blocks_parallel(&lane_blocks, width, stride, ticks, chunk_ticks, lanes);
+    save_ewma_states(table, args.resolved, trial)?;
+    Ok(Some(chunks))
 }
 
 fn run_ewma_dense_burst(
