@@ -336,6 +336,7 @@ _DIRECT_ROLES = {
             "sub",
             "mul",
             "truediv",
+            "mod",
             "power",
             "gt",
             "ge",

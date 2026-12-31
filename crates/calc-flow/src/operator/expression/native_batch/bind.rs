@@ -259,6 +259,16 @@ fn is_int64_type(ty: &SqlDataType) -> bool {
     matches!(ty, SqlDataType::BigInt(_) | SqlDataType::Int8(_))
 }
 
+fn is_uint64_type(ty: &SqlDataType) -> bool {
+    matches!(
+        ty,
+        SqlDataType::BigIntUnsigned(_)
+            | SqlDataType::UBigInt
+            | SqlDataType::Int8Unsigned(_)
+            | SqlDataType::UInt64
+    )
+}
+
 fn is_int32_type(ty: &SqlDataType) -> bool {
     matches!(
         ty,
@@ -310,6 +320,12 @@ fn parse_u64_literal(expr: &Expr) -> Option<u64> {
             op: UnaryOperator::Plus,
             expr,
         } => parse_u64_literal(expr),
+        Expr::Cast {
+            expr,
+            data_type,
+            format: None,
+            ..
+        } if is_uint64_type(data_type) => parse_u64_literal(expr),
         _ => None,
     }
 }
@@ -328,6 +344,12 @@ fn parse_i64_literal(expr: &Expr) -> Option<i64> {
             op: UnaryOperator::Plus,
             expr,
         } => parse_i64_literal(expr),
+        Expr::Cast {
+            expr,
+            data_type,
+            format: None,
+            ..
+        } if is_int64_type(data_type) => parse_i64_literal(expr),
         _ => None,
     }
 }

@@ -288,6 +288,115 @@ impl OwnedDecay {
         Some(cloned)
     }
 
+    pub(super) const fn window(&self) -> usize {
+        self.window
+    }
+
+    pub(super) fn has_full_dense_window(&self) -> bool {
+        self.rows.len() == self.window
+            && self.counts.valid == self.window
+            && self.counts.infinite == 0
+            && self.full_consts.is_some()
+    }
+
+    /// Steps one steady-state tick directly from the dense periodic input slice
+    /// without mutating `self.rows` until [`Self::sync_dense_tail`] runs at batch end.
+    #[inline]
+    pub(super) fn step_dense_steady(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick: usize,
+        col: usize,
+    ) -> f64 {
+        let consts = self
+            .full_consts
+            .expect("steady dense decay requires full_consts");
+        let leaving = values[(tick - consts.window) * width + col];
+        let entering = values[tick * width + col];
+        self.counts.remove(leaving);
+        self.summary.remove(leaving);
+        self.counts.add(entering);
+        self.summary.add(entering, consts.window);
+        self.since_seed += 1;
+        if self.counts.positive == 0 && self.counts.negative == 0 {
+            self.work.add(RollingWork::DecayShortcutRows, 1);
+            self.summary = Summary::default();
+            self.since_seed = 0;
+            return 0.0;
+        }
+        if self.since_seed >= consts.window {
+            self.work.add(RollingWork::DecayScheduledReseedRows, 1);
+            return self.reseed_dense_window(
+                values,
+                width,
+                tick,
+                col,
+                RollingWork::DecayScheduledReseedSamples,
+            );
+        }
+        if let Some(value) = self.summary.certified_full(&consts, self.counts.one_sign()) {
+            self.work.add(RollingWork::DecayCertifiedRows, 1);
+            return value;
+        }
+        self.work.add(RollingWork::DecayGuardFallbackRows, 1);
+        self.reseed_dense_window(
+            values,
+            width,
+            tick,
+            col,
+            RollingWork::DecayGuardReseedSamples,
+        )
+    }
+
+    fn reseed_dense_window(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick: usize,
+        col: usize,
+        samples: RollingWork,
+    ) -> f64 {
+        let window = self.window;
+        self.work.add(samples, window);
+        let mut summary = Summary::default();
+        let mut numerator = 0.0;
+        let mut denominator = 0.0;
+        let start_tick = tick + 1 - window;
+        for ordinal in 1..=window {
+            let val = values[(start_tick + ordinal - 1) * width + col];
+            summary.add(val, ordinal);
+            let w = weight(ordinal);
+            numerator += w * val;
+            denominator += w;
+        }
+        self.summary = summary;
+        self.since_seed = 0;
+        #[cfg(test)]
+        {
+            self.scanned += window;
+        }
+        numerator / denominator
+    }
+
+    pub(super) fn sync_dense_tail(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        ticks: usize,
+        col: usize,
+        last: f64,
+    ) {
+        let window = self.window;
+        self.work.add(RollingWork::DecayTransitions, ticks - window);
+        self.rows.clear();
+        let start = ticks - window;
+        for tick in start..ticks {
+            self.rows.push_back(Some(values[tick * width + col]));
+        }
+        self.latest = Some(last);
+    }
+
     pub(super) fn valid_count(&self) -> u64 {
         u64::try_from(self.counts.valid).unwrap_or(u64::MAX)
     }
@@ -1188,6 +1297,74 @@ mod tests {
                 }
                 close(state.latest.unwrap(), numerator / denominator);
             }
+        }
+    }
+
+    fn dense_decay_sample(tick: usize, col: usize) -> f64 {
+        let t = f64::from(u32::try_from(tick).unwrap());
+        match col {
+            0 => 100.0 + t * 0.13,
+            1 if (25..50).contains(&tick) => 0.0,
+            1 => -50.0 + t * 1.7,
+            2 if tick == 30 => 1e18,
+            2 => 1.0 + f64::from(u32::try_from(tick % 7).unwrap()),
+            _ => (t * 0.37).sin() * 25.0,
+        }
+    }
+
+    fn verify_dense_steady_column(
+        values: &[f64],
+        width: usize,
+        ticks: usize,
+        window: usize,
+        col: usize,
+    ) {
+        let mut row_state = OwnedDecay::try_new(window, window, pool(1 << 20)).unwrap();
+        let mut dense_state = OwnedDecay::try_new(window, window, pool(1 << 20)).unwrap();
+        let seed = [Some(10.0), None, Some(20.0), Some(30.0)];
+        row_state.seed(seed);
+        dense_state.seed(seed);
+        for tick in 0..ticks {
+            let sample = values[tick * width + col];
+            row_state.advance(Some(sample));
+            let dense_out = if tick < window {
+                dense_state.advance(Some(sample));
+                dense_state.latest.unwrap()
+            } else {
+                dense_state.step_dense_steady(values, width, tick, col)
+            };
+            assert_eq!(
+                dense_out.to_bits(),
+                row_state.latest.unwrap().to_bits(),
+                "col={col}, tick={tick}"
+            );
+        }
+        dense_state.sync_dense_tail(values, width, ticks, col, row_state.latest.unwrap());
+        assert_eq!(dense_state.rows, row_state.rows);
+        assert_eq!(dense_state.summary.bits(), row_state.summary.bits());
+        assert_eq!(dense_state.since_seed, row_state.since_seed);
+        assert_eq!(
+            dense_state.latest.unwrap().to_bits(),
+            row_state.latest.unwrap().to_bits()
+        );
+        row_state.advance(Some(42.5));
+        dense_state.advance(Some(42.5));
+        assert_eq!(
+            dense_state.latest.unwrap().to_bits(),
+            row_state.latest.unwrap().to_bits()
+        );
+    }
+
+    #[test]
+    fn dense_steady_decay_matches_row_advance_bit_for_bit() {
+        let width = 4_usize;
+        let window = 20_usize;
+        let ticks = 85_usize;
+        let values: Vec<f64> = (0..ticks)
+            .flat_map(|tick| (0..width).map(move |col| dense_decay_sample(tick, col)))
+            .collect();
+        for col in 0..width {
+            verify_dense_steady_column(&values, width, ticks, window, col);
         }
     }
 }

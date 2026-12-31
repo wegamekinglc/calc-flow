@@ -310,6 +310,7 @@ _NO_ATTRS: dict[str, PrimitiveSpec] = {
         "log",
         "lt",
         "matmul",
+        "mod",
         "mul",
         "ne",
         "neg",

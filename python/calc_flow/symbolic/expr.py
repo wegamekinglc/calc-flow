@@ -267,6 +267,12 @@ class ColumnExpr(Expr[object]):
     def __rtruediv__(self, other: ColumnOperand, /) -> ColumnExpr:
         return _reflected_column(self, other, "truediv", "/")
 
+    def __mod__(self, other: ColumnOperand, /) -> ColumnExpr:
+        return _column_binary(self, other, "mod", "%")
+
+    def __rmod__(self, other: ColumnOperand, /) -> ColumnExpr:
+        return _reflected_column(self, other, "mod", "%")
+
     def __neg__(self, /) -> ColumnExpr:
         return ColumnExpr(build("neg", (self._node,), {}))
 

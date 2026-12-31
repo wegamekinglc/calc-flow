@@ -1687,3 +1687,112 @@ async fn p9_s32_modulo_norminv_utf8_and_single_lane_multi_output_simd() {
     let expected_ni = run_datafusion_reference(norminv_sql, batch).await;
     assert_records_bit_equal(&actual_ni, &expected_ni);
 }
+
+#[tokio::test]
+async fn cast_typed_modulo_literals_bind_natively() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sequence", DataType::UInt64, false),
+        Field::new("signed", DataType::Int64, false),
+        Field::new("price", DataType::Float64, false),
+    ]));
+    let n = 1024_usize;
+    let rec = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(UInt64Array::from_iter_values((0..n).map(|i| i as u64))),
+            Arc::new(Int64Array::from_iter_values(
+                (0..n).map(|i| i64::try_from(i).unwrap() - 512),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                (0..n).map(|i| 100.0 + f64::from(u32::try_from(i).unwrap()) * 0.25),
+            )),
+        ],
+    )
+    .unwrap();
+    let batch = Batch::table(vec![rec.clone()], BatchMetadata::default()).unwrap();
+
+    let u64_sql = "SELECT \"sequence\", \"price\" AS \"value\" FROM input WHERE ((\"sequence\" % CAST(4 AS BIGINT UNSIGNED)) = CAST(0 AS BIGINT UNSIGNED))";
+    let u64_tpl =
+        super::NativeExprTemplate::from_query(&parse_select_query(u64_sql).unwrap()).unwrap();
+    assert!(
+        super::bind_template(&u64_tpl, &schema, None).is_some(),
+        "CAST(n AS BIGINT UNSIGNED) modulo filter must bind natively"
+    );
+    let actual_unsigned = run_expression(
+        vec!["\"sequence\"".into(), "\"price\" AS \"value\"".into()],
+        Some("((\"sequence\" % CAST(4 AS BIGINT UNSIGNED)) = CAST(0 AS BIGINT UNSIGNED))".into()),
+        batch.clone(),
+        1,
+    )
+    .await;
+    let expected_unsigned = run_datafusion_reference(u64_sql, batch.clone()).await;
+    assert_records_bit_equal(&actual_unsigned, &expected_unsigned);
+
+    let i64_sql = "SELECT \"signed\", (\"signed\" % CAST(4 AS BIGINT)) AS \"rem\" FROM input WHERE ((\"signed\" % CAST(4 AS BIGINT)) = CAST(0 AS BIGINT))";
+    let i64_tpl =
+        super::NativeExprTemplate::from_query(&parse_select_query(i64_sql).unwrap()).unwrap();
+    assert!(
+        super::bind_template(&i64_tpl, &schema, None).is_some(),
+        "CAST(n AS BIGINT) modulo filter/projection must bind natively"
+    );
+    let actual_signed = run_expression(
+        vec![
+            "\"signed\"".into(),
+            "(\"signed\" % CAST(4 AS BIGINT)) AS \"rem\"".into(),
+        ],
+        Some("((\"signed\" % CAST(4 AS BIGINT)) = CAST(0 AS BIGINT))".into()),
+        batch.clone(),
+        1,
+    )
+    .await;
+    let expected_signed = run_datafusion_reference(i64_sql, batch).await;
+    assert_records_bit_equal(&actual_signed, &expected_signed);
+}
+
+#[tokio::test]
+async fn native_fast_masked_filter_coalesces_sync_and_parallel_chunks() {
+    let n = 40_960_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sequence", DataType::UInt64, false),
+        Field::new("price", DataType::Float64, false),
+    ]));
+    let make_rec = |offset: usize, rows: usize| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(
+                    (offset..offset + rows).map(|i| i as u64),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (offset..offset + rows)
+                        .map(|i| 100.0 + f64::from(u32::try_from(i).unwrap()) * 0.25),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let batch = Batch::table(vec![make_rec(0, n)], BatchMetadata::default()).unwrap();
+    let sql = "SELECT \"sequence\", \"price\" AS \"value\" FROM input WHERE ((\"sequence\" % CAST(4 AS BIGINT UNSIGNED)) = CAST(0 AS BIGINT UNSIGNED))";
+    let tpl = super::NativeExprTemplate::from_query(&parse_select_query(sql).unwrap()).unwrap();
+    let bound = Arc::new(tpl.try_bind_sync(&schema, None).unwrap());
+    let sync_out = bound.try_execute_sync(&batch).unwrap().unwrap();
+    assert_eq!(sync_out.table_payload().unwrap().batches().len(), 2);
+    assert_eq!(sync_out.num_rows(), 10_240);
+    let expected = run_datafusion_reference(sql, batch).await;
+    assert_records_bit_equal(&sync_out, &expected);
+
+    let multi = Batch::table(
+        vec![make_rec(0, n), make_rec(n, n)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let par_out = bound
+        .try_execute_parallel_async(&multi, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(par_out.table_payload().unwrap().batches().len() <= 4);
+    assert_eq!(par_out.num_rows(), 20_480);
+    let expected_multi = run_datafusion_reference(sql, multi).await;
+    assert_records_bit_equal(&par_out, &expected_multi);
+}

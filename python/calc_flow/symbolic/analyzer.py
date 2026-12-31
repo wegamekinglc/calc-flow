@@ -150,6 +150,7 @@ _ROW_LOCAL_PRIMITIVES: Final = frozenset(
         "sub",
         "mul",
         "truediv",
+        "mod",
         "neg",
         "eq",
         "ne",
@@ -2265,6 +2266,17 @@ class _Analyzer:
                 " explicitly",
             )
             data_type = None
+        if (
+            node.op.name == "mod"
+            and data_type is not None
+            and data_type not in _NUMERIC_TYPES
+        ):
+            self.issue(
+                f"{path}.{node.op.name}.right.dtype",
+                "unsupported_type",
+                "modulo requires numeric column operands",
+            )
+            data_type = None
         return ColumnFacts(
             data_type,
             left.nullable or right.nullable,
@@ -3250,7 +3262,9 @@ _ARRAY_HANDLERS: Final[dict[str, Callable[[_Analyzer, Node, str], ArrayFacts]]] 
 _COLUMN_HANDLERS: Final[dict[str, Callable[[_Analyzer, Node, str], ColumnFacts]]] = {
     "column_ref": _Analyzer._column_ref,
     "literal": _literal_column,
-    **dict.fromkeys(("add", "sub", "mul", "truediv", "power"), _Analyzer._arithmetic),
+    **dict.fromkeys(
+        ("add", "sub", "mul", "truediv", "mod", "power"), _Analyzer._arithmetic
+    ),
     **dict.fromkeys(_COMPARISONS, _Analyzer._comparison),
     **dict.fromkeys(_BOOLEANS, _Analyzer._boolean_pair),
     **dict.fromkeys(("neg", "not"), _Analyzer._unary),

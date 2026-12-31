@@ -32,13 +32,17 @@ use eval::{
     eval_f32_expr_selected, eval_f32_expr_slice, eval_filter_selection, eval_float_expr_selected,
     eval_float_expr_slice, eval_i32_expr_selected, eval_i32_expr_slice, eval_int_expr_selected,
     eval_int_expr_slice, eval_utf8_expr_selected, eval_utf8_expr_slice, filter_pass_through,
-    try_eval_fast_masked_filter,
+    try_eval_fast_masked_filter, try_eval_fast_masked_filter_group,
 };
 use ir::{BoolExpr, BoundNativeExpr, OutputCol, float_has_heavy_op};
 
 /// Keeps each 64-bit output vector at 64 KiB (strictly below glibc's 128 KiB
 /// `M_MMAP_THRESHOLD`) so warm runs stay L2-resident without kernel page faults.
 const CHUNK_ROWS: usize = 8_192;
+/// Coalesces four 8,192-row fast-masked filter chunks (32,768 input rows, ~64 KiB
+/// per column at 25% selectivity) so output batches stay heap-resident while
+/// cutting Arrow chunk fragmentation 4x.
+const FAST_FILTER_GROUP_CHUNKS: usize = 4;
 /// Streaming 1-lane sync projection chunk size (512 KiB per f64 column): keeps
 /// multi-batch 10M streams off large-mmap page faults while cutting 1M Arrow
 /// `RecordBatch` export fragmentation by 8x (16 vs 123 batches).
@@ -375,12 +379,67 @@ pub(super) fn build_chunks(records: &[RecordBatch]) -> Vec<(usize, Range<usize>)
     build_chunks_with(records, CHUNK_ROWS)
 }
 
+fn contiguous_batch_range(slices: &[(usize, Range<usize>)]) -> Option<(usize, Range<usize>)> {
+    let (batch_idx, first) = slices.first()?;
+    let mut end = first.end;
+    for (bi, range) in &slices[1..] {
+        if *bi != *batch_idx || range.start != end {
+            return None;
+        }
+        end = range.end;
+    }
+    Some((*batch_idx, first.start..end))
+}
+
+fn try_eval_fast_sub_group(
+    bound: &BoundNativeExpr,
+    pred: &BoolExpr,
+    pass_cols: &[usize],
+    records: &[RecordBatch],
+    sub: &[(usize, Range<usize>)],
+) -> Option<std::result::Result<Option<RecordBatch>, EvalFallback>> {
+    let result = match contiguous_batch_range(sub) {
+        Some((bi, range)) => try_eval_fast_masked_filter(pred, pass_cols, &records[bi], &range),
+        None => try_eval_fast_masked_filter_group(pred, pass_cols, records, sub),
+    };
+    match result {
+        FastMaskedFilter::Unsupported => None,
+        FastMaskedFilter::Empty => Some(Ok(None)),
+        FastMaskedFilter::Matched(arrays) => Some(
+            RecordBatch::try_new(Arc::clone(&bound.schema), arrays)
+                .map(Some)
+                .map_err(|_| EvalFallback),
+        ),
+    }
+}
+
+fn try_eval_fast_groups(
+    bound: &BoundNativeExpr,
+    records: &[RecordBatch],
+    group: &[(usize, Range<usize>)],
+) -> Option<std::result::Result<Vec<RecordBatch>, EvalFallback>> {
+    let pred = bound.filter.as_ref()?;
+    let pass_cols = collect_pass_through_cols(&bound.cols)?;
+    let mut out = Vec::with_capacity(group.len().div_ceil(FAST_FILTER_GROUP_CHUNKS));
+    for sub in group.chunks(FAST_FILTER_GROUP_CHUNKS) {
+        match try_eval_fast_sub_group(bound, pred, &pass_cols, records, sub)? {
+            Ok(Some(rec)) => out.push(rec),
+            Ok(None) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    Some(Ok(out))
+}
+
 fn execute_serial_with(
     bound: &BoundNativeExpr,
     records: &[RecordBatch],
     chunk_rows: usize,
 ) -> std::result::Result<(Vec<RecordBatch>, SchemaRef), EvalFallback> {
     let chunks = build_chunks_with(records, chunk_rows);
+    if let Some(fast) = try_eval_fast_groups(bound, records, &chunks) {
+        return fast.map(|out| (out, Arc::clone(&bound.schema)));
+    }
     let mut out = Vec::with_capacity(chunks.len());
     for (b_idx, range) in chunks {
         if let Some(rec) = eval_chunk(bound, &records[b_idx], &range)? {
@@ -433,6 +492,9 @@ fn eval_chunk_group(
     records: &[RecordBatch],
     group: &[(usize, Range<usize>)],
 ) -> std::result::Result<Vec<RecordBatch>, EvalFallback> {
+    if let Some(fast) = try_eval_fast_groups(bound, records, group) {
+        return fast;
+    }
     let mut local = Vec::with_capacity(group.len());
     for (b_idx, range) in group {
         if let Some(rec) = eval_chunk(bound, &records[*b_idx], range)? {

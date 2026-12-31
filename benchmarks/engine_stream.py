@@ -46,6 +46,7 @@ from calc_flow.symbolic import (
     cs,
     exact_time,
     lit,
+    row,
     rows,
     table_input,
     ts,
@@ -205,13 +206,10 @@ def _scalar_stream_output(scenario: str, quotes):
             FeatureSet((("value", quotes["price"] * lit(2.0) + lit(1.0)),))
         ).select("sequence", "value")
     elif scenario == "filter":
-        # The row-local expression language has no modulo primitive, so the
-        # filter scenario runs through the native stream SQL stage; the
-        # predicate is row-local, making per-batch execution equivalent to the
-        # suite's shared `filter` query in engine_comparison.sql_query.
-        output = quotes.sql(
-            "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0"
-        )
+        output = quotes.filter(
+            (quotes["sequence"] % row.cast(lit(4), "uint64"))
+            == row.cast(lit(0), "uint64")
+        ).select("sequence", value=quotes["price"])
     else:
         raise ValueError("unsupported stream benchmark scenario")
     return output
