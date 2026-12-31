@@ -758,3 +758,36 @@ def test_corrupted_output_is_rejected(tmp_path: Path):
             runner.validate(bad)
     finally:
         runner.close()
+
+
+class _LegacyColumnWithoutMod:
+    pass
+
+
+class _LegacyQuotesTable:
+    def __init__(self) -> None:
+        self.sql_calls: list[str] = []
+
+    def __getitem__(self, name: str):
+        return _LegacyColumnWithoutMod()
+
+    def filter(self, predicate):
+        raise AssertionError("legacy wheel without __mod__ must not call filter()")
+
+    def sql(self, query: str):
+        self.sql_calls.append(query)
+        return ("sql", query)
+
+
+def test_stream_filter_falls_back_to_sql_when_column_expr_lacks_mod():
+    from benchmarks.engine_stream import _scalar_stream_output
+
+    quotes = _LegacyQuotesTable()
+    result = _scalar_stream_output("filter", quotes)
+    assert result == (
+        "sql",
+        "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0",
+    )
+    assert quotes.sql_calls == [
+        "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0"
+    ]

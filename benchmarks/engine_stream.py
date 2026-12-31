@@ -46,6 +46,7 @@ from calc_flow.symbolic import (
     cs,
     exact_time,
     lit,
+    row,
     rows,
     table_input,
     ts,
@@ -175,6 +176,19 @@ def _join_stream_output(
     return output, (quotes, factors)
 
 
+def _filter_stream_output(quotes):
+    """Use native symbolic modulo when supported; fall back to SQL on older wheels."""
+
+    sequence = quotes["sequence"]
+    if hasattr(type(sequence), "__mod__"):
+        return quotes.filter(
+            (sequence % row.cast(lit(4), "uint64")) == row.cast(lit(0), "uint64")
+        ).select("sequence", value=quotes["price"])
+    return quotes.sql(
+        "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0"
+    )
+
+
 def _scalar_stream_output(scenario: str, quotes):
     """Build row-local and scalar indicator benchmark outputs."""
 
@@ -205,10 +219,7 @@ def _scalar_stream_output(scenario: str, quotes):
             FeatureSet((("value", quotes["price"] * lit(2.0) + lit(1.0)),))
         ).select("sequence", "value")
     elif scenario == "filter":
-        # Both wheels run this adapter, including releases without ColumnExpr.__mod__.
-        output = quotes.sql(
-            "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0"
-        )
+        output = _filter_stream_output(quotes)
     else:
         raise ValueError("unsupported stream benchmark scenario")
     return output

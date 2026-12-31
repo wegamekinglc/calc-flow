@@ -30,7 +30,10 @@ use crate::{
             eval_utf8_expr_slice, filter_pass_through, try_eval_fast_masked_filter,
             try_eval_fast_masked_filter_group,
         },
-        ir::{BoolExpr, Float32Expr, FloatExpr, Int32Expr, IntExpr, UIntExpr, Utf8Expr},
+        ir::{
+            BoolExpr, Float32Expr, FloatExpr, Int32Expr, IntExpr, UIntExpr, Utf8Expr,
+            float_has_heavy_op,
+        },
         multi_output::MultiOutput,
     },
 };
@@ -40,14 +43,21 @@ pub(super) mod parse;
 
 use parse::{column_index, parse_filters, resolve_column};
 
-/// Keeps each projected `Float64Array` at 64 KiB (below glibc `M_MMAP_THRESHOLD`)
-/// so warm runs reuse already-faulted heap arenas instead of faulting fresh `mmap` pages.
+/// Keeps each filtered or multi-output `Float64Array` at 64 KiB (below glibc
+/// `M_MMAP_THRESHOLD`) so warm runs stay L2-resident without kernel page faults.
 const SQL_CHUNK_ROWS: usize = 8_192;
+/// Unfiltered projections use 16,000-row chunks (128,000 B per `Float64Array`,
+/// strictly below glibc's 128 KiB `M_MMAP_THRESHOLD` and an exact divisor of
+/// 64,000-row input batches) to halve Arrow C-Data export fragmentation without
+/// triggering kernel `mmap`/`munmap` zero-page faults.
+const PROJ_CHUNK_ROWS: usize = 16_000;
 /// Bounds each coalesced fast-masked filter output below glibc's 128 KiB
 /// `M_MMAP_THRESHOLD` (4 chunks = 32,768 input rows, ~64 KiB/col at 25% pass rate)
 /// so 10M serial scans stay heap-resident without kernel zero-page faults.
 const FAST_FILTER_GROUP_CHUNKS: usize = 4;
 const MIN_PARALLEL_ROWS: usize = 65_536;
+const LIGHT_PROJ_MIN_PARALLEL_ROWS: usize = 1_500_000;
+const LIGHT_PROJ_ROWS_PER_LANE: usize = 500_000;
 const MAX_LANES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -225,12 +235,56 @@ impl NativeProjection {
         schema: SchemaRef,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let chunks = build_chunks(&self.work.batches);
-        if self.lanes <= 1 || self.total_rows < MIN_PARALLEL_ROWS || chunks.len() <= 1 {
+        let chunks = build_chunks_with(&self.work.batches, chunk_rows_for_work(&self.work));
+        let lanes = exec_lanes(&self.work, self.total_rows, self.lanes, chunks.len());
+        if lanes <= 1 {
             return execute_serial(Arc::clone(&self.work), schema, chunks, metrics);
         }
-        execute_parallel(Arc::clone(&self.work), schema, &chunks, self.lanes, metrics)
+        execute_parallel(Arc::clone(&self.work), schema, &chunks, lanes, metrics)
     }
+}
+
+fn chunk_rows_for_work(work: &ProjWork) -> usize {
+    if work.filter.is_none() && work.multi_output.is_none() {
+        PROJ_CHUNK_ROWS
+    } else {
+        SQL_CHUNK_ROWS
+    }
+}
+
+fn is_heavy_projection(work: &ProjWork) -> bool {
+    if work.filter.is_some() || work.multi_output.is_some() {
+        return true;
+    }
+    let computed = work
+        .columns
+        .iter()
+        .filter(|c| !matches!(c, ProjColumn::Input(_)))
+        .count();
+    computed >= 2
+        || work
+            .columns
+            .iter()
+            .any(|c| matches!(c, ProjColumn::Float(expr) if float_has_heavy_op(expr)))
+}
+
+fn exec_lanes(work: &ProjWork, total_rows: usize, max_lanes: usize, chunk_count: usize) -> usize {
+    if max_lanes <= 1 || chunk_count <= 1 {
+        return 1;
+    }
+    if is_heavy_projection(work) {
+        if total_rows < MIN_PARALLEL_ROWS {
+            return 1;
+        }
+        return max_lanes.min(chunk_count);
+    }
+    if total_rows < LIGHT_PROJ_MIN_PARALLEL_ROWS {
+        return 1;
+    }
+    total_rows
+        .div_ceil(LIGHT_PROJ_ROWS_PER_LANE)
+        .clamp(1, max_lanes)
+        .min(chunk_count)
 }
 
 struct MatchedQuery<'a> {
@@ -315,18 +369,46 @@ struct ProjChunk {
     range: Range<usize>,
 }
 
-fn build_chunks(batches: &[RecordBatch]) -> Vec<ProjChunk> {
+fn build_chunks_with(batches: &[RecordBatch], chunk_rows: usize) -> Vec<ProjChunk> {
     let mut chunks = Vec::new();
     for (batch_index, batch) in batches.iter().enumerate() {
         let rows = batch.num_rows();
-        for start in (0..rows).step_by(SQL_CHUNK_ROWS) {
+        for start in (0..rows).step_by(chunk_rows) {
             chunks.push(ProjChunk {
                 batch_index,
-                range: start..(start + SQL_CHUNK_ROWS).min(rows),
+                range: start..(start + chunk_rows).min(rows),
             });
         }
     }
     chunks
+}
+
+#[cfg(test)]
+fn build_chunks(batches: &[RecordBatch]) -> Vec<ProjChunk> {
+    build_chunks_with(batches, SQL_CHUNK_ROWS)
+}
+
+fn eval_serial_records(
+    work: &ProjWork,
+    schema: &SchemaRef,
+    chunks: &[ProjChunk],
+    metrics: &BaselineMetrics,
+) -> Vec<DataFusionResult<RecordBatch>> {
+    let mut records = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match eval_chunk(work, schema, chunk) {
+            Ok(Some(rec)) => {
+                metrics.record_output(rec.num_rows());
+                records.push(Ok(rec));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                records.push(Err(err));
+                break;
+            }
+        }
+    }
+    records
 }
 
 fn execute_serial(
@@ -346,6 +428,10 @@ fn execute_serial(
                 .collect(),
             Err(err) => vec![Err(err)],
         };
+        return Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(records)));
+    }
+    if work.filter.is_none() {
+        let records = eval_serial_records(&work, &schema, &chunks, &metrics);
         return Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(records)));
     }
     let out_schema = Arc::clone(&schema);
@@ -757,5 +843,61 @@ mod tests {
         let (null_work, null_schema) = make_filter_work(40_960, mod_eq(0), true);
         let null_chunks = build_chunks(&null_work.batches);
         assert!(try_eval_fast_groups(&null_work, &null_schema, &null_chunks).is_none());
+    }
+
+    #[tokio::test]
+    async fn p10_s39_unfiltered_projection_uses_sub_mmap_16k_chunks() {
+        let rows = 64_000_usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let rec = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0..rows as u64)),
+                Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                    100.0 + f64::from(u32::try_from(i % 257).unwrap()) * 0.125
+                }))),
+            ],
+        )
+        .unwrap();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let proj = NativeProjection {
+            alias: "input".to_owned(),
+            work: Arc::new(ProjWork {
+                batches: Arc::from([rec]),
+                columns: Arc::from([
+                    ProjColumn::Input(0),
+                    ProjColumn::Affine {
+                        index: 1,
+                        op: AffineOp::MulAdd(2.0, 1.0),
+                    },
+                ]),
+                filter: None,
+                multi_output: None,
+            }),
+            lanes: 4,
+            total_rows: rows,
+        };
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
+        let metrics = BaselineMetrics::new(&metrics_set, 0);
+        let batches: Vec<RecordBatch> = proj
+            .execute(Arc::clone(&out_schema), metrics)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<DataFusionResult<Vec<_>>>()
+            .unwrap();
+        assert_eq!(batches.len(), 4);
+        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, rows);
+        assert_eq!(exec_lanes(&proj.work, 100_000, 4, 7), 1);
+        assert_eq!(exec_lanes(&proj.work, 1_000_000, 4, 63), 1);
+        assert_eq!(exec_lanes(&proj.work, 10_000_000, 4, 626), 4);
+        assert_eq!(chunk_rows_for_work(&proj.work), PROJ_CHUNK_ROWS);
     }
 }
