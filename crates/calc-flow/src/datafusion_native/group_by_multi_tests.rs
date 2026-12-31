@@ -343,3 +343,58 @@ fn execute_multi_group_by_honors_cancellation_and_scalar_origin() {
         None
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_s42_periodic_date_bin_window_sum_matches_datafusion_across_batch_boundaries() {
+    use std::sync::atomic::Ordering;
+
+    let entities = 64_usize;
+    let ticks = 2_048_usize; // 2 * 65_536 rows; 10-tick bins straddle the 65_536-row boundary.
+    let rows = entities * ticks;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("val_f", DataType::Float64, false),
+    ]));
+    let syms: StringArray = (0..rows)
+        .map(|i| Some(format!("S{:05}", i % entities)))
+        .collect();
+    let ts: Vec<Option<i64>> = (0..rows)
+        .map(|i| Some(i64::try_from(i / entities).unwrap() * 1_000_000))
+        .collect();
+    let vals = Float64Array::from_iter_values(
+        (0..rows).map(|i| 100.0 + f64::from(u32::try_from(i % 251).unwrap()) * 0.25),
+    );
+    let rec = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(syms) as ArrayRef,
+            make_ts_array(TimeUnit::Microsecond, ts, Some("UTC")),
+            Arc::new(vals) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let batch = Batch::table(
+        vec![rec.slice(0, 65_536), rec.slice(65_536, 65_536)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let sql = "SELECT symbol, arrow_cast(date_bin(INTERVAL '10 seconds', ts, \
+               TIMESTAMP '1970-01-01 00:00:00'), 'Timestamp(Microsecond, Some(\"UTC\"))') \
+               AS window_start, SUM(val_f) AS value FROM input GROUP BY symbol, window_start";
+    super::PERIODIC_DATE_BIN_HITS.store(0, Ordering::Relaxed);
+    assert_native_matches_datafusion(sql, &batch, 4).await;
+    assert_native_matches_datafusion(sql, &batch, 1).await;
+    assert!(
+        super::PERIODIC_DATE_BIN_HITS.load(Ordering::Relaxed) >= 2,
+        "periodic monotonic date_bin window_sum must use zero-hash periodic lane fast path"
+    );
+
+    // Ragged partial final tick (100_000 % 64 == 32) must still match DataFusion cleanly.
+    let ragged = Batch::table(vec![rec.slice(0, 100_000)], BatchMetadata::default()).unwrap();
+    assert_native_matches_datafusion(sql, &ragged, 4).await;
+}

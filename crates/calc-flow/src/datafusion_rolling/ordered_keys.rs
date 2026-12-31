@@ -1,7 +1,14 @@
 //! Shared validation, periodic key detection, and zero-copy projection helpers
 //! for ordered finite SQL window plans.
 
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ahash::RandomState;
 use datafusion::{
@@ -13,7 +20,7 @@ use datafusion::{
         datatypes::{ArrowNativeType, DataType, SchemaRef},
         record_batch::RecordBatch,
     },
-    common::Result as DataFusionResult,
+    common::{DataFusionError, Result as DataFusionResult},
     logical_expr::{Expr, TableScan},
 };
 use hashbrown::{HashMap, HashSet};
@@ -26,9 +33,21 @@ use crate::{
 
 pub(crate) const MAX_ENTITIES: usize = 4096;
 pub(crate) const TILE_ROWS: usize = 8192;
+pub(crate) const OUTPUT_BATCH_MAX_ROWS: usize = 65_536;
 pub(crate) const MAX_PARALLELISM: usize = 8;
-pub(crate) const CHUNK_ROWS: usize = 64_000;
+pub(crate) const CHUNK_ROWS: usize = 65_536;
 pub(crate) const SUPER_CHUNK_ROWS: usize = 256_000;
+
+/// Preserves explicit small `batch_size` configurations (e.g. unit tests)
+/// while letting default `DataFusion` `8192`-row execution emit whole 65,536-row
+/// batches without artificial 8x chunk fragmentation across Arrow FFI.
+pub(crate) fn effective_emit_size(configured_batch_size: usize) -> usize {
+    if configured_batch_size == TILE_ROWS {
+        OUTPUT_BATCH_MAX_ROWS
+    } else {
+        configured_batch_size.clamp(1, OUTPUT_BATCH_MAX_ROWS)
+    }
+}
 
 // Exactness bound: 2^52 / 2^10 = 2^42. Multiples of 2^-10 whose sum across all
 // terms stays below 2^42 suffer zero IEEE-754 rounding error, making chunked
@@ -162,6 +181,105 @@ pub(crate) fn split_ranges(total: usize, parts: usize) -> Vec<Range<usize>> {
         start += len;
     }
     ranges
+}
+
+pub(crate) fn work_stealing_ranges(
+    total_batches: usize,
+    lanes: usize,
+    window: usize,
+    width: usize,
+) -> Vec<Range<usize>> {
+    if total_batches == 0 {
+        return Vec::new();
+    }
+    let min_batches = (window.saturating_mul(width).saturating_mul(8) / CHUNK_ROWS).max(1);
+    let max_chunks = lanes.saturating_mul(4).min(total_batches).max(1);
+    let min_chunks = lanes.min(total_batches).max(1);
+    let chunks = (total_batches / min_batches).clamp(min_chunks, max_chunks);
+    split_ranges(total_batches, chunks)
+}
+
+type SlotResult = Mutex<Option<DataFusionResult<Vec<RecordBatch>>>>;
+
+fn run_work_stealing_worker<T, F>(
+    chunks: &[T],
+    next: &AtomicUsize,
+    slots: &[SlotResult],
+    stop: &CancellationToken,
+    run_chunk: &F,
+) where
+    T: Sync,
+    F: Fn(&T) -> DataFusionResult<Vec<RecordBatch>> + Sync,
+{
+    while !stop.is_cancelled() {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= chunks.len() {
+            break;
+        }
+        let res = run_chunk(&chunks[idx]);
+        let failed = res.is_err();
+        *slots[idx].lock().expect("work-stealing slot lock") = Some(res);
+        if failed {
+            stop.cancel();
+            break;
+        }
+    }
+}
+
+fn collect_work_stealing_slots(slots: Vec<SlotResult>) -> DataFusionResult<Vec<RecordBatch>> {
+    let mut out = Vec::new();
+    for slot in slots {
+        let Some(res) = slot.into_inner().expect("work-stealing slot lock") else {
+            return Err(DataFusionError::Execution(
+                "ordered window cancelled".into(),
+            ));
+        };
+        out.extend(res?);
+    }
+    Ok(out)
+}
+
+/// Executes independent work chunks across `lanes` threads (`lanes - 1` scoped
+/// helpers plus the caller) with lock-free `AtomicUsize` work-stealing,
+/// avoiding `.buffered(lanes)` head-of-line blocking and static straggler
+/// tails while preserving deterministic chunk order.
+pub(crate) fn run_work_stealing<T, F>(
+    chunks: &[T],
+    lanes: usize,
+    stop: &CancellationToken,
+    run_chunk: F,
+) -> DataFusionResult<Vec<RecordBatch>>
+where
+    T: Sync,
+    F: Fn(&T) -> DataFusionResult<Vec<RecordBatch>> + Sync,
+{
+    let workers = lanes.clamp(1, chunks.len().max(1));
+    if workers <= 1 {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            if stop.is_cancelled() {
+                return Err(DataFusionError::Execution(
+                    "ordered window cancelled".into(),
+                ));
+            }
+            out.extend(run_chunk(chunk)?);
+        }
+        return Ok(out);
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<SlotResult> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers)
+            .map(|_| {
+                scope.spawn(|| run_work_stealing_worker(chunks, &next, &slots, stop, &run_chunk))
+            })
+            .collect();
+        run_work_stealing_worker(chunks, &next, &slots, stop, &run_chunk);
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    collect_work_stealing_slots(slots)
 }
 
 pub(crate) fn build_super_chunks(batches: &[RecordBatch], lanes: usize) -> Vec<Range<usize>> {
@@ -411,12 +529,7 @@ impl<'a> KeyPattern<'a> {
                 let base = raw[0];
                 let data = &arr.value_data()[base.as_usize()..raw[count].as_usize()];
                 let expected_bytes = &bytes[..offsets[count].as_usize()];
-                data == expected_bytes
-                    && all_in_chunk(
-                        raw.iter()
-                            .zip(&offsets[..=count])
-                            .map(|(&actual, &expected)| actual - base == expected),
-                    )
+                data == expected_bytes && offsets_match_relative(raw, &offsets[..=count], base)
             }
             (Self::Signed(prefix), OrderedKeys::Signed(vals)) => {
                 vals[row..row + count] == prefix[..count]
@@ -427,6 +540,32 @@ impl<'a> KeyPattern<'a> {
             _ => false,
         }
     }
+}
+
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless chunk checks enable SIMD vectorization across offsets"
+)]
+fn offsets_match_relative(raw: &[i32], expected: &[i32], base: i32) -> bool {
+    let (r_chunks, r_tail) = raw.as_chunks::<8>();
+    let (e_chunks, e_tail) = expected.as_chunks::<8>();
+    for (rc, ec) in r_chunks.iter().zip(e_chunks) {
+        let ok = (rc[0] - base == ec[0])
+            & (rc[1] - base == ec[1])
+            & (rc[2] - base == ec[2])
+            & (rc[3] - base == ec[3])
+            & (rc[4] - base == ec[4])
+            & (rc[5] - base == ec[5])
+            & (rc[6] - base == ec[6])
+            & (rc[7] - base == ec[7]);
+        if !ok {
+            return false;
+        }
+    }
+    r_tail
+        .iter()
+        .zip(e_tail)
+        .all(|(&actual, &exp)| actual - base == exp)
 }
 
 fn detect_period_iter<K: Copy + Eq + std::hash::Hash>(
@@ -488,12 +627,37 @@ struct PeriodicSpec<'a> {
 }
 
 #[inline]
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless predicate enables SIMD vectorization over float chunks"
+)]
 fn is_exact_value(value: f64, max_abs: f64) -> bool {
-    if value.abs() > max_abs || value.to_bits() == (-0.0_f64).to_bits() {
-        return false;
-    }
     let scaled = value * EXACT_SCALE;
-    scaled.trunc().to_bits() == scaled.to_bits()
+    (value.abs() <= max_abs)
+        & (value.to_bits() != (-0.0_f64).to_bits())
+        & (scaled.trunc().to_bits() == scaled.to_bits())
+}
+
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless 8-wide check enables SIMD vectorization over float chunks"
+)]
+fn slice_all_exact(vals: &[f64], max_abs: f64) -> bool {
+    let (chunks, tail) = vals.as_chunks::<8>();
+    for chunk in chunks {
+        let ok = is_exact_value(chunk[0], max_abs)
+            & is_exact_value(chunk[1], max_abs)
+            & is_exact_value(chunk[2], max_abs)
+            & is_exact_value(chunk[3], max_abs)
+            & is_exact_value(chunk[4], max_abs)
+            & is_exact_value(chunk[5], max_abs)
+            & is_exact_value(chunk[6], max_abs)
+            & is_exact_value(chunk[7], max_abs);
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter().all(|&v| is_exact_value(v, max_abs))
 }
 
 fn chunk_strict_order(times: &[i64], seqs: OrderedSeqs<'_>, start: usize, end: usize) -> bool {
@@ -531,13 +695,32 @@ fn chunk_floats_exact(
     max_abs: f64,
 ) -> bool {
     if let ValueCheck::Float64(vals) = value
-        && !vals[start..end].iter().all(|&v| is_exact_value(v, max_abs))
+        && !slice_all_exact(&vals[start..end], max_abs)
     {
         return false;
     }
     extra
         .iter()
-        .all(|col| col[start..end].iter().all(|&v| is_exact_value(v, max_abs)))
+        .all(|col| slice_all_exact(&col[start..end], max_abs))
+}
+
+fn check_chunk_floats(
+    value: ValueCheck<'_>,
+    extra: &[&[f64]],
+    start: usize,
+    end: usize,
+    max_abs: f64,
+    exact: &mut bool,
+) -> bool {
+    // Passing `is_exact_value` (which requires `|v| <= max_abs`) already proves
+    // finiteness, avoiding a second pass over the float column on exact inputs.
+    if *exact {
+        if chunk_floats_exact(value, extra, start, end, max_abs) {
+            return true;
+        }
+        *exact = false;
+    }
+    chunk_floats_finite(value, extra, start, end)
 }
 
 fn validate_strict_and_finite(
@@ -559,18 +742,16 @@ fn validate_strict_and_finite(
             return None;
         }
         if !chunk_strict_order(arrays.times, arrays.seqs, start, end)
-            || !chunk_floats_finite(arrays.value, &arrays.extra_floats, start, end)
-        {
-            return None;
-        }
-        if exact {
-            exact = chunk_floats_exact(
+            || !check_chunk_floats(
                 arrays.value,
                 &arrays.extra_floats,
                 start,
                 end,
                 max_exact_abs,
-            );
+                &mut exact,
+            )
+        {
+            return None;
         }
     }
     Some(exact)

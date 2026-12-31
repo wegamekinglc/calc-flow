@@ -34,8 +34,9 @@ use super::{
     bounded_preceding_rows, logical_window_function,
     ordered_keys::{
         EntityLayout, OrderedColumns, OutputCol, ParallelExactKind, PreparedInput, TILE_ROWS,
-        build_super_chunks, chunk_lanes, collect_tail_slices, entity_lanes,
-        prepare_ordered_input_ext, project_slice, scan_input, split_ranges, tick_offsets, unalias,
+        chunk_lanes, collect_tail_slices, effective_emit_size, entity_lanes,
+        prepare_ordered_input_ext, project_slice, run_work_stealing, scan_input, split_ranges,
+        tick_offsets, unalias, work_stealing_ranges,
     },
 };
 use crate::Batch;
@@ -43,6 +44,60 @@ use crate::Batch;
 const MAX_UNIQUE_WINDOW: usize = 4096;
 const STACK_UNIQUE_MAX: usize = 64;
 const STRIP: usize = 8;
+const FULL_STATE_BUDGET: usize = 65_536;
+const FALLBACK_SUBCHUNK_BATCHES: usize = 4;
+
+#[derive(Clone, Copy)]
+enum ValueBits<'a> {
+    Float64(&'a [f64]),
+    Int64(&'a [i64]),
+    UInt64(&'a [u64]),
+}
+
+impl<'a> ValueBits<'a> {
+    fn from_batch(batch: &'a RecordBatch, col_idx: usize) -> Self {
+        let col = batch.column(col_idx);
+        match col.data_type() {
+            DataType::Float64 => Self::Float64(
+                col.as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("validated Float64Array")
+                    .values(),
+            ),
+            DataType::Int64 => Self::Int64(
+                col.as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("validated Int64Array")
+                    .values(),
+            ),
+            DataType::UInt64 => Self::UInt64(
+                col.as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .expect("validated UInt64Array")
+                    .values(),
+            ),
+            _ => unreachable!("validated unique value type"),
+        }
+    }
+
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::Float64(s) => s.len(),
+            Self::Int64(s) => s.len(),
+            Self::UInt64(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn get(self, idx: usize) -> u64 {
+        match self {
+            Self::Float64(s) => s[idx].to_bits(),
+            Self::Int64(s) => s[idx].cast_unsigned(),
+            Self::UInt64(s) => s[idx],
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct UniqueSpec {
@@ -526,8 +581,26 @@ fn finish_count_array(counts: Vec<i64>, cast_f64: bool) -> ArrayRef {
     }
 }
 
+fn prime_unique_strip(
+    plan: &PeriodicUniquePlan,
+    tail: &[(usize, Range<usize>)],
+    j0: usize,
+    trackers: &mut [UniqueTracker],
+) {
+    let sw = trackers.len();
+    for (b_idx, tick_range) in tail {
+        let bits = ValueBits::from_batch(&plan.batches[*b_idx], plan.value_col);
+        for local in tick_range.clone() {
+            let off = local * plan.width + j0;
+            for (k, tr) in trackers[..sw].iter_mut().enumerate() {
+                let _ = tr.push(bits.get(off + k), plan.window);
+            }
+        }
+    }
+}
+
 fn eval_unique_batch_strip(
-    bits: &[u64],
+    bits: ValueBits<'_>,
     out: &mut [i64],
     width: usize,
     j0: usize,
@@ -538,29 +611,51 @@ fn eval_unique_batch_strip(
     let full_ticks = bits.len() / width;
     for local in 0..full_ticks {
         let off = local * width + j0;
-        for ((tr, &b), slot) in trackers
-            .iter_mut()
-            .zip(&bits[off..off + sw])
-            .zip(&mut out[off..off + sw])
-        {
-            *slot = tr.push(b, window);
+        for (k, (tr, slot)) in trackers.iter_mut().zip(&mut out[off..off + sw]).enumerate() {
+            *slot = tr.push(bits.get(off + k), window);
         }
     }
     let rem = bits.len() % width;
     let take = rem.saturating_sub(j0).min(sw);
     if take > 0 {
         let off = full_ticks * width + j0;
-        for ((tr, &b), slot) in trackers[..take]
+        for (k, (tr, slot)) in trackers[..take]
             .iter_mut()
-            .zip(&bits[off..off + take])
             .zip(&mut out[off..off + take])
+            .enumerate()
         {
-            *slot = tr.push(b, window);
+            *slot = tr.push(bits.get(off + k), window);
         }
     }
 }
 
-fn eval_periodic_unique_chunk(
+fn emit_single_unique_batch(
+    plan: &PeriodicUniquePlan,
+    b_idx: usize,
+    vals: Vec<i64>,
+    size: usize,
+    schema: &SchemaRef,
+    emitted: &mut Vec<RecordBatch>,
+) -> DataFusionResult<()> {
+    let batch = &plan.batches[b_idx];
+    let rows = batch.num_rows();
+    let arr = finish_count_array(vals, plan.cast_f64);
+    for start in (0..rows).step_by(size) {
+        let len = size.min(rows - start);
+        let computed = arr.slice(start, len);
+        emitted.push(project_slice(
+            batch,
+            &plan.output_cols,
+            &computed,
+            start,
+            len,
+            schema,
+        )?);
+    }
+    Ok(())
+}
+
+fn eval_periodic_unique_batchwise(
     plan: &PeriodicUniquePlan,
     range: Range<usize>,
     base_tick: usize,
@@ -570,14 +665,45 @@ fn eval_periodic_unique_chunk(
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let need = (plan.window - 1).min(base_tick);
     let tail = collect_tail_slices(&plan.batches, range.start, plan.width, need);
-    let tail_bits: Vec<(Vec<u64>, Range<usize>)> = tail
-        .into_iter()
-        .map(|(b_idx, r)| (extract_bits_vec(&plan.batches[b_idx], plan.value_col), r))
+    let mut trackers: Vec<UniqueTracker> = (0..plan.width)
+        .map(|_| UniqueTracker::new(plan.window))
         .collect();
-    let batch_bits: Vec<Vec<u64>> = range
-        .clone()
-        .map(|i| extract_bits_vec(&plan.batches[i], plan.value_col))
-        .collect();
+    prime_unique_strip(plan, &tail, 0, &mut trackers);
+    let mut emitted = Vec::with_capacity(range.len());
+    for b_idx in range {
+        if stop.is_cancelled() {
+            return Err(DataFusionError::Execution(
+                "ordered unique cancelled".into(),
+            ));
+        }
+        let bits = ValueBits::from_batch(&plan.batches[b_idx], plan.value_col);
+        let mut out = vec![0_i64; bits.len()];
+        for j0 in (0..plan.width).step_by(STRIP) {
+            let sw = STRIP.min(plan.width - j0);
+            eval_unique_batch_strip(
+                bits,
+                &mut out,
+                plan.width,
+                j0,
+                plan.window,
+                &mut trackers[j0..j0 + sw],
+            );
+        }
+        emit_single_unique_batch(plan, b_idx, out, size, schema, &mut emitted)?;
+    }
+    Ok(emitted)
+}
+
+fn eval_periodic_unique_subchunk(
+    plan: &PeriodicUniquePlan,
+    range: Range<usize>,
+    base_tick: usize,
+    size: usize,
+    schema: &SchemaRef,
+    stop: &CancellationToken,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let need = (plan.window - 1).min(base_tick);
+    let tail = collect_tail_slices(&plan.batches, range.start, plan.width, need);
     let mut outs: Vec<Vec<i64>> = range
         .clone()
         .map(|i| vec![0_i64; plan.batches[i].num_rows()])
@@ -595,15 +721,9 @@ fn eval_periodic_unique_chunk(
         for tr in &mut trackers[..sw] {
             tr.reset();
         }
-        for (bits, tick_range) in &tail_bits {
-            for local in tick_range.clone() {
-                let off = local * plan.width + j0;
-                for (tr, &b) in trackers[..sw].iter_mut().zip(&bits[off..off + sw]) {
-                    let _ = tr.push(b, plan.window);
-                }
-            }
-        }
-        for (local_idx, bits) in batch_bits.iter().enumerate() {
+        prime_unique_strip(plan, &tail, j0, &mut trackers[..sw]);
+        for (local_idx, b_idx) in range.clone().enumerate() {
+            let bits = ValueBits::from_batch(&plan.batches[b_idx], plan.value_col);
             eval_unique_batch_strip(
                 bits,
                 &mut outs[local_idx],
@@ -614,33 +734,41 @@ fn eval_periodic_unique_chunk(
             );
         }
     }
-    emit_unique_batches(plan, range, outs, size, schema)
+    let mut emitted = Vec::with_capacity(range.len());
+    for (b_idx, vals) in range.zip(outs) {
+        emit_single_unique_batch(plan, b_idx, vals, size, schema, &mut emitted)?;
+    }
+    Ok(emitted)
 }
 
-fn emit_unique_batches(
+fn eval_periodic_unique_chunk(
     plan: &PeriodicUniquePlan,
     range: Range<usize>,
-    outs: Vec<Vec<i64>>,
+    base_tick: usize,
     size: usize,
     schema: &SchemaRef,
+    stop: &CancellationToken,
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    let mut emitted = Vec::new();
-    for (b_idx, vals) in range.zip(outs) {
-        let batch = &plan.batches[b_idx];
-        let rows = batch.num_rows();
-        let arr = finish_count_array(vals, plan.cast_f64);
-        for start in (0..rows).step_by(size) {
-            let len = size.min(rows - start);
-            let computed = arr.slice(start, len);
-            emitted.push(project_slice(
-                batch,
-                &plan.output_cols,
-                &computed,
-                start,
-                len,
-                schema,
-            )?);
+    if plan.width.saturating_mul(plan.window) <= FULL_STATE_BUDGET {
+        return eval_periodic_unique_batchwise(plan, range, base_tick, size, schema, stop);
+    }
+    let mut emitted = Vec::with_capacity(range.len());
+    let mut cur_tick = base_tick;
+    let mut pos = range.start;
+    while pos < range.end {
+        let end = (pos + FALLBACK_SUBCHUNK_BATCHES).min(range.end);
+        emitted.extend(eval_periodic_unique_subchunk(
+            plan,
+            pos..end,
+            cur_tick,
+            size,
+            schema,
+            stop,
+        )?);
+        for b_idx in pos..end {
+            cur_tick += plan.batches[b_idx].num_rows() / plan.width;
         }
+        pos = end;
     }
     Ok(emitted)
 }
@@ -652,46 +780,47 @@ impl PeriodicUniquePlan {
         size: usize,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let size = size.clamp(1, TILE_ROWS);
+        let size = effective_emit_size(size);
         if !self.offload || self.lanes <= 1 {
             return self.execute_single(schema, size, metrics);
         }
         let offsets = tick_offsets(&self.batches, self.width);
-        let chunks: Vec<(Range<usize>, usize)> = build_super_chunks(&self.batches, self.lanes)
-            .into_iter()
-            .map(|r| (r.clone(), offsets[r.start]))
-            .collect();
+        let chunks: Vec<(Range<usize>, usize)> =
+            work_stealing_ranges(self.batches.len(), self.lanes, self.window, self.width)
+                .into_iter()
+                .map(|r| (r.clone(), offsets[r.start]))
+                .collect();
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
-        let metrics = Arc::new(metrics);
         let lanes = self.lanes;
-        let s = stream::iter(chunks)
-            .map(move |(range, base_tick)| {
-                let plan = Arc::clone(&plan);
-                let output = Arc::clone(&output);
-                let metrics = Arc::clone(&metrics);
-                async move {
-                    let stop = CancellationToken::new();
-                    let _guard = stop.clone().drop_guard();
-                    SpawnedTask::spawn_blocking(move || {
-                        let timer = metrics.elapsed_compute().timer();
-                        let res = eval_periodic_unique_chunk(
-                            &plan, range, base_tick, size, &output, &stop,
-                        )?;
-                        let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
-                        metrics.record_output(rows);
-                        timer.done();
-                        Ok::<_, DataFusionError>(res)
-                    })
-                    .await
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                }
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let fut = async move {
+            let _guard = stop.drop_guard();
+            SpawnedTask::spawn_blocking(move || {
+                run_work_stealing(&chunks, lanes, &worker_stop, |&(ref range, base_tick)| {
+                    let timer = metrics.elapsed_compute().timer();
+                    let res = eval_periodic_unique_chunk(
+                        &plan,
+                        range.clone(),
+                        base_tick,
+                        size,
+                        &output,
+                        &worker_stop,
+                    )?;
+                    let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+                    metrics.record_output(rows);
+                    timer.done();
+                    Ok(res)
+                })
             })
-            .buffered(lanes)
-            .flat_map(|res| match res {
-                Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-                Err(err) => stream::iter(vec![Err(err)]),
-            });
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?
+        };
+        let s = stream::once(fut).flat_map(|res| match res {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+            Err(err) => stream::iter(vec![Err(err)]),
+        });
         Box::pin(RecordBatchStreamAdapter::new(schema, s))
     }
 

@@ -28,14 +28,17 @@ use super::{
     bounded_preceding_rows,
     ordered_keys::{
         EntityLayout, OrderedColumns, OutputCol, ParallelExactKind, PreparedInput, TILE_ROWS,
-        build_super_chunks, chunk_lanes, collect_tail_slices, entity_lanes, prepare_ordered_input,
-        project_slice, scan_input, split_ranges, tick_offsets, unalias,
+        chunk_lanes, collect_tail_slices, effective_emit_size, entity_lanes, prepare_ordered_input,
+        project_slice, run_work_stealing, scan_input, split_ranges, tick_offsets, unalias,
+        work_stealing_ranges,
     },
 };
 use crate::{Batch, operator::rolling::MonoDeque};
 
 const MAX_ARG_WINDOW: usize = 4096;
 const STRIP: usize = 8;
+const FULL_STATE_BUDGET: usize = 65_536;
+const FALLBACK_SUBCHUNK_BATCHES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ArgExtremaSpec {
@@ -320,7 +323,68 @@ fn eval_arg_batch_strip(
     base_tick + full_ticks
 }
 
-fn eval_periodic_arg_chunk(
+fn emit_single_arg_batch(
+    plan: &PeriodicArgPlan,
+    b_idx: usize,
+    vals: Vec<f64>,
+    size: usize,
+    schema: &SchemaRef,
+    emitted: &mut Vec<RecordBatch>,
+) -> DataFusionResult<()> {
+    let batch = &plan.batches[b_idx];
+    let rows = batch.num_rows();
+    let arr = Float64Array::new(vals.into(), None);
+    for start in (0..rows).step_by(size) {
+        let len = size.min(rows - start);
+        let computed: ArrayRef = Arc::new(arr.slice(start, len));
+        emitted.push(project_slice(
+            batch,
+            &plan.output_cols,
+            &computed,
+            start,
+            len,
+            schema,
+        )?);
+    }
+    Ok(())
+}
+
+fn eval_periodic_arg_batchwise(
+    plan: &PeriodicArgPlan,
+    range: Range<usize>,
+    base_tick: usize,
+    size: usize,
+    schema: &SchemaRef,
+    stop: &CancellationToken,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let need = (plan.window - 1).min(base_tick);
+    let tail = collect_tail_slices(&plan.batches, range.start, plan.width, need);
+    let mut deques: Vec<MonoDeque> = (0..plan.width)
+        .map(|_| MonoDeque::new(plan.window))
+        .collect();
+    prime_arg_strip(plan, &tail, base_tick - need, 0, &mut deques);
+    let mut emitted = Vec::with_capacity(range.len());
+    let mut cur_tick = base_tick;
+    for b_idx in range {
+        if stop.is_cancelled() {
+            return Err(DataFusionError::Execution(
+                "ordered argmax cancelled".into(),
+            ));
+        }
+        let vals = batch_values(&plan.batches[b_idx], plan.value_col);
+        let mut out = vec![0.0_f64; vals.len()];
+        for j0 in (0..plan.width).step_by(STRIP) {
+            let sw = STRIP.min(plan.width - j0);
+            let _ =
+                eval_arg_batch_strip(vals, &mut out, plan, j0, cur_tick, &mut deques[j0..j0 + sw]);
+        }
+        cur_tick += vals.len() / plan.width;
+        emit_single_arg_batch(plan, b_idx, out, size, schema, &mut emitted)?;
+    }
+    Ok(emitted)
+}
+
+fn eval_periodic_arg_subchunk(
     plan: &PeriodicArgPlan,
     range: Range<usize>,
     base_tick: usize,
@@ -359,33 +423,41 @@ fn eval_periodic_arg_chunk(
             );
         }
     }
-    emit_arg_batches(plan, range, outs, size, schema)
+    let mut emitted = Vec::with_capacity(range.len());
+    for (b_idx, vals) in range.zip(outs) {
+        emit_single_arg_batch(plan, b_idx, vals, size, schema, &mut emitted)?;
+    }
+    Ok(emitted)
 }
 
-fn emit_arg_batches(
+fn eval_periodic_arg_chunk(
     plan: &PeriodicArgPlan,
     range: Range<usize>,
-    outs: Vec<Vec<f64>>,
+    base_tick: usize,
     size: usize,
     schema: &SchemaRef,
+    stop: &CancellationToken,
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    let mut emitted = Vec::new();
-    for (b_idx, vals) in range.zip(outs) {
-        let batch = &plan.batches[b_idx];
-        let rows = batch.num_rows();
-        let arr = Float64Array::new(vals.into(), None);
-        for start in (0..rows).step_by(size) {
-            let len = size.min(rows - start);
-            let computed: ArrayRef = Arc::new(arr.slice(start, len));
-            emitted.push(project_slice(
-                batch,
-                &plan.output_cols,
-                &computed,
-                start,
-                len,
-                schema,
-            )?);
+    if plan.width.saturating_mul(plan.window) <= FULL_STATE_BUDGET {
+        return eval_periodic_arg_batchwise(plan, range, base_tick, size, schema, stop);
+    }
+    let mut emitted = Vec::with_capacity(range.len());
+    let mut cur_tick = base_tick;
+    let mut pos = range.start;
+    while pos < range.end {
+        let end = (pos + FALLBACK_SUBCHUNK_BATCHES).min(range.end);
+        emitted.extend(eval_periodic_arg_subchunk(
+            plan,
+            pos..end,
+            cur_tick,
+            size,
+            schema,
+            stop,
+        )?);
+        for b_idx in pos..end {
+            cur_tick += plan.batches[b_idx].num_rows() / plan.width;
         }
+        pos = end;
     }
     Ok(emitted)
 }
@@ -397,45 +469,47 @@ impl PeriodicArgPlan {
         size: usize,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let size = size.clamp(1, TILE_ROWS);
+        let size = effective_emit_size(size);
         if !self.offload || self.lanes <= 1 {
             return self.execute_single(schema, size, metrics);
         }
         let offsets = tick_offsets(&self.batches, self.width);
-        let chunks: Vec<(Range<usize>, usize)> = build_super_chunks(&self.batches, self.lanes)
-            .into_iter()
-            .map(|r| (r.clone(), offsets[r.start]))
-            .collect();
+        let chunks: Vec<(Range<usize>, usize)> =
+            work_stealing_ranges(self.batches.len(), self.lanes, self.window, self.width)
+                .into_iter()
+                .map(|r| (r.clone(), offsets[r.start]))
+                .collect();
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
-        let metrics = Arc::new(metrics);
         let lanes = self.lanes;
-        let s = stream::iter(chunks)
-            .map(move |(range, base_tick)| {
-                let plan = Arc::clone(&plan);
-                let output = Arc::clone(&output);
-                let metrics = Arc::clone(&metrics);
-                async move {
-                    let stop = CancellationToken::new();
-                    let _guard = stop.clone().drop_guard();
-                    SpawnedTask::spawn_blocking(move || {
-                        let timer = metrics.elapsed_compute().timer();
-                        let res =
-                            eval_periodic_arg_chunk(&plan, range, base_tick, size, &output, &stop)?;
-                        let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
-                        metrics.record_output(rows);
-                        timer.done();
-                        Ok::<_, DataFusionError>(res)
-                    })
-                    .await
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                }
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let fut = async move {
+            let _guard = stop.drop_guard();
+            SpawnedTask::spawn_blocking(move || {
+                run_work_stealing(&chunks, lanes, &worker_stop, |&(ref range, base_tick)| {
+                    let timer = metrics.elapsed_compute().timer();
+                    let res = eval_periodic_arg_chunk(
+                        &plan,
+                        range.clone(),
+                        base_tick,
+                        size,
+                        &output,
+                        &worker_stop,
+                    )?;
+                    let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+                    metrics.record_output(rows);
+                    timer.done();
+                    Ok(res)
+                })
             })
-            .buffered(lanes)
-            .flat_map(|res| match res {
-                Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-                Err(err) => stream::iter(vec![Err(err)]),
-            });
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?
+        };
+        let s = stream::once(fut).flat_map(|res| match res {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+            Err(err) => stream::iter(vec![Err(err)]),
+        });
         Box::pin(RecordBatchStreamAdapter::new(schema, s))
     }
 

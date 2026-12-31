@@ -19,13 +19,12 @@ use datafusion::{
 };
 use futures::{StreamExt, stream};
 use smallvec::SmallVec;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ordered_keys::{
-        MultiOutputCol, TILE_ROWS, build_super_chunks, project_multi_slice, split_ranges,
-        tick_offsets,
+        MultiOutputCol, effective_emit_size, project_multi_slice, run_work_stealing, split_ranges,
+        tick_offsets, work_stealing_ranges,
     },
     ordered_periodic_ops::{OpLaneState, PeriodicExecMode, PeriodicWindowOp, batch_values},
 };
@@ -149,8 +148,9 @@ fn run_parallel_chunk(
             plan.batch_prefix_sums.as_deref(),
         );
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(range.len());
     let mut cur_tick = base_tick;
+    let mut total_rows = 0_usize;
     for b_idx in range {
         if stop.is_cancelled() {
             return Err(DataFusionError::Execution(
@@ -158,48 +158,17 @@ fn run_parallel_chunk(
             ));
         }
         let batch = &plan.batches[b_idx];
+        let rows = batch.num_rows();
         let op_vals = eval_batch_all_ops(plan, &mut states, batch);
         out.extend(emit_batch_slices(
             plan, batch, op_vals, cur_tick, size, schema,
         )?);
-        cur_tick += batch.num_rows() / plan.width;
+        cur_tick += rows / plan.width;
+        total_rows += rows;
     }
-    let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
-    metrics.record_output(rows);
+    metrics.record_output(total_rows);
     timer.done();
     Ok(out)
-}
-
-fn run_serial_producer(
-    plan: &PeriodicPlan,
-    schema: &SchemaRef,
-    size: usize,
-    metrics: &BaselineMetrics,
-    tx: &mpsc::Sender<DataFusionResult<RecordBatch>>,
-    stop: &CancellationToken,
-) {
-    let timer = metrics.elapsed_compute().timer();
-    let mut states = make_op_states(plan, 0..plan.width);
-    let mut base_tick = 0_usize;
-    for batch in plan.batches.iter() {
-        if stop.is_cancelled() {
-            break;
-        }
-        let op_vals = eval_batch_all_ops(plan, &mut states, batch);
-        match emit_batch_slices(plan, batch, op_vals, base_tick, size, schema) {
-            Ok(emitted) => {
-                if !send_batches(emitted, tx, metrics, stop) {
-                    break;
-                }
-            }
-            Err(error) => {
-                let _ = tx.blocking_send(Err(error));
-                break;
-            }
-        }
-        base_tick += batch.num_rows() / plan.width;
-    }
-    timer.done();
 }
 
 /// Evaluates one super-chunk of batches for one entity lane sequentially.
@@ -369,25 +338,6 @@ fn run_lanes_super_chunk(
     })
 }
 
-fn send_batches(
-    batches: Vec<RecordBatch>,
-    sender: &mpsc::Sender<DataFusionResult<RecordBatch>>,
-    metrics: &BaselineMetrics,
-    stop: &CancellationToken,
-) -> bool {
-    for batch in batches {
-        if stop.is_cancelled() {
-            return false;
-        }
-        let rows = batch.num_rows();
-        if sender.blocking_send(Ok(batch)).is_err() {
-            return false;
-        }
-        metrics.record_output(rows);
-    }
-    true
-}
-
 impl PeriodicPlan {
     pub(crate) fn execute(
         self: &Arc<Self>,
@@ -395,7 +345,7 @@ impl PeriodicPlan {
         size: usize,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let size = size.clamp(1, TILE_ROWS);
+        let size = effective_emit_size(size);
         if !self.offload {
             return self.execute_inline(schema, size, metrics);
         }
@@ -406,8 +356,35 @@ impl PeriodicPlan {
             PeriodicExecMode::EntityLanes if self.lanes >= 2 => {
                 self.execute_entity_lanes(schema, size, metrics)
             }
-            _ => self.execute_offload(schema, size, metrics),
+            _ => self.execute_single(schema, size, metrics),
         }
+    }
+
+    fn execute_single(
+        self: &Arc<Self>,
+        schema: SchemaRef,
+        size: usize,
+        metrics: BaselineMetrics,
+    ) -> SendableRecordBatchStream {
+        let plan = Arc::clone(self);
+        let output = Arc::clone(&schema);
+        let fut = async move {
+            let stop = CancellationToken::new();
+            run_parallel_chunk(
+                &plan,
+                0..plan.batches.len(),
+                0,
+                size,
+                &output,
+                &metrics,
+                &stop,
+            )
+        };
+        let s = stream::once(fut).flat_map(|res| match res {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+            Err(err) => stream::iter(vec![Err(err)]),
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, s))
     }
 
     fn execute_entity_lanes(
@@ -446,58 +423,47 @@ impl PeriodicPlan {
         size: usize,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
+        let max_window = self
+            .ops
+            .iter()
+            .map(|wop| wop.op.max_window())
+            .max()
+            .unwrap_or(0);
         let offsets = tick_offsets(&self.batches, self.width);
-        let chunks: Vec<(Range<usize>, usize)> = build_super_chunks(&self.batches, self.lanes)
-            .into_iter()
-            .map(|range| {
-                let base = offsets[range.start];
-                (range, base)
-            })
-            .collect();
+        let chunks: Vec<(Range<usize>, usize)> =
+            work_stealing_ranges(self.batches.len(), self.lanes, max_window, self.width)
+                .into_iter()
+                .map(|range| {
+                    let base = offsets[range.start];
+                    (range, base)
+                })
+                .collect();
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
-        let metrics = Arc::new(metrics);
         let lanes = self.lanes;
-        let stream = stream::iter(chunks)
-            .map(move |(range, base_tick)| {
-                let plan = Arc::clone(&plan);
-                let output = Arc::clone(&output);
-                let metrics = Arc::clone(&metrics);
-                async move {
-                    let stop = CancellationToken::new();
-                    let _guard = stop.clone().drop_guard();
-                    SpawnedTask::spawn_blocking(move || {
-                        run_parallel_chunk(&plan, range, base_tick, size, &output, &metrics, &stop)
-                    })
-                    .await
-                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
-                }
-            })
-            .buffered(lanes)
-            .flat_map(|result| match result {
-                Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-                Err(error) => stream::iter(vec![Err(error)]),
-            });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
-    }
-
-    fn execute_offload(
-        self: &Arc<Self>,
-        schema: SchemaRef,
-        size: usize,
-        metrics: BaselineMetrics,
-    ) -> SendableRecordBatchStream {
-        let (tx, rx) = mpsc::channel(32);
-        let plan = Arc::clone(self);
-        let output = Arc::clone(&schema);
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
-        let handle = SpawnedTask::spawn_blocking(move || {
-            run_serial_producer(&plan, &output, size, &metrics, &tx, &worker_stop);
-        });
-        let guard = Arc::new(stop.drop_guard());
-        let stream = stream::unfold((rx, guard, handle), |(mut rx, guard, handle)| async move {
-            rx.recv().await.map(|item| (item, (rx, guard, handle)))
+        let fut = async move {
+            let _guard = stop.drop_guard();
+            SpawnedTask::spawn_blocking(move || {
+                run_work_stealing(&chunks, lanes, &worker_stop, |&(ref range, base_tick)| {
+                    run_parallel_chunk(
+                        &plan,
+                        range.clone(),
+                        base_tick,
+                        size,
+                        &output,
+                        &metrics,
+                        &worker_stop,
+                    )
+                })
+            })
+            .await
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+        };
+        let stream = stream::once(fut).flat_map(|result| match result {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+            Err(error) => stream::iter(vec![Err(error)]),
         });
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }

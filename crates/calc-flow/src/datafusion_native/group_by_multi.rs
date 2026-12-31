@@ -11,14 +11,14 @@ use datafusion::{
             TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
             TimestampSecondArray, UInt64Array,
         },
-        buffer::ScalarBuffer,
+        buffer::{Buffer, OffsetBuffer, ScalarBuffer},
         datatypes::{ArrowNativeType, DataType, Schema, TimeUnit},
         record_batch::RecordBatch,
     },
     common::ScalarValue,
     logical_expr::{Aggregate, Expr, LogicalPlan, TableScan},
 };
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -36,6 +36,10 @@ use super::{
 const MAX_WIDE_GROUPS: usize = 1_048_576;
 const MAX_MONOTONIC_ENTITIES: usize = 65_535;
 const MONOTONIC_MIN_PARALLEL_ROWS: usize = 32_768;
+
+#[cfg(test)]
+pub(super) static PERIODIC_DATE_BIN_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Debug)]
 pub(super) enum KeyExpr {
@@ -682,29 +686,87 @@ fn check_monotonic_batch(
     Some((ts[0], *ts.last()?))
 }
 
-fn verify_monotonic_range(
-    batches: &[RecordBatch],
-    cfg: &MonotonicDateBin<'_>,
-) -> Option<(i64, i64)> {
+enum SliceMonotonic {
+    Empty,
+    Range(i64, i64),
+    Invalid,
+}
+
+fn check_monotonic_slice(batches: &[RecordBatch], cfg: &MonotonicDateBin<'_>) -> SliceMonotonic {
     let mut first_ts = None;
     let mut prev_last = i64::MIN;
     for b in batches {
         if b.num_rows() == 0 {
             continue;
         }
-        let (first, last) = check_monotonic_batch(b, cfg, prev_last)?;
+        let Some((first, last)) = check_monotonic_batch(b, cfg, prev_last) else {
+            return SliceMonotonic::Invalid;
+        };
+        first_ts.get_or_insert(first);
+        prev_last = last;
+    }
+    first_ts.map_or(SliceMonotonic::Empty, |first| {
+        SliceMonotonic::Range(first, prev_last)
+    })
+}
+
+fn merge_monotonic_parts(parts: Vec<SliceMonotonic>) -> Option<(i64, i64)> {
+    let mut first_ts = None;
+    let mut prev_last = i64::MIN;
+    for part in parts {
+        let SliceMonotonic::Range(first, last) = part else {
+            if matches!(part, SliceMonotonic::Invalid) {
+                return None;
+            }
+            continue;
+        };
+        if first < prev_last {
+            return None;
+        }
         first_ts.get_or_insert(first);
         prev_last = last;
     }
     Some((first_ts?, prev_last))
 }
 
+const MONOTONIC_PAR_MIN_ROWS: usize = 256_000;
+
+fn verify_monotonic_range(
+    batches: &[RecordBatch],
+    cfg: &MonotonicDateBin<'_>,
+    lanes: usize,
+) -> Option<(i64, i64)> {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if lanes <= 1 || batches.len() < 2 || total_rows < MONOTONIC_PAR_MIN_ROWS {
+        return match check_monotonic_slice(batches, cfg) {
+            SliceMonotonic::Range(first, last) => Some((first, last)),
+            SliceMonotonic::Empty | SliceMonotonic::Invalid => None,
+        };
+    }
+    let ranges = crate::datafusion_rolling::ordered_keys::split_ranges(batches.len(), lanes);
+    let parts = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|r| {
+                let slice = &batches[r];
+                scope.spawn(move || check_monotonic_slice(slice, cfg))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok())
+            .collect::<Option<Vec<_>>>()
+    })?;
+    merge_monotonic_parts(parts)
+}
+
 fn detect_monotonic_utf8_date_bin<'a>(
     spec: &'a MultiGroupBySpec,
     batches: &[RecordBatch],
+    lanes: usize,
 ) -> Option<MonotonicDateBin<'a>> {
     let cfg = extract_monotonic_utf8_date_bin(spec)?;
-    let (first_ts, last_ts) = verify_monotonic_range(batches, &cfg)?;
+    let (first_ts, last_ts) = verify_monotonic_range(batches, &cfg, lanes)?;
     date_bin_value(first_ts, cfg.stride, cfg.origin)?;
     date_bin_value(last_ts, cfg.stride, cfg.origin)?.checked_add(cfg.stride)?;
     Some(cfg)
@@ -1463,14 +1525,285 @@ fn run_monotonic_lane_general(
     Some(state.finish(cfg, &spec.outputs))
 }
 
+const PERIODIC_MAX_ENTITIES: usize = 4096;
+
+struct Utf8PeriodTemplate {
+    width: usize,
+    bytes: Box<[u8]>,
+    offsets: Box<[i32]>,
+}
+
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless chunk checks enable SIMD vectorization across offsets"
+)]
+fn relative_offsets_match(raw: &[i32], expected: &[i32], base: i32) -> bool {
+    let (r_chunks, r_tail) = raw.as_chunks::<8>();
+    let (e_chunks, e_tail) = expected.as_chunks::<8>();
+    for (rc, ec) in r_chunks.iter().zip(e_chunks) {
+        let ok = (rc[0] - base == ec[0])
+            & (rc[1] - base == ec[1])
+            & (rc[2] - base == ec[2])
+            & (rc[3] - base == ec[3])
+            & (rc[4] - base == ec[4])
+            & (rc[5] - base == ec[5])
+            & (rc[6] - base == ec[6])
+            & (rc[7] - base == ec[7]);
+        if !ok {
+            return false;
+        }
+    }
+    r_tail
+        .iter()
+        .zip(e_tail)
+        .all(|(&actual, &exp)| actual - base == exp)
+}
+
+impl Utf8PeriodTemplate {
+    fn detect(batches: &[RecordBatch], col: usize) -> Option<Self> {
+        let first_batch = batches.iter().find(|b| b.num_rows() > 0)?;
+        let arr = first_batch
+            .column(col)
+            .as_any()
+            .downcast_ref::<StringArray>()?;
+        if arr.null_count() != 0 || arr.is_empty() {
+            return None;
+        }
+        let width = detect_utf8_period_width(arr)?;
+        let raw = &arr.value_offsets()[..=width];
+        let base = raw[0];
+        let end = raw[width];
+        let bytes: Box<[u8]> = arr.value_data()[base.as_usize()..end.as_usize()].into();
+        let offsets: Box<[i32]> = raw.iter().map(|&o| o - base).collect();
+        Some(Self {
+            width,
+            bytes,
+            offsets,
+        })
+    }
+
+    #[inline]
+    fn matches(&self, arr: &StringArray, row: usize) -> bool {
+        let raw = &arr.value_offsets()[row..=row + self.width];
+        let base = raw[0];
+        let end = raw[self.width];
+        let len = end - base;
+        if len.as_usize() != self.bytes.len() {
+            return false;
+        }
+        let data = &arr.value_data()[base.as_usize()..end.as_usize()];
+        data == self.bytes.as_ref() && relative_offsets_match(raw, &self.offsets, base)
+    }
+
+    fn build_repeated(&self, bins: usize) -> Option<ArrayRef> {
+        let total_rows = bins.checked_mul(self.width)?;
+        let total_bytes = bins.checked_mul(self.bytes.len())?;
+        let _ = i32::try_from(total_bytes).ok()?;
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut offsets = Vec::with_capacity(total_rows + 1);
+        offsets.push(0_i32);
+        let stride_bytes = i32::try_from(self.bytes.len()).ok()?;
+        let mut base = 0_i32;
+        for _ in 0..bins {
+            data.extend_from_slice(&self.bytes);
+            offsets.extend(self.offsets[1..].iter().map(|&o| base + o));
+            base += stride_bytes;
+        }
+        Some(Arc::new(StringArray::new(
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Buffer::from_vec(data),
+            None,
+        )))
+    }
+}
+
+fn detect_utf8_period_width(arr: &StringArray) -> Option<usize> {
+    let limit = arr.len().min(PERIODIC_MAX_ENTITIES);
+    let first = arr.value(0);
+    let mut seen: HashSet<&str, RandomState> = HashSet::with_hasher(RandomState::new());
+    seen.insert(first);
+    for idx in 1..limit {
+        let key = arr.value(idx);
+        if !seen.insert(key) {
+            return (key == first).then_some(idx);
+        }
+    }
+    (arr.len() <= PERIODIC_MAX_ENTITIES).then_some(arr.len())
+}
+
+struct PeriodicSingleSumState {
+    sums: Vec<f64>,
+    out_bins: Vec<i64>,
+    out_vals: Vec<f64>,
+    bin_count: usize,
+    cur_bin: i64,
+    next_bin: i64,
+    has_bin: bool,
+}
+
+impl PeriodicSingleSumState {
+    fn new(width: usize) -> Self {
+        let init_cap = width.saturating_mul(64);
+        Self {
+            sums: vec![0.0; width],
+            out_bins: Vec::with_capacity(init_cap),
+            out_vals: Vec::with_capacity(init_cap),
+            bin_count: 0,
+            cur_bin: i64::MIN,
+            next_bin: i64::MIN,
+            has_bin: false,
+        }
+    }
+
+    #[inline]
+    fn flush_bin(&mut self) {
+        let width = self.sums.len();
+        self.out_vals.extend_from_slice(&self.sums);
+        self.sums.fill(0.0);
+        self.out_bins
+            .resize(self.out_bins.len() + width, self.cur_bin);
+        self.bin_count += 1;
+    }
+
+    #[inline]
+    fn step_tick(
+        &mut self,
+        t_first: i64,
+        t_last: i64,
+        tick_vals: &[f64],
+        cfg: &MonotonicDateBin<'_>,
+    ) -> Option<()> {
+        if !self.has_bin || t_first >= self.next_bin {
+            if self.has_bin {
+                self.flush_bin();
+            }
+            self.cur_bin = date_bin_value(t_first, cfg.stride, cfg.origin)?;
+            self.next_bin = self.cur_bin.checked_add(cfg.stride)?;
+            self.has_bin = true;
+        }
+        if t_last >= self.next_bin {
+            return None;
+        }
+        for (dst, &v) in self.sums.iter_mut().zip(tick_vals) {
+            *dst += v;
+        }
+        Some(())
+    }
+
+    fn process_slice(
+        &mut self,
+        batch: &RecordBatch,
+        range: Range<usize>,
+        cfg: &MonotonicDateBin<'_>,
+        val_col: usize,
+        template: &Utf8PeriodTemplate,
+    ) -> Option<()> {
+        let width = template.width;
+        if !range.len().is_multiple_of(width) {
+            return None;
+        }
+        let ts = ts_slice(batch, cfg.ts_col, cfg.unit)?;
+        let symbols = batch
+            .column(cfg.entity_col)
+            .as_any()
+            .downcast_ref::<StringArray>()?;
+        let vals = batch
+            .column(val_col)
+            .as_any()
+            .downcast_ref::<Float64Array>()?
+            .values();
+        for r in range.step_by(width) {
+            if !template.matches(symbols, r) {
+                return None;
+            }
+            self.step_tick(ts[r], ts[r + width - 1], &vals[r..r + width], cfg)?;
+        }
+        Some(())
+    }
+
+    fn finish(
+        mut self,
+        cfg: &MonotonicDateBin<'_>,
+        template: &Utf8PeriodTemplate,
+        outputs: &[MultiOutputSource],
+    ) -> Option<LaneOutput> {
+        if self.has_bin {
+            self.flush_bin();
+        }
+        let sym_arr = template.build_repeated(self.bin_count)?;
+        let count = self.out_vals.len();
+        let bin_arr = build_ts_array(self.out_bins, None, cfg.bin_out_type);
+        let agg_arr: ArrayRef = Arc::new(Float64Array::from(self.out_vals));
+        let cols: Vec<ArrayRef> = outputs
+            .iter()
+            .map(|&src| match src {
+                MultiOutputSource::Key(k) if k == cfg.entity_key_idx => Arc::clone(&sym_arr),
+                MultiOutputSource::Key(_) => Arc::clone(&bin_arr),
+                MultiOutputSource::Agg(_) => Arc::clone(&agg_arr),
+            })
+            .collect();
+        Some((cols.into(), count))
+    }
+}
+
+fn try_run_periodic_lane_single_sum_f64(
+    batches: &[RecordBatch],
+    parts: &[(usize, Range<usize>)],
+    cfg: &MonotonicDateBin<'_>,
+    val_col: usize,
+    template: &Utf8PeriodTemplate,
+    outputs: &[MultiOutputSource],
+    stop: &CancellationToken,
+) -> Option<LaneOutput> {
+    let mut state = PeriodicSingleSumState::new(template.width);
+    for (bi, range) in parts {
+        if stop.is_cancelled() {
+            return None;
+        }
+        state.process_slice(&batches[*bi], range.clone(), cfg, val_col, template)?;
+    }
+    let out = state.finish(cfg, template, outputs)?;
+    #[cfg(test)]
+    PERIODIC_DATE_BIN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(out)
+}
+
+fn run_monotonic_lane(
+    spec: &MultiGroupBySpec,
+    batches: &[RecordBatch],
+    parts: &[(usize, Range<usize>)],
+    cfg: &MonotonicDateBin<'_>,
+    single_dense_sum: Option<usize>,
+    periodic: Option<&Utf8PeriodTemplate>,
+    stop: &CancellationToken,
+) -> Option<LaneOutput> {
+    let Some(val_col) = single_dense_sum else {
+        return run_monotonic_lane_general(batches, parts, cfg, spec, stop);
+    };
+    if let Some(tpl) = periodic
+        && let Some(hit) = try_run_periodic_lane_single_sum_f64(
+            batches,
+            parts,
+            cfg,
+            val_col,
+            tpl,
+            &spec.outputs,
+            stop,
+        )
+    {
+        return Some(hit);
+    }
+    run_monotonic_lane_single_sum_f64(batches, parts, cfg, val_col, &spec.outputs, stop)
+}
+
 fn try_run_monotonic_date_bin(
     spec: &MultiGroupBySpec,
     batches: &[RecordBatch],
     partitions: usize,
     stop: &CancellationToken,
 ) -> Option<MultiGroupByOutput> {
-    let cfg = detect_monotonic_utf8_date_bin(spec, batches)?;
     let lanes = partitions.clamp(1, MAX_LANES);
+    let cfg = detect_monotonic_utf8_date_bin(spec, batches, lanes)?;
     let lane_parts = plan_bin_disjoint_slices(batches, &cfg, lanes);
     let actual_lanes = lane_parts.len().max(1);
     let single_dense_sum = match spec.aggs.as_slice() {
@@ -1479,12 +1812,18 @@ fn try_run_monotonic_date_bin(
         }
         _ => None,
     };
-    let run_one = |parts: &[(usize, Range<usize>)]| -> Option<LaneOutput> {
-        if let Some(val_col) = single_dense_sum {
-            run_monotonic_lane_single_sum_f64(batches, parts, &cfg, val_col, &spec.outputs, stop)
-        } else {
-            run_monotonic_lane_general(batches, parts, &cfg, spec, stop)
-        }
+    let periodic =
+        single_dense_sum.and_then(|_| Utf8PeriodTemplate::detect(batches, cfg.entity_col));
+    let run_one = |parts: &[(usize, Range<usize>)]| {
+        run_monotonic_lane(
+            spec,
+            batches,
+            parts,
+            &cfg,
+            single_dense_sum,
+            periodic.as_ref(),
+            stop,
+        )
     };
     let results = if lane_parts.len() <= 1 {
         lane_parts

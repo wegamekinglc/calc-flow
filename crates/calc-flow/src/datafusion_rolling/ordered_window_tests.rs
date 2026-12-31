@@ -1292,3 +1292,41 @@ async fn multi_node_ordered_sql_scope_blocks_unordered_when_downstream_computed(
         .expect("sql_up metric");
     assert!(!up_metric.physical_plan.contains("CalcFlowOrderedAvgExec"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_s42_ordered_rolling_preserves_65536_batches_without_8k_chopping() {
+    let input = periodic_batch(2 * 65_536, 64, 65_536);
+    let tables = BTreeMap::from([("input".to_owned(), input.clone())]);
+
+    for (sql, label) in [(SMA20_SQL, "sma20"), (DUAL_SMA_SQL, "dual_sma")] {
+        for partitions in [1, 4] {
+            let rt = DataFusionRuntime::with_batch_templates(
+                DataFusionConfig {
+                    batch_size: 8192,
+                    min_rows_per_partition: 1,
+                    target_partitions: partitions,
+                    enable_rolling_rewrite: true,
+                    ..DataFusionConfig::default()
+                },
+                Arc::default(),
+                true,
+            )
+            .unwrap();
+            let out = rt.sql(sql, &tables, None).await.unwrap();
+            let out_batches = out.table_payload().unwrap().batches();
+            assert!(
+                out_batches.len() <= 4,
+                "{label} ({partitions}T) chopped 2x65536 input into {} output batches",
+                out_batches.len()
+            );
+            let (_, expected) = run_single(sql, &input, 1, 8192, false).await;
+            let actual =
+                concat_batches(out.table_payload().unwrap().schema(), out_batches).unwrap();
+            assert_eq!(
+                sorted_by_sequence(&actual),
+                sorted_by_sequence(&expected),
+                "{label} ({partitions}T) output mismatch"
+            );
+        }
+    }
+}
