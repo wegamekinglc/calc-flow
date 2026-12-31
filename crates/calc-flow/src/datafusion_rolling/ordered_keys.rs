@@ -20,9 +20,11 @@ use datafusion::{
         datatypes::{ArrowNativeType, DataType, SchemaRef},
         record_batch::RecordBatch,
     },
-    common::{DataFusionError, Result as DataFusionResult},
+    common::{DataFusionError, Result as DataFusionResult, runtime::SpawnedTask},
     logical_expr::{Expr, TableScan},
+    physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter},
 };
+use futures::{StreamExt, stream};
 use hashbrown::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
@@ -280,6 +282,44 @@ where
         }
     });
     collect_work_stealing_slots(slots)
+}
+
+/// Offloads batch evaluation to a blocking worker thread so Tokio executor
+/// threads are never blocked, yielding once so single-worker callers can
+/// cancel before draining and drop the cancellation guard on drop.
+pub(crate) fn offloaded_batches_stream<F>(schema: SchemaRef, work: F) -> SendableRecordBatchStream
+where
+    F: FnOnce(&CancellationToken) -> DataFusionResult<Vec<RecordBatch>> + Send + 'static,
+{
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let fut = async move {
+        let _guard = stop.drop_guard();
+        let handle = SpawnedTask::spawn_blocking(move || work(&worker_stop));
+        tokio::task::yield_now().await;
+        handle
+            .await
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+    };
+    let stream = stream::once(fut).flat_map(|result| match result {
+        Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+        Err(error) => stream::iter(vec![Err(error)]),
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
+/// Evaluates small non-offloaded inputs synchronously without thread-pool
+/// spawn overhead.
+pub(crate) fn inline_batches_stream<F>(schema: SchemaRef, work: F) -> SendableRecordBatchStream
+where
+    F: FnOnce() -> DataFusionResult<Vec<RecordBatch>> + Send + 'static,
+{
+    let fut = async move { work() };
+    let stream = stream::once(fut).flat_map(|result| match result {
+        Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
+        Err(error) => stream::iter(vec![Err(error)]),
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
 pub(crate) fn build_super_chunks(batches: &[RecordBatch], lanes: usize) -> Vec<Range<usize>> {

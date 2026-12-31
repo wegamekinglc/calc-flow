@@ -16,17 +16,14 @@ use datafusion::{
         datatypes::{DataType, SchemaRef},
         record_batch::RecordBatch,
     },
-    common::{DFSchema, DataFusionError, Result as DataFusionResult, runtime::SpawnedTask},
+    common::{DFSchema, DataFusionError, Result as DataFusionResult},
     functions_aggregate::count::Count as CountAggregate,
     logical_expr::{
         Expr, LogicalPlan, Projection, Window, WindowFrameBound, WindowFrameUnits,
         WindowFunctionDefinition,
     },
-    physical_plan::{
-        SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
-    },
+    physical_plan::{SendableRecordBatchStream, metrics::BaselineMetrics},
 };
-use futures::{StreamExt, stream};
 use hashbrown::HashMap;
 use tokio_util::sync::CancellationToken;
 
@@ -34,9 +31,9 @@ use super::{
     bounded_preceding_rows, logical_window_function,
     ordered_keys::{
         EntityLayout, OrderedColumns, OutputCol, ParallelExactKind, PreparedInput, TILE_ROWS,
-        chunk_lanes, collect_tail_slices, effective_emit_size, entity_lanes,
-        prepare_ordered_input_ext, project_slice, run_work_stealing, scan_input, split_ranges,
-        tick_offsets, unalias, work_stealing_ranges,
+        chunk_lanes, collect_tail_slices, effective_emit_size, entity_lanes, inline_batches_stream,
+        offloaded_batches_stream, prepare_ordered_input_ext, project_slice, run_work_stealing,
+        scan_input, split_ranges, tick_offsets, unalias, work_stealing_ranges,
     },
 };
 use crate::Batch;
@@ -781,8 +778,11 @@ impl PeriodicUniquePlan {
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
         let size = effective_emit_size(size);
-        if !self.offload || self.lanes <= 1 {
-            return self.execute_single(schema, size, metrics);
+        if !self.offload {
+            return self.execute_inline(schema, size, metrics);
+        }
+        if self.lanes <= 1 {
+            return self.execute_single_offload(schema, size, metrics);
         }
         let offsets = tick_offsets(&self.batches, self.width);
         let chunks: Vec<(Range<usize>, usize)> =
@@ -793,38 +793,26 @@ impl PeriodicUniquePlan {
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
         let lanes = self.lanes;
-        let stop = CancellationToken::new();
-        let worker_stop = stop.clone();
-        let fut = async move {
-            let _guard = stop.drop_guard();
-            SpawnedTask::spawn_blocking(move || {
-                run_work_stealing(&chunks, lanes, &worker_stop, |&(ref range, base_tick)| {
-                    let timer = metrics.elapsed_compute().timer();
-                    let res = eval_periodic_unique_chunk(
-                        &plan,
-                        range.clone(),
-                        base_tick,
-                        size,
-                        &output,
-                        &worker_stop,
-                    )?;
-                    let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
-                    metrics.record_output(rows);
-                    timer.done();
-                    Ok(res)
-                })
+        offloaded_batches_stream(schema, move |stop| {
+            run_work_stealing(&chunks, lanes, stop, |&(ref range, base_tick)| {
+                let timer = metrics.elapsed_compute().timer();
+                let res = eval_periodic_unique_chunk(
+                    &plan,
+                    range.clone(),
+                    base_tick,
+                    size,
+                    &output,
+                    stop,
+                )?;
+                let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+                metrics.record_output(rows);
+                timer.done();
+                Ok(res)
             })
-            .await
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?
-        };
-        let s = stream::once(fut).flat_map(|res| match res {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-            Err(err) => stream::iter(vec![Err(err)]),
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, s))
+        })
     }
 
-    fn execute_single(
+    fn execute_single_offload(
         self: &Arc<Self>,
         schema: SchemaRef,
         size: usize,
@@ -832,7 +820,26 @@ impl PeriodicUniquePlan {
     ) -> SendableRecordBatchStream {
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
-        let fut = async move {
+        offloaded_batches_stream(schema, move |stop| {
+            let timer = metrics.elapsed_compute().timer();
+            let res =
+                eval_periodic_unique_chunk(&plan, 0..plan.batches.len(), 0, size, &output, stop)?;
+            let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+            metrics.record_output(rows);
+            timer.done();
+            Ok(res)
+        })
+    }
+
+    fn execute_inline(
+        self: &Arc<Self>,
+        schema: SchemaRef,
+        size: usize,
+        metrics: BaselineMetrics,
+    ) -> SendableRecordBatchStream {
+        let plan = Arc::clone(self);
+        let output = Arc::clone(&schema);
+        inline_batches_stream(schema, move || {
             let stop = CancellationToken::new();
             let timer = metrics.elapsed_compute().timer();
             let res =
@@ -840,13 +847,8 @@ impl PeriodicUniquePlan {
             let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
             metrics.record_output(rows);
             timer.done();
-            Ok::<_, DataFusionError>(res)
-        };
-        let s = stream::once(fut).flat_map(|res| match res {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-            Err(err) => stream::iter(vec![Err(err)]),
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, s))
+            Ok(res)
+        })
     }
 }
 
@@ -968,22 +970,13 @@ impl IndexedUniquePlan {
         let size = size.clamp(1, TILE_ROWS);
         let plan = Arc::clone(self);
         let output = Arc::clone(&schema);
-        let fut = async move {
-            SpawnedTask::spawn_blocking(move || {
-                let timer = metrics.elapsed_compute().timer();
-                let res = eval_indexed_unique_all(&plan, size, &output)?;
-                let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
-                metrics.record_output(rows);
-                timer.done();
-                Ok::<_, DataFusionError>(res)
-            })
-            .await
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?
-        };
-        let s = stream::once(fut).flat_map(|res| match res {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-            Err(err) => stream::iter(vec![Err(err)]),
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, s))
+        offloaded_batches_stream(schema, move |_stop| {
+            let timer = metrics.elapsed_compute().timer();
+            let res = eval_indexed_unique_all(&plan, size, &output)?;
+            let rows: usize = res.iter().map(RecordBatch::num_rows).sum();
+            metrics.record_output(rows);
+            timer.done();
+            Ok(res)
+        })
     }
 }

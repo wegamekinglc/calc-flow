@@ -9,23 +9,21 @@ use datafusion::{
         datatypes::SchemaRef,
         record_batch::RecordBatch,
     },
-    common::{DFSchema, DataFusionError, Result as DataFusionResult, runtime::SpawnedTask},
+    common::{DFSchema, DataFusionError, Result as DataFusionResult},
     logical_expr::{
         Expr, LogicalPlan, Projection, Window, WindowFrame, WindowFrameBound, WindowFrameUnits,
         expr::WindowFunctionParams,
     },
-    physical_plan::{
-        SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
-    },
+    physical_plan::{SendableRecordBatchStream, metrics::BaselineMetrics},
 };
-use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     AggregateKind, inspect_logical_aggregate, logical_options_supported, logical_window_function,
     ordered_keys::{
-        CHUNK_ROWS, OutputCol, TILE_ROWS, chunk_lanes, effective_emit_size, project_slice,
-        run_work_stealing, scan_input, slice_batches, split_ranges, unalias, work_stealing_ranges,
+        CHUNK_ROWS, OutputCol, TILE_ROWS, chunk_lanes, effective_emit_size, inline_batches_stream,
+        offloaded_batches_stream, project_slice, run_work_stealing, scan_input, slice_batches,
+        split_ranges, unalias, work_stealing_ranges,
     },
 };
 use crate::Batch;
@@ -522,46 +520,24 @@ impl OrderedCsMean {
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
         let size = effective_emit_size(size);
-        if !self.offload || self.lanes <= 1 {
-            return self.execute_single(schema, size, metrics);
+        let work = Arc::clone(&self.work);
+        let output = Arc::clone(&schema);
+        if !self.offload {
+            return inline_batches_stream(schema, move || {
+                work.run_chunk(0..work.batches.len(), size, &output, &metrics, None)
+            });
+        }
+        if self.lanes <= 1 {
+            return offloaded_batches_stream(schema, move |stop| {
+                work.run_chunk(0..work.batches.len(), size, &output, &metrics, Some(stop))
+            });
         }
         let chunks = work_stealing_ranges(self.work.batches.len(), self.lanes, 0, 1);
-        let work = Arc::clone(&self.work);
-        let output = Arc::clone(&schema);
         let lanes = self.lanes;
-        let stop = CancellationToken::new();
-        let worker_stop = stop.clone();
-        let fut = async move {
-            let _guard = stop.drop_guard();
-            SpawnedTask::spawn_blocking(move || {
-                run_work_stealing(&chunks, lanes, &worker_stop, |range| {
-                    work.run_chunk(range.clone(), size, &output, &metrics, Some(&worker_stop))
-                })
+        offloaded_batches_stream(schema, move |stop| {
+            run_work_stealing(&chunks, lanes, stop, |range| {
+                work.run_chunk(range.clone(), size, &output, &metrics, Some(stop))
             })
-            .await
-            .map_err(|error| DataFusionError::Execution(error.to_string()))?
-        };
-        let stream = stream::once(fut).flat_map(|result| match result {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-            Err(error) => stream::iter(vec![Err(error)]),
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
-    }
-
-    fn execute_single(
-        &self,
-        schema: SchemaRef,
-        size: usize,
-        metrics: BaselineMetrics,
-    ) -> SendableRecordBatchStream {
-        let work = Arc::clone(&self.work);
-        let output = Arc::clone(&schema);
-        let fut =
-            async move { work.run_chunk(0..work.batches.len(), size, &output, &metrics, None) };
-        let stream = stream::once(fut).flat_map(|result| match result {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-            Err(error) => stream::iter(vec![Err(error)]),
-        });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+        })
     }
 }
