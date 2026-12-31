@@ -61,6 +61,7 @@ pub(in crate::operator::rolling) mod batch_periodic;
 mod batch_periodic_tests;
 mod cumulative;
 mod decay;
+mod decay_rows;
 mod duration;
 mod extrema_rows;
 #[cfg(test)]
@@ -2084,6 +2085,15 @@ impl RollingKernelPlan {
         };
         if !Self::all_touched_entities_have_decay(states, &count_for) {
             return Ok(None);
+        }
+        if let Some((array, kernel_ns, output_ns)) = decay_rows::try_fill_periodic(
+            source,
+            inputs.entity_ids,
+            states,
+            self.outputs[0].min_periods,
+            observer,
+        ) {
+            return Ok(Some((vec![array], kernel_ns, output_ns)));
         }
         let kernel_start = Instant::now();
         let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));

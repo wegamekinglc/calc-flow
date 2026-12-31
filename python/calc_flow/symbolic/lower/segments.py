@@ -121,6 +121,7 @@ _BINARY_SQL: Final = {
     "sub": "-",
     "mul": "*",
     "truediv": "/",
+    "mod": "%",
     "eq": "=",
     "ne": "!=",
     "lt": "<",

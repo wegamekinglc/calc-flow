@@ -1387,6 +1387,65 @@ def test_scalar_functions_reject_non_numeric_operands() -> None:
     assert "field ratio float64 nullable=true" in explanation
 
 
+def test_column_modulo_analyzes_lowers_and_executes_natively() -> None:
+    import asyncio
+
+    import pyarrow as pa
+
+    from calc_flow.symbolic import lit
+
+    quotes = _quotes_typed()
+    bad_program = _feature_program(
+        quotes, "bad_mod", quotes["symbol"] % quotes["symbol"]
+    )
+    bad_issues = [
+        issue
+        for issue in bad_program.analyze(Runtime(), mode="batch").issues
+        if issue.code == "unsupported_type" and issue.path.endswith(".dtype")
+    ]
+    assert bad_issues
+
+    schema = pa.schema(
+        [
+            pa.field("sequence", pa.uint64(), nullable=False),
+            pa.field("signed", pa.int64(), nullable=False),
+            pa.field("price", pa.float64(), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {
+            "sequence": pa.array([0, 1, 2, 3, 4, 5, 8], type=pa.uint64()),
+            "signed": pa.array([-5, -4, -1, 0, 1, 4, 5], type=pa.int64()),
+            "price": pa.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], type=pa.float64()),
+        },
+        schema=schema,
+    )
+    src = table_input("quotes", schema=schema)
+    filtered = src.filter(
+        (src["sequence"] % row.cast(lit(4), "uint64")) == row.cast(lit(0), "uint64")
+    ).select(
+        "sequence",
+        rem_signed=src["signed"] % lit(4),
+        rem_reflected=10 % row.where(src["signed"] != 0, src["signed"], 1),
+        rem_float=src["price"] % lit(2.0),
+        value=src["price"],
+    )
+    batch_out = filtered.collect({"quotes": table})
+    assert batch_out["sequence"].to_pylist() == [0, 4, 8]
+    assert batch_out["rem_signed"].to_pylist() == [-1, 1, 1]
+    assert batch_out["rem_reflected"].to_pylist() == [0, 0, 0]
+    assert batch_out["rem_float"].to_pylist() == [1.0, 1.0, 1.0]
+    assert batch_out["value"].to_pylist() == [1.0, 5.0, 7.0]
+
+    async def run_stream() -> list[pa.Table]:
+        async with filtered.stream(table) as results:
+            return [chunk async for chunk in results]
+
+    stream_tables = asyncio.run(run_stream())
+    stream_out = pa.concat_tables(stream_tables)
+    assert stream_out.equals(batch_out)
+
+
 def test_where_and_coalesce_report_operand_type_mismatches() -> None:
     quotes = _quotes_typed()
     mismatched = Program(
