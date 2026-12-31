@@ -12,6 +12,7 @@ use super::{
 };
 
 const STRIP: usize = 8;
+const TILE_TICKS: usize = 128;
 const PARALLEL_MIN_ROWS: usize = 65_536;
 
 #[cfg(test)]
@@ -303,26 +304,263 @@ struct StripLayout<'a> {
     window_u64: u64,
 }
 
-fn eval_age_strip(
+#[inline]
+fn candidate_worse<const DESCENDING: bool>(previous: f64, value: f64) -> bool {
+    if DESCENDING {
+        previous < value
+    } else {
+        previous > value
+    }
+}
+
+fn load_extrema_ring(state: &FloatRowsExtrema, ring: &mut Vec<(u64, f64)>) -> (usize, usize) {
+    let cap = (state.window + 1).next_power_of_two();
+    if ring.len() < cap {
+        ring.resize(cap, (0, 0.0));
+    }
+    let mut tail = 0;
+    for &entry in &state.candidates {
+        ring[tail] = entry;
+        tail += 1;
+    }
+    (tail, cap - 1)
+}
+
+fn sync_extrema_candidates(
+    state: &mut FloatRowsExtrema,
+    ring: &[(u64, f64)],
+    head: usize,
+    tail: usize,
+    peak_len: usize,
+    mask: usize,
+) {
+    if state.candidates.capacity() < peak_len {
+        state.candidates.clear();
+        for _ in 0..peak_len {
+            state.candidates.push_back((0, 0.0));
+        }
+    }
+    state.candidates.clear();
+    for idx in head..tail {
+        state.candidates.push_back(ring[idx & mask]);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RingMeta {
+    head: usize,
+    tail: usize,
+    peak_len: usize,
+    pos: u64,
+    retained: usize,
+    mask: usize,
+}
+
+#[inline]
+fn run_age_warmup<const DESCENDING: bool>(
+    src: &[f64],
+    dst: &mut [u64],
+    ring: &mut [(u64, f64)],
+    meta: &mut RingMeta,
+) {
+    let mask = meta.mask;
+    let head = meta.head;
+    let mut tail = meta.tail;
+    let mut peak = meta.peak_len;
+    let mut pos = meta.pos;
+    for (&value, slot) in src.iter().zip(dst.iter_mut()) {
+        pos += 1;
+        while tail > head && candidate_worse::<DESCENDING>(ring[(tail - 1) & mask].1, value) {
+            tail -= 1;
+        }
+        ring[tail & mask] = (pos, value);
+        tail += 1;
+        peak = peak.max(tail - head);
+        *slot = pos - ring[head & mask].0;
+    }
+    meta.tail = tail;
+    meta.peak_len = peak;
+    meta.pos = pos;
+    meta.retained += src.len();
+}
+
+#[inline]
+fn run_age_steady<const DESCENDING: bool>(
+    src: &[f64],
+    dst: &mut [u64],
+    window_u64: u64,
+    ring: &mut [(u64, f64)],
+    meta: &mut RingMeta,
+) {
+    let mask = meta.mask;
+    let mut head = meta.head;
+    let mut tail = meta.tail;
+    let mut peak = meta.peak_len;
+    let mut pos = meta.pos;
+    for (&value, slot) in src.iter().zip(dst.iter_mut()) {
+        pos += 1;
+        let leaving = pos - window_u64;
+        if head < tail && ring[head & mask].0 == leaving {
+            head += 1;
+        }
+        while tail > head && candidate_worse::<DESCENDING>(ring[(tail - 1) & mask].1, value) {
+            tail -= 1;
+        }
+        ring[tail & mask] = (pos, value);
+        tail += 1;
+        peak = peak.max(tail - head);
+        *slot = pos - ring[head & mask].0;
+    }
+    meta.head = head;
+    meta.tail = tail;
+    meta.peak_len = peak;
+    meta.pos = pos;
+}
+
+#[inline]
+fn run_age_contiguous<const DESCENDING: bool>(
+    src: &[f64],
+    dst: &mut [u64],
+    window: usize,
+    window_u64: u64,
+    ring: &mut [(u64, f64)],
+    meta: &mut RingMeta,
+) {
+    let warmup = window.saturating_sub(meta.retained).min(src.len());
+    if warmup > 0 {
+        run_age_warmup::<DESCENDING>(&src[..warmup], &mut dst[..warmup], ring, meta);
+    }
+    if warmup < src.len() {
+        run_age_steady::<DESCENDING>(&src[warmup..], &mut dst[warmup..], window_u64, ring, meta);
+    }
+}
+
+fn transpose_in_tile(
+    values: &[f64],
+    width: usize,
+    global_j: usize,
+    block_start: usize,
+    bt: usize,
+    sw: usize,
+    in_tile: &mut [[f64; TILE_TICKS]; STRIP],
+) {
+    for t in 0..bt {
+        let row = &values[(block_start + t) * width + global_j..][..sw];
+        for (k, &val) in row.iter().enumerate() {
+            in_tile[k][t] = val;
+        }
+    }
+}
+
+fn transpose_out_tile(
+    out: &mut [u64],
+    out_stride: usize,
+    local_j: usize,
+    block_start: usize,
+    bt: usize,
+    sw: usize,
+    out_tile: &[[u64; TILE_TICKS]; STRIP],
+) {
+    for t in 0..bt {
+        let row = &mut out[(block_start + t) * out_stride + local_j..][..sw];
+        for (k, slot) in row.iter_mut().enumerate() {
+            *slot = out_tile[k][t];
+        }
+    }
+}
+
+fn eval_age_strip_tiled<const DESCENDING: bool>(
     layout: StripLayout<'_>,
     local_j: usize,
     strip: &mut [Arc<TypedEntityState>],
     out: &mut [u64],
+    rings: &mut [Vec<(u64, f64)>; STRIP],
 ) {
     let sw = strip.len();
     let global_j = layout.j_start + local_j;
-    let mut states: Vec<&mut FloatRowsExtrema> = strip
-        .iter_mut()
-        .map(|entity| match &mut Arc::make_mut(entity).groups[0] {
-            TypedWindowState::FloatRowsExtrema(state) => state,
-            _ => unreachable!(),
-        })
-        .collect();
-    for tick in 0..layout.ticks {
-        let src = &layout.values[tick * layout.width + global_j..][..sw];
-        let dst = &mut out[tick * layout.out_stride + local_j..][..sw];
-        for ((state, &val), slot) in states.iter_mut().zip(src).zip(dst) {
-            *slot = state.advance_dense(val, layout.window_u64);
+    let window = usize::try_from(layout.window_u64).expect("window fits usize");
+    let mut metas = [RingMeta::default(); STRIP];
+    for (k, entity) in strip.iter().enumerate() {
+        let TypedWindowState::FloatRowsExtrema(state) = &entity.groups[0] else {
+            unreachable!()
+        };
+        let (tail, mask) = load_extrema_ring(state, &mut rings[k]);
+        metas[k] = RingMeta {
+            head: 0,
+            tail,
+            peak_len: tail,
+            pos: state.position,
+            retained: state.retained_rows,
+            mask,
+        };
+    }
+    let mut in_tile = [[0.0_f64; TILE_TICKS]; STRIP];
+    let mut out_tile = [[0_u64; TILE_TICKS]; STRIP];
+    for block_start in (0..layout.ticks).step_by(TILE_TICKS) {
+        let bt = TILE_TICKS.min(layout.ticks - block_start);
+        transpose_in_tile(
+            layout.values,
+            layout.width,
+            global_j,
+            block_start,
+            bt,
+            sw,
+            &mut in_tile,
+        );
+        for k in 0..sw {
+            run_age_contiguous::<DESCENDING>(
+                &in_tile[k][..bt],
+                &mut out_tile[k][..bt],
+                window,
+                layout.window_u64,
+                &mut rings[k],
+                &mut metas[k],
+            );
+        }
+        transpose_out_tile(
+            out,
+            layout.out_stride,
+            local_j,
+            block_start,
+            bt,
+            sw,
+            &out_tile,
+        );
+    }
+    for (k, entity) in strip.iter_mut().enumerate() {
+        let TypedWindowState::FloatRowsExtrema(state) = &mut Arc::make_mut(entity).groups[0] else {
+            unreachable!()
+        };
+        let meta = metas[k];
+        state.position = meta.pos;
+        state.retained_rows = meta.retained;
+        sync_extrema_candidates(
+            state,
+            &rings[k],
+            meta.head,
+            meta.tail,
+            meta.peak_len,
+            meta.mask,
+        );
+    }
+}
+
+fn eval_age_chunk(layout: StripLayout<'_>, chunk: &mut [Arc<TypedEntityState>], out: &mut [u64]) {
+    let Some(first) = chunk.first() else {
+        return;
+    };
+    let TypedWindowState::FloatRowsExtrema(first_state) = &first.groups[0] else {
+        unreachable!()
+    };
+    let descending = first_state.descending;
+    let mut rings: [Vec<(u64, f64)>; STRIP] = std::array::from_fn(|_| Vec::new());
+    for local_j in (0..chunk.len()).step_by(STRIP) {
+        let sw = STRIP.min(chunk.len() - local_j);
+        let strip = &mut chunk[local_j..local_j + sw];
+        if descending {
+            eval_age_strip_tiled::<true>(layout, local_j, strip, out, &mut rings);
+        } else {
+            eval_age_strip_tiled::<false>(layout, local_j, strip, out, &mut rings);
         }
     }
 }
@@ -357,13 +595,18 @@ fn eval_u64_strips(
     out: &mut [u64],
     mode: CycleMode,
 ) {
+    if mode == CycleMode::Age {
+        eval_age_chunk(layout, chunk, out);
+        return;
+    }
     for local_j in (0..chunk.len()).step_by(STRIP) {
         let sw = STRIP.min(chunk.len() - local_j);
         let strip = &mut chunk[local_j..local_j + sw];
         match mode {
-            CycleMode::Age => eval_age_strip(layout, local_j, strip, out),
             CycleMode::Unique => eval_unique_strip(layout, local_j, strip, out),
-            CycleMode::Value => unreachable!("u64 strips handle Age and Unique only"),
+            CycleMode::Age | CycleMode::Value => {
+                unreachable!("u64 strips handle Unique only")
+            }
         }
     }
 }

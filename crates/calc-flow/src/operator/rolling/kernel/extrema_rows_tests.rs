@@ -385,6 +385,17 @@ async fn parallel_extrema_and_unique_match_serial_and_preserve_state_bytes() {
             p.outputs[0].min_periods = 1;
             p
         }),
+        ("argmin64", {
+            let mut p = extrema_plan(false, true);
+            p.groups[0] = TypedGroupPlan::Scan {
+                input_index: 3,
+                kind: ScanKind::Argmin,
+                window: 64,
+                storage: OutputStorage::Float64,
+            };
+            p.outputs[0].min_periods = 1;
+            p
+        }),
         ("unique64", unique_plan(64, 1)),
     ];
     for (label, plan) in plans {
