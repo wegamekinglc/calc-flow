@@ -590,6 +590,7 @@ impl<'a> PreparedOrderedKernel<'a> {
             .finish_typed_fill(self.fill, self.node_id, observer)
             .map(|execution| StreamKernelUpdate {
                 execution,
+                chunked_columns: None,
                 in_place: None,
                 slab: None,
             })
@@ -2201,6 +2202,7 @@ pub(crate) fn merge_numeric_results(
     // JoinedNumericPair releases its permit; only original serial state/output escape.
     Ok(StreamKernelUpdate {
         execution: seed.execution,
+        chunked_columns: None,
         in_place: None,
         slab: None,
     })

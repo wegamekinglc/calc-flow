@@ -1,5 +1,10 @@
 //! Owned work for complete cycles of distinct entities in managed rolling jobs.
 
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use datafusion::arrow::{
     array::{ArrayRef, BooleanBufferBuilder},
     buffer::NullBuffer,
@@ -9,8 +14,8 @@ use datafusion::arrow::{
 use super::{
     Arc, EntityId, Float64Array, NumericAccumulator, OutputStorage, PendingSlab, RecordBatch,
     Result, RollingKernelPlan, RollingKernelState, RollingStage, RollingWork, SlabBuilder,
-    StateTable, StreamKernelUpdate, TypedFloatReadoutKind, TypedGroupInput, TypedOutputKind,
-    TypedOutputPlan, indicator,
+    SlabOutputs, StateTable, StreamKernelUpdate, TypedFloatReadoutKind, TypedGroupInput,
+    TypedOutputKind, TypedOutputPlan, indicator,
 };
 use crate::{
     CalcFlowError,
@@ -32,6 +37,7 @@ use crate::{
 };
 
 pub(in crate::operator::rolling) const PERIODIC_MIN_PARALLEL_ROWS: usize = 250_000;
+const OUTPUT_CHUNK_ROWS: usize = 64_000;
 
 struct Schedule<'a> {
     owner: &'a JobMorselOwner,
@@ -138,7 +144,7 @@ impl RollingKernelPlan {
         let outputs = schedule
             .execute(table, &resolved, values, self, context)
             .await?;
-        Ok(pending.finish(self, outputs))
+        Ok(pending.finish_outputs(self, outputs))
     }
 }
 
@@ -150,7 +156,7 @@ impl Schedule<'_> {
         values: &Float64Array,
         plan: &RollingKernelPlan,
         context: &StreamOperatorContext<'_>,
-    ) -> Result<Vec<ArrayRef>> {
+    ) -> Result<SlabOutputs> {
         let observer = context.rolling_metrics();
         let numeric_stage = observer.map(|r| r.stage(RollingStage::NumericUpdate));
         let mut first = columns(plan, resolved.len());
@@ -186,9 +192,13 @@ impl Schedule<'_> {
         let mut results =
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
-        let outputs = (0..plan.outputs.len())
-            .map(|index| interleave(&mut first[index], results, index, total_rows, self.owner))
-            .collect();
+        let outputs = build_slab_outputs(
+            &mut first,
+            results,
+            plan.outputs.len(),
+            total_rows,
+            self.owner,
+        );
         for lane in results {
             lane.work.install(table);
         }
@@ -492,187 +502,6 @@ fn variable_lane_mask_bytes(tail_rows: usize, first: usize, lanes: usize) -> Opt
     wide.checked_add(narrow)
 }
 
-fn interleave_small_2(
-    values: &mut Vec<f64>,
-    dst: &mut [f64],
-    l0: &[f64],
-    l1: &[f64],
-    stride: usize,
-) {
-    for (c0, c1) in l0.chunks_exact(stride).zip(l1.chunks_exact(stride)) {
-        dst[..stride].copy_from_slice(c0);
-        dst[stride..].copy_from_slice(c1);
-        values.extend_from_slice(dst);
-    }
-}
-
-fn interleave_small_4(values: &mut Vec<f64>, dst: &mut [f64], lanes: [&[f64]; 4], stride: usize) {
-    let ticks = lanes[0].len() / stride;
-    let [l0, l1, l2, l3] = lanes;
-    let (s2, s3, width) = (stride * 2, stride * 3, dst.len());
-    for tick in 0..ticks {
-        let s = tick * stride;
-        let e = s + stride;
-        dst[..stride].copy_from_slice(&l0[s..e]);
-        dst[stride..s2].copy_from_slice(&l1[s..e]);
-        dst[s2..s3].copy_from_slice(&l2[s..e]);
-        dst[s3..width].copy_from_slice(&l3[s..e]);
-        values.extend_from_slice(dst);
-    }
-}
-
-fn interleave_small_8(values: &mut Vec<f64>, dst: &mut [f64], lanes: [&[f64]; 8], stride: usize) {
-    let ticks = lanes[0].len() / stride;
-    let [l0, l1, l2, l3, l4, l5, l6, l7] = lanes;
-    let (s2, s3, s4) = (stride * 2, stride * 3, stride * 4);
-    let (s5, s6, s7, width) = (stride * 5, stride * 6, stride * 7, dst.len());
-    for tick in 0..ticks {
-        let s = tick * stride;
-        let e = s + stride;
-        dst[..stride].copy_from_slice(&l0[s..e]);
-        dst[stride..s2].copy_from_slice(&l1[s..e]);
-        dst[s2..s3].copy_from_slice(&l2[s..e]);
-        dst[s3..s4].copy_from_slice(&l3[s..e]);
-        dst[s4..s5].copy_from_slice(&l4[s..e]);
-        dst[s5..s6].copy_from_slice(&l5[s..e]);
-        dst[s6..s7].copy_from_slice(&l6[s..e]);
-        dst[s7..width].copy_from_slice(&l7[s..e]);
-        values.extend_from_slice(dst);
-    }
-}
-
-fn interleave_small_generic(
-    values: &mut Vec<f64>,
-    dst: &mut [f64],
-    slices: &[&[f64]],
-    stride: usize,
-) {
-    let ticks = slices[0].len() / stride;
-    for tick in 0..ticks {
-        let s = tick * stride;
-        let e = s + stride;
-        for (lane_index, src) in slices.iter().enumerate() {
-            let base = lane_index * stride;
-            dst[base..base + stride].copy_from_slice(&src[s..e]);
-        }
-        values.extend_from_slice(dst);
-    }
-}
-
-fn interleave_dense_suffix_small(
-    values: &mut Vec<f64>,
-    lanes: &[&[f64]],
-    stride: usize,
-    width: usize,
-) {
-    let mut tick_buf = [0.0_f64; 64];
-    let dst = &mut tick_buf[..width];
-    match lanes {
-        [l0, l1] => interleave_small_2(values, dst, l0, l1, stride),
-        [l0, l1, l2, l3] => interleave_small_4(values, dst, [*l0, *l1, *l2, *l3], stride),
-        [l0, l1, l2, l3, l4, l5, l6, l7] => {
-            interleave_small_8(
-                values,
-                dst,
-                [*l0, *l1, *l2, *l3, *l4, *l5, *l6, *l7],
-                stride,
-            );
-        }
-        slices => interleave_small_generic(values, dst, slices, stride),
-    }
-}
-
-fn interleave_dense_suffix(values: &mut Vec<f64>, lanes: &[&[f64]], stride: usize, width: usize) {
-    if width <= 64 {
-        interleave_dense_suffix_small(values, lanes, stride, width);
-        return;
-    }
-    let ticks = lanes[0].len() / stride;
-    for tick in 0..ticks {
-        let s = tick * stride;
-        let e = s + stride;
-        for src in lanes {
-            values.extend_from_slice(&src[s..e]);
-        }
-    }
-}
-
-fn interleave_nullable_prefix(
-    values: &mut Vec<f64>,
-    validity: &mut Option<BooleanBufferBuilder>,
-    results: &[Lane],
-    index: usize,
-    stride: usize,
-    null_prefix: usize,
-) {
-    for start in (0..null_prefix).step_by(stride) {
-        for lane in results {
-            let column = &lane.columns[index];
-            values.extend_from_slice(&column.values[start..start + stride]);
-            if let Some(mask) = validity {
-                mask.append_packed_range(start..start + stride, column.valid.as_slice());
-            }
-        }
-    }
-}
-
-fn interleave_variable_dense_suffix(
-    values: &mut Vec<f64>,
-    results: &[Lane],
-    index: usize,
-    start_tick: usize,
-    total_ticks: usize,
-) {
-    for tick in start_tick..total_ticks {
-        for lane in results {
-            let stride = lane.work.entity_count();
-            let s = tick * stride;
-            values.extend_from_slice(&lane.columns[index].values[s..s + stride]);
-        }
-    }
-}
-
-fn interleave_variable_nullable_prefix(
-    values: &mut Vec<f64>,
-    validity: &mut Option<BooleanBufferBuilder>,
-    results: &[Lane],
-    index: usize,
-    null_ticks: usize,
-) {
-    for tick in 0..null_ticks {
-        for lane in results {
-            let stride = lane.work.entity_count();
-            let start = tick * stride;
-            let column = &lane.columns[index];
-            values.extend_from_slice(&column.values[start..start + stride]);
-            if let Some(mask) = validity {
-                mask.append_packed_range(start..start + stride, column.valid.as_slice());
-            }
-        }
-    }
-}
-
-fn interleave_uniform_body(
-    values: &mut Vec<f64>,
-    validity: &mut Option<BooleanBufferBuilder>,
-    results: &[Lane],
-    index: usize,
-    stride: usize,
-    null_ticks: usize,
-    width: usize,
-) {
-    let lane_len = results[0].columns[index].values.len();
-    let null_prefix = null_ticks * stride;
-    interleave_nullable_prefix(values, validity, results, index, stride, null_prefix);
-    if null_prefix < lane_len {
-        let slices = results
-            .iter()
-            .map(|lane| &lane.columns[index].values[null_prefix..])
-            .collect::<Vec<_>>();
-        interleave_dense_suffix(values, &slices, stride, width);
-    }
-}
-
 fn max_lane_null_ticks(results: &[Lane], index: usize) -> usize {
     results
         .iter()
@@ -685,121 +514,128 @@ fn max_lane_null_ticks(results: &[Lane], index: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn interleave_dense_chunk(
-    dst: &mut [f64],
-    lanes: &[&[f64]],
-    stride: usize,
+fn build_chunk_col_array(
+    first: &Column,
+    results: &[Lane],
+    col_idx: usize,
+    tick_range: std::ops::Range<usize>,
     width: usize,
-    start_tick: usize,
-) {
-    let chunk_ticks = dst.len() / width;
-    for local_tick in 0..chunk_ticks {
-        let src_start = (start_tick + local_tick) * stride;
-        let dst_row = &mut dst[local_tick * width..(local_tick + 1) * width];
-        for (lane_idx, src) in lanes.iter().enumerate() {
-            let off = lane_idx * stride;
-            dst_row[off..off + stride].copy_from_slice(&src[src_start..src_start + stride]);
-        }
-    }
-}
-
-fn interleave_dense_parallel(
-    first: &mut Column,
-    results: &mut [Lane],
-    index: usize,
-    total_rows: usize,
-    owner: &JobMorselOwner,
+    has_nulls: bool,
 ) -> ArrayRef {
-    let width = first.values.len();
-    let stride = results[0].work.entity_count();
-    let mut values = vec![0.0_f64; total_rows];
-    values[..width].copy_from_slice(&first.values);
-    first.values = Vec::new();
-    let lane_slices: Vec<&[f64]> = results
-        .iter()
-        .map(|lane| lane.columns[index].values.as_slice())
-        .collect();
-    let ticks = total_rows / width - 1;
-    let chunk_ticks = ticks.div_ceil(results.len());
-    let chunk_elems = chunk_ticks * width;
-    std::thread::scope(|scope| {
-        for (chunk_idx, dst) in values[width..].chunks_mut(chunk_elems).enumerate() {
-            let start_tick = chunk_idx * chunk_ticks;
-            let slices = lane_slices.as_slice();
-            scope.spawn(move || interleave_dense_chunk(dst, slices, stride, width, start_tick));
+    let rows = tick_range.len() * width;
+    let mut vals = Vec::with_capacity(rows);
+    let mut validity = has_nulls.then(|| BooleanBufferBuilder::new(rows));
+    let body_start = if tick_range.start == 0 {
+        vals.extend_from_slice(&first.values);
+        if let Some(mask) = &mut validity {
+            mask.append_packed_range(0..width, first.valid.as_slice());
         }
-    });
-    for lane in results.iter_mut() {
-        owner.return_numeric_scratch(std::mem::take(&mut lane.columns[index].values));
-    }
-    Arc::new(Float64Array::new(values.into(), None))
-}
-
-fn can_interleave_dense_parallel(
-    uniform: bool,
-    null_ticks: usize,
-    first_null_end: usize,
-    lanes: usize,
-    total_rows: usize,
-) -> bool {
-    uniform && null_ticks == 0 && first_null_end == 0 && lanes >= 2 && total_rows >= 250_000
-}
-
-fn interleave(
-    first: &mut Column,
-    results: &mut [Lane],
-    index: usize,
-    total_rows: usize,
-    owner: &JobMorselOwner,
-) -> ArrayRef {
-    let width = first.values.len();
-    let total_ticks = total_rows / width - 1;
-    let first_stride = results[0].work.entity_count();
-    let uniform = results
-        .iter()
-        .all(|lane| lane.work.entity_count() == first_stride);
-    let null_ticks = max_lane_null_ticks(results, index);
-    if can_interleave_dense_parallel(
-        uniform,
-        null_ticks,
-        first.last_null_end,
-        results.len(),
-        total_rows,
-    ) {
-        return interleave_dense_parallel(first, results, index, total_rows, owner);
-    }
-    let mut values = Vec::with_capacity(total_rows);
-    let mut validity =
-        (null_ticks > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));
-    values.extend_from_slice(&first.values);
-    if let Some(mask) = &mut validity {
-        mask.append_packed_range(0..width, first.valid.as_slice());
-    }
-    first.values = Vec::new();
-    if uniform {
-        interleave_uniform_body(
-            &mut values,
-            &mut validity,
-            results,
-            index,
-            first_stride,
-            null_ticks,
-            width,
-        );
+        1
     } else {
-        interleave_variable_nullable_prefix(&mut values, &mut validity, results, index, null_ticks);
-        if null_ticks < total_ticks {
-            interleave_variable_dense_suffix(&mut values, results, index, null_ticks, total_ticks);
+        tick_range.start
+    };
+    for tick in body_start..tick_range.end {
+        for lane in results {
+            let stride = lane.work.entity_count();
+            let src_start = (tick - 1) * stride;
+            let src_end = src_start + stride;
+            vals.extend_from_slice(&lane.columns[col_idx].values[src_start..src_end]);
+            if let Some(mask) = &mut validity {
+                mask.append_packed_range(
+                    src_start..src_end,
+                    lane.columns[col_idx].valid.as_slice(),
+                );
+            }
         }
     }
-    for lane in results.iter_mut() {
-        owner.return_numeric_scratch(std::mem::take(&mut lane.columns[index].values));
-    }
-    let nulls = validity.map(|mut mask| {
-        mask.append_n(values.len() - mask.len(), true);
-        NullBuffer::new(mask.finish())
+    let nulls = validity.map(|mut mask| NullBuffer::new(mask.finish()));
+    Arc::new(Float64Array::new(vals.into(), nulls))
+}
+
+type ChunkSlot = Mutex<Option<(std::ops::Range<usize>, Vec<ArrayRef>)>>;
+
+fn interleave_chunked_parallel(
+    first: &mut [Column],
+    results: &mut [Lane],
+    col_count: usize,
+    total_rows: usize,
+    owner: &JobMorselOwner,
+) -> SlabOutputs {
+    let width = first[0].values.len();
+    let total_ticks = total_rows / width;
+    let chunk_ticks = (OUTPUT_CHUNK_ROWS / width).max(1);
+    let tick_ranges: Vec<std::ops::Range<usize>> = (0..total_ticks)
+        .step_by(chunk_ticks)
+        .map(|s| s..(s + chunk_ticks).min(total_ticks))
+        .collect();
+    let null_end_ticks: Vec<usize> = (0..col_count)
+        .map(|idx| {
+            let lane_null_ticks = max_lane_null_ticks(results, idx);
+            let first_null = usize::from(first[idx].last_null_end > 0);
+            if lane_null_ticks > 0 {
+                lane_null_ticks + 1
+            } else {
+                first_null
+            }
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<ChunkSlot> = (0..tick_ranges.len()).map(|_| Mutex::new(None)).collect();
+    let first_ref: &[Column] = first;
+    let results_ref: &[Lane] = results;
+    let workers = results_ref.len().min(tick_ranges.len()).max(1);
+    let run_worker = || loop {
+        let chunk_idx = next.fetch_add(1, Ordering::Relaxed);
+        if chunk_idx >= tick_ranges.len() {
+            break;
+        }
+        let tr = tick_ranges[chunk_idx].clone();
+        let cols: Vec<ArrayRef> = (0..col_count)
+            .map(|col_idx| {
+                let has_nulls = tr.start < null_end_ticks[col_idx];
+                build_chunk_col_array(
+                    &first_ref[col_idx],
+                    results_ref,
+                    col_idx,
+                    tr.clone(),
+                    width,
+                    has_nulls,
+                )
+            })
+            .collect();
+        *slots[chunk_idx].lock().expect("chunk interleave slot lock") =
+            Some((tr.start * width..tr.end * width, cols));
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run_worker)).collect();
+        run_worker();
+        for handle in handles {
+            let _ = handle.join();
+        }
     });
-    Arc::new(Float64Array::new(values.into(), nulls))
+    for col in first.iter_mut() {
+        col.values = Vec::new();
+    }
+    for lane in results.iter_mut() {
+        for col in &mut lane.columns {
+            owner.return_numeric_scratch(std::mem::take(&mut col.values));
+        }
+    }
+    let chunks = slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("chunk slot").expect("chunk filled"))
+        .collect();
+    SlabOutputs::Chunked(chunks)
+}
+
+fn build_slab_outputs(
+    first: &mut [Column],
+    results: &mut [Lane],
+    col_count: usize,
+    total_rows: usize,
+    owner: &JobMorselOwner,
+) -> SlabOutputs {
+    interleave_chunked_parallel(first, results, col_count, total_rows, owner)
 }
 
 #[cfg(test)]

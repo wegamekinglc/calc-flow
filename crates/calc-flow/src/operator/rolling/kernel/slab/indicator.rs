@@ -1,5 +1,5 @@
 mod batch_fast;
-pub(super) use batch_fast::{BatchFastArgs, try_fill_indicators_fast};
+pub(super) use batch_fast::{BatchFastArgs, try_fill_ewma_chunked, try_fill_indicators_fast};
 
 use datafusion::arrow::array::{Array, Float64Array, Int64Array, UInt64Array};
 
