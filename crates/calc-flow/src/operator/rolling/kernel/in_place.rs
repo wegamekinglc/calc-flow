@@ -495,15 +495,7 @@ impl RollingKernelPlan {
             event_times: &event_times,
             entity_ids: &entity_ids,
         };
-        let result = self.eval_in_place_builders(
-            inputs,
-            &columns,
-            input.num_rows(),
-            state,
-            &mut in_place,
-            node_id,
-            observer,
-        );
+        let result = self.eval_in_place_builders(inputs, state, &mut in_place, node_id, observer);
         let update = self.build_in_place_update(
             in_place,
             entity_ids,
@@ -514,15 +506,9 @@ impl RollingKernelPlan {
         complete_in_place_update(update, state, result)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal in-place execution borrows prepared inputs and state slices"
-    )]
     fn eval_in_place_builders(
         &self,
         inputs: TypedRowInputs<'_>,
-        columns: &[TypedGroupInput],
-        input_rows: usize,
         state: &mut RollingKernelState,
         in_place: &mut InPlaceUpdate,
         node_id: &str,
@@ -531,7 +517,9 @@ impl RollingKernelPlan {
         let mut builders = self
             .outputs
             .iter()
-            .map(|output| DerivedBuilder::new_with_inputs(*output, input_rows, columns))
+            .map(|output| {
+                DerivedBuilder::new_with_inputs(*output, inputs.entity_ids.len(), inputs.columns)
+            })
             .collect::<Result<Vec<_>>>()?;
         {
             let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
