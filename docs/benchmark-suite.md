@@ -444,9 +444,9 @@ separate scopes. Engine-matrix samples include the prepared-frame copy, first
 window masking, and disabled GC described above. The report-operator table times
 only the public `transform` call and leaves GC enabled. Do not compare those two
 Finance-Python columns directly. The engine matrix's native-stream `filter`
-scenario is intentionally SQL-backed because the expression language lacks a
-modulo operator. Python pytest benchmark shards use their test assertions as
-their correctness gate. The stream-operator and DataFusion shards validate
+scenario uses a row-local SQL predicate on both wheels to support releases
+without symbolic modulo. Pytest shards rely on test assertions for
+correctness. The stream-operator and DataFusion shards validate
 output schema, full values, and null masks against independent oracles (with
 order-insensitive comparison where SQL does not define row order); other
 shards may still use lighter representative checks. The engine matrix has

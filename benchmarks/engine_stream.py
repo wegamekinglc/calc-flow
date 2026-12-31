@@ -46,7 +46,6 @@ from calc_flow.symbolic import (
     cs,
     exact_time,
     lit,
-    row,
     rows,
     table_input,
     ts,
@@ -206,10 +205,10 @@ def _scalar_stream_output(scenario: str, quotes):
             FeatureSet((("value", quotes["price"] * lit(2.0) + lit(1.0)),))
         ).select("sequence", "value")
     elif scenario == "filter":
-        output = quotes.filter(
-            (quotes["sequence"] % row.cast(lit(4), "uint64"))
-            == row.cast(lit(0), "uint64")
-        ).select("sequence", value=quotes["price"])
+        # Both wheels run this adapter, including releases without ColumnExpr.__mod__.
+        output = quotes.sql(
+            "SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0"
+        )
     else:
         raise ValueError("unsupported stream benchmark scenario")
     return output

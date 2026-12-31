@@ -3,7 +3,16 @@ from __future__ import annotations
 import pyarrow as pa
 import pytest
 
-from benchmarks.engine_comparison import EngineCase
+from benchmarks.engine_comparison import EngineCase, sql_query
+from benchmarks.engine_stream import stream_program
+
+
+def test_stream_filter_uses_the_same_sql_predicate_as_the_engine_matrix():
+    graph = stream_program("filter").to_project(mode="stream").root["graph"]
+    operators = [node["operator"] for node in graph["nodes"]]
+    assert [op["query"] for op in operators if op["kind"] == "sql"] == [
+        sql_query("filter")
+    ]
 
 
 @pytest.mark.parametrize("backend", ["calc-flow-stream", "calc-flow-stream-1t"])
