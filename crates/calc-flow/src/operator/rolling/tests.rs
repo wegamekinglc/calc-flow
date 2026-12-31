@@ -3085,6 +3085,19 @@ fn retained_buffer_addresses(operator: &RollingOperator) -> Vec<usize> {
                         .collect::<Vec<_>>()
                 })
                 .collect(),
+            history::HistoryChunkRef::Shared(shared) => shared
+                .batch
+                .columns()
+                .iter()
+                .flat_map(|column| {
+                    let data = column.to_data();
+                    data.buffers()
+                        .iter()
+                        .map(|buffer| buffer.as_ptr() as usize)
+                        .chain(data.nulls().map(|nulls| nulls.buffer().as_ptr() as usize))
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
         })
         .collect()
 }
@@ -3120,6 +3133,16 @@ fn retained_prices(operator: &RollingOperator) -> Vec<f64> {
                 .unwrap()
                 .values()
                 .to_vec(),
+            history::HistoryChunkRef::Shared(shared) => {
+                let values = shared
+                    .batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .values();
+                shared.rows.iter().map(|row| values[row]).collect()
+            }
         })
         .collect()
 }
@@ -3145,6 +3168,14 @@ fn retained_price_address(operator: &RollingOperator, mut index: usize) -> usize
                     .values()[index..]
                     .as_ptr()
                     as usize,
+                history::HistoryChunkRef::Shared(shared) => shared
+                    .batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .values()[shared.rows.get(index)..]
+                    .as_ptr() as usize,
             };
         }
         index -= chunk.len();
@@ -3203,6 +3234,9 @@ fn retained_column_bytes(history: &EntityRollingState, column: usize) -> usize {
                 .sum::<usize>(),
             history::HistoryChunkRef::Columnar(record) => {
                 record.column(column).get_buffer_memory_size()
+            }
+            history::HistoryChunkRef::Shared(shared) => {
+                shared.batch.column(column).get_buffer_memory_size()
             }
         })
         .sum()

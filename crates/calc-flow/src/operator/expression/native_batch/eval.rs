@@ -28,6 +28,7 @@ pub(crate) use filter::{
     FastMaskedFilter, FilterSelection, eval_filter_selection, filter_pass_through,
     try_eval_fast_masked_filter, try_eval_fast_masked_filter_group,
 };
+use filter::{eval_bool_trits, eval_bool_trits_sel};
 pub(crate) use typed::{
     eval_bool_expr_selected, eval_bool_expr_slice, eval_f32_expr_selected, eval_f32_expr_slice,
     eval_i32_expr_selected, eval_i32_expr_slice, eval_uint_expr_selected, eval_uint_expr_slice,
@@ -222,7 +223,8 @@ fn float_needs_dynamic_nulls(expr: &FloatExpr) -> bool {
         | FloatExpr::NormInv(_)
         | FloatExpr::CastIntExpr(_)
         | FloatExpr::CastInt32Expr(_)
-        | FloatExpr::CastF32Expr(_) => true,
+        | FloatExpr::CastF32Expr(_)
+        | FloatExpr::CastBoolExpr(_) => true,
         FloatExpr::Neg(e)
         | FloatExpr::Abs(e)
         | FloatExpr::Sqrt(e)
@@ -241,7 +243,10 @@ fn float_needs_dynamic_nulls(expr: &FloatExpr) -> bool {
 
 fn int_needs_dynamic_nulls(expr: &IntExpr) -> bool {
     match expr {
-        IntExpr::Case { .. } | IntExpr::Coalesce(_) | IntExpr::CastInt32Expr(_) => true,
+        IntExpr::Case { .. }
+        | IntExpr::Coalesce(_)
+        | IntExpr::CastInt32Expr(_)
+        | IntExpr::CastBoolExpr(_) => true,
         IntExpr::Neg(e) | IntExpr::Abs(e) => int_needs_dynamic_nulls(e),
         IntExpr::Binary { left, right, .. } => {
             int_needs_dynamic_nulls(left) || int_needs_dynamic_nulls(right)
@@ -683,6 +688,23 @@ pub(super) fn eval_f64_vec(
     }
 }
 
+fn trits_to_f64(trits: &[u8]) -> (Vec<f64>, Option<NullBuffer>) {
+    let has_null = trits.contains(&2);
+    let vals = trits
+        .iter()
+        .map(|&t| if t == 1 { 1.0 } else { 0.0 })
+        .collect();
+    let nulls = has_null.then(|| trits.iter().map(|&t| t != 2).collect::<NullBuffer>());
+    (vals, nulls)
+}
+
+fn trits_to_i64(trits: &[u8]) -> (Vec<i64>, Option<NullBuffer>) {
+    let has_null = trits.contains(&2);
+    let vals = trits.iter().map(|&t| i64::from(t == 1)).collect();
+    let nulls = has_null.then(|| trits.iter().map(|&t| t != 2).collect::<NullBuffer>());
+    (vals, nulls)
+}
+
 #[allow(
     clippy::cast_precision_loss,
     reason = "SQL CAST(Int64 AS DOUBLE) uses IEEE-754 i64-to-f64 conversion"
@@ -738,6 +760,7 @@ fn eval_f64_dynamic_slice(
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
         FloatExpr::NormInv(arg) => norminv::eval_norminv_slice(arg, batch, range),
+        FloatExpr::CastBoolExpr(inner) => Ok(trits_to_f64(&eval_bool_trits(inner, batch, range)?)),
         FloatExpr::Case {
             branches,
             else_expr,
@@ -1034,6 +1057,28 @@ fn eval_i64_dynamic_arith_slice(
     }
 }
 
+fn eval_cast_bool_to_i64_slice(
+    inner: &BoolExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    if let BoolExpr::Col(idx) = inner {
+        let col = batch
+            .column(*idx)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+            .expect("validated Boolean column");
+        let vals: Vec<i64> = col
+            .values()
+            .slice(range.start, range.len())
+            .iter()
+            .map(i64::from)
+            .collect();
+        return Ok((vals, slice_col_nulls(batch, *idx, range)));
+    }
+    Ok(trits_to_i64(&eval_bool_trits(inner, batch, range)?))
+}
+
 fn eval_i64_dynamic_slice(
     expr: &IntExpr,
     batch: &RecordBatch,
@@ -1049,6 +1094,7 @@ fn eval_i64_dynamic_slice(
             let (v, n) = eval_i32_array_slice(inner, batch, range)?;
             Ok((v.into_iter().map(i64::from).collect(), n))
         }
+        IntExpr::CastBoolExpr(inner) => eval_cast_bool_to_i64_slice(inner, batch, range),
         other => eval_i64_dynamic_arith_slice(other, batch, range),
     }
 }
@@ -1329,6 +1375,9 @@ fn eval_f64_dynamic_sel(
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
         FloatExpr::NormInv(arg) => norminv::eval_norminv_sel(arg, batch, sel),
+        FloatExpr::CastBoolExpr(inner) => {
+            Ok(trits_to_f64(&eval_bool_trits_sel(inner, batch, sel)?))
+        }
         FloatExpr::Case {
             branches,
             else_expr,
@@ -1500,6 +1549,7 @@ fn eval_i64_dynamic_sel(
             let (v, n) = eval_i32_array_sel(inner, batch, sel)?;
             Ok((v.into_iter().map(i64::from).collect(), n))
         }
+        IntExpr::CastBoolExpr(inner) => Ok(trits_to_i64(&eval_bool_trits_sel(inner, batch, sel)?)),
         other => eval_i64_dynamic_arith_sel(other, batch, sel),
     }
 }

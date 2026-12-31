@@ -1034,6 +1034,65 @@ fn history_entity_key(
         .collect()
 }
 
+fn append_shared_history(
+    values: &mut VecDeque<Option<f64>>,
+    shared: &super::super::history::SharedBatchRows,
+    input_index: usize,
+    window: usize,
+    work: &mut DecayWork,
+) -> Result<()> {
+    let source = shared
+        .batch
+        .column(input_index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| internal_error("columnar decay history is not Float64"))?;
+    for row in shared.rows.iter() {
+        work.add(RollingWork::DecayReferenceHistorySamples, 1);
+        let value = source
+            .is_valid(row)
+            .then(|| source.value(row))
+            .filter(|v| !v.is_nan());
+        push_history(values, value, window);
+    }
+    Ok(())
+}
+
+fn append_chunk_history(
+    values: &mut VecDeque<Option<f64>>,
+    chunk: super::super::history::HistoryChunkRef<'_>,
+    input_index: usize,
+    window: usize,
+    work: &mut DecayWork,
+) -> Result<()> {
+    match chunk {
+        super::super::history::HistoryChunkRef::Scalar(rows) => {
+            for row in rows {
+                let ScalarValue::Float64(value) = &row[input_index] else {
+                    return Err(internal_error("decay history is not Float64"));
+                };
+                work.add(RollingWork::DecayReferenceHistorySamples, 1);
+                push_history(values, value.filter(|value| !value.is_nan()), window);
+            }
+        }
+        super::super::history::HistoryChunkRef::Columnar(record) => {
+            let source = record
+                .column(input_index)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| internal_error("columnar decay history is not Float64"))?;
+            for value in source {
+                work.add(RollingWork::DecayReferenceHistorySamples, 1);
+                push_history(values, value.filter(|value| !value.is_nan()), window);
+            }
+        }
+        super::super::history::HistoryChunkRef::Shared(shared) => {
+            append_shared_history(values, shared, input_index, window, work)?;
+        }
+    }
+    Ok(())
+}
+
 fn append_history(
     values: &mut VecDeque<Option<f64>>,
     history: &super::super::EntityRollingState,
@@ -1042,28 +1101,7 @@ fn append_history(
     work: &mut DecayWork,
 ) -> Result<()> {
     for chunk in history.retained_chunks() {
-        match chunk {
-            super::super::history::HistoryChunkRef::Scalar(rows) => {
-                for row in rows {
-                    let ScalarValue::Float64(value) = &row[input_index] else {
-                        return Err(internal_error("decay history is not Float64"));
-                    };
-                    work.add(RollingWork::DecayReferenceHistorySamples, 1);
-                    push_history(values, value.filter(|value| !value.is_nan()), window);
-                }
-            }
-            super::super::history::HistoryChunkRef::Columnar(record) => {
-                let source = record
-                    .column(input_index)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| internal_error("columnar decay history is not Float64"))?;
-                for value in source {
-                    work.add(RollingWork::DecayReferenceHistorySamples, 1);
-                    push_history(values, value.filter(|value| !value.is_nan()), window);
-                }
-            }
-        }
+        append_chunk_history(values, chunk, input_index, window, work)?;
     }
     Ok(())
 }

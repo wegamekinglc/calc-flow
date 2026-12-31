@@ -56,6 +56,7 @@ pub(crate) enum FloatExpr {
     CastIntExpr(Box<IntExpr>),
     CastInt32Expr(Box<Int32Expr>),
     CastF32Expr(Box<Float32Expr>),
+    CastBoolExpr(Box<BoolExpr>),
     Lit(f64),
     Null,
     Neg(Box<Self>),
@@ -115,6 +116,7 @@ pub(crate) enum IntExpr {
     CastInt32(usize),
     CastUInt32(usize),
     CastInt32Expr(Box<Int32Expr>),
+    CastBoolExpr(Box<BoolExpr>),
     Lit(i64),
     Null,
     Neg(Box<Self>),
@@ -154,6 +156,7 @@ pub(crate) enum Int32Expr {
 #[derive(Clone, Debug)]
 pub(crate) enum UIntExpr {
     Col(usize),
+    CastIntExpr(Box<IntExpr>),
     Lit(u64),
     Null,
     Binary {
