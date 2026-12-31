@@ -2280,3 +2280,105 @@ fn p9_s31_dense_dimension_and_lookup_exceed_4096_keys() {
         "BucketLookup should remain dense for 8,192 keys instead of falling back to BTreeMap"
     );
 }
+
+fn hot_band_input(
+    rows: usize,
+    seq_start: u64,
+    time_start: i64,
+    price_scale: f64,
+    retain: bool,
+) -> Incoming {
+    use datafusion::arrow::array::{Float64Array, UInt64Array};
+    let seqs: Vec<u64> = (seq_start..seq_start + rows as u64).collect();
+    let prices: Vec<f64> = (0..rows)
+        .map(|i| (f64::from(u32::try_from(i % 17).unwrap()) + 1.0) * price_scale)
+        .collect();
+    let record = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("price", DataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(seqs)) as ArrayRef,
+            Arc::new(Float64Array::from(prices)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let groups = vec![GroupId::new(0).unwrap(); rows];
+    let times: Vec<i64> = (0..rows)
+        .map(|i| time_start + i64::try_from(i).unwrap())
+        .collect();
+    let row_ids: Vec<u64> = (seq_start..seq_start + rows as u64).collect();
+    incoming(
+        &record,
+        groups,
+        &times,
+        &row_ids,
+        vec![retain; rows],
+        seq_start + rows as u64,
+    )
+}
+
+fn hot_band_output(schema: &Arc<Schema>, budget: EdgeBudget) -> RunOutputContext<'_> {
+    let mut ctx = RunOutputContext::new(schema, None, 2, budget);
+    ctx.product = Some(super::HotProjection {
+        sequence: 0,
+        right_sequence: Some(2),
+        left_price: 1,
+        right_price: 3,
+    });
+    ctx
+}
+
+fn hot_band_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("sequence", DataType::UInt64, false),
+        Field::new("right_sequence", DataType::UInt64, false),
+        Field::new("value", DataType::Float64, false),
+    ]))
+}
+
+#[test]
+fn p11_s40_hot_projection_straddling_two_runs_reuses_two_slot_cache() {
+    let mut state = RunState::new(
+        "p11-s40-two-slot",
+        JoinStateLimits::new(100_000, 1 << 30, 1_000_000).unwrap(),
+        JoinTimeBounds::from_micros(100, 100).unwrap(),
+    )
+    .unwrap();
+    let schema = hot_band_schema();
+    let output = hot_band_output(&schema, EdgeBudget::new(64_000, 64 << 20).unwrap());
+    // Seed two separate left runs so every right row straddles both runs.
+    state
+        .apply_checked(
+            JoinSide::Left,
+            hot_band_input(4, 0, 0, 2.0, true),
+            output,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    state
+        .apply_checked(
+            JoinSide::Left,
+            hot_band_input(4, 4, 4, 2.0, true),
+            output,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    super::runs::reset_projected_operand_reads();
+    let batches = state
+        .apply_checked(
+            JoinSide::Right,
+            hot_band_input(64, 100, 4, 3.0, false),
+            output,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_rows(), 512);
+    assert_eq!(
+        super::runs::projected_operand_reads(),
+        2,
+        "2-slot cache should read each straddled run operand slice only once"
+    );
+}
