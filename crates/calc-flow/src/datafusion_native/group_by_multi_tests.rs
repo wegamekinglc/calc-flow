@@ -349,7 +349,7 @@ async fn p11_s42_periodic_date_bin_window_sum_matches_datafusion_across_batch_bo
     use std::sync::atomic::Ordering;
 
     let entities = 64_usize;
-    let ticks = 2_048_usize; // 2 * 65_536 rows; 10-tick bins straddle the 65_536-row boundary.
+    let ticks = 4_096_usize; // 4 * 65_536 rows (>= 256_000 parallel monotonic check); 10-tick bins straddle boundaries.
     let rows = entities * ticks;
     let schema = Arc::new(Schema::new(vec![
         Field::new("symbol", DataType::Utf8, false),
@@ -379,7 +379,7 @@ async fn p11_s42_periodic_date_bin_window_sum_matches_datafusion_across_batch_bo
     )
     .unwrap();
     let batch = Batch::table(
-        vec![rec.slice(0, 65_536), rec.slice(65_536, 65_536)],
+        (0..4).map(|k| rec.slice(k * 65_536, 65_536)).collect(),
         BatchMetadata::default(),
     )
     .unwrap();
