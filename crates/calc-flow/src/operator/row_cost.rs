@@ -116,6 +116,15 @@ impl Offsets<'_> {
             Self::Wide(offsets) => offset_width(offsets),
         }
     }
+
+    pub(crate) fn value_width(&self, row: usize) -> usize {
+        match self {
+            Self::Narrow(offsets) => usize::try_from(offsets[row + 1] - offsets[row])
+                .expect("validated Arrow offsets fit the address space"),
+            Self::Wide(offsets) => usize::try_from(offsets[row + 1] - offsets[row])
+                .expect("validated Arrow offsets fit the address space"),
+        }
+    }
 }
 
 fn offset_width<O: OffsetSizeTrait>(offsets: &[O]) -> usize {
@@ -146,7 +155,7 @@ impl<'a> ColumnCharges<'a> {
         Ok(true)
     }
 
-    fn read(record: &'a RecordBatch) -> Result<Option<Self>> {
+    pub(crate) fn read(record: &'a RecordBatch) -> Result<Option<Self>> {
         let mut charges = Self::default();
         for column in record.columns() {
             if !charges.add_flat_column(column.as_ref())? {

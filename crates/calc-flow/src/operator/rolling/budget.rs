@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use datafusion::arrow::datatypes::DataType;
 
-use super::history::HistoryChunkRef;
+use super::history::{HistoryChunkRef, SharedRowIndex};
 use super::{
     BTreeMap, BufferedRow, CompiledRollingSpec, EntityRollingState, HistoryUpdates, KeyValue,
     RecordBatch, Result, RollingHistories, RollingMetricsRecorder, RollingWork, RollingWorkBatch,
@@ -185,6 +185,115 @@ pub(super) fn columnar_history_charge(
     ordered_record_charge(record, node)
 }
 
+/// Precomputed per-row fixed charge + column references for one compact shared
+/// retained batch so per-entity charges match `ordered_record_charge` to the byte.
+pub(super) struct SharedBatchCostSpec<'a> {
+    per_row_fixed: u64,
+    charges: super::super::row_cost::ColumnCharges<'a>,
+}
+
+fn schema_timezone_bytes(record: &RecordBatch, node: &str) -> Result<u64> {
+    record
+        .schema()
+        .fields()
+        .iter()
+        .try_fold(0_u64, |total, field| {
+            let DataType::Timestamp(_, Some(timezone)) = field.data_type() else {
+                return Ok::<_, super::CalcFlowError>(total);
+            };
+            total
+                .checked_add(charged_usize(timezone.len(), node)?)
+                .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))
+        })
+}
+
+fn variable_rows_bytes(
+    variable: &[super::super::row_cost::Offsets<'_>],
+    rows: &SharedRowIndex,
+    node: &str,
+) -> Result<usize> {
+    let mut extra = 0_usize;
+    for offsets in variable {
+        for row in rows.iter() {
+            extra = extra
+                .checked_add(offsets.value_width(row))
+                .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))?;
+        }
+    }
+    Ok(extra)
+}
+
+fn validity_rows_bytes(
+    validity: &[&datafusion::arrow::buffer::NullBuffer],
+    rows: &SharedRowIndex,
+    node: &str,
+) -> Result<usize> {
+    let mut extra = 0_usize;
+    for nulls in validity {
+        for row in rows.iter() {
+            extra = extra
+                .checked_add(usize::from(!nulls.is_valid(row)))
+                .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))?;
+        }
+    }
+    Ok(extra)
+}
+
+fn per_row_fixed_bytes(record: &RecordBatch, fixed: usize, node: &str) -> Result<u64> {
+    let timezone_bytes = schema_timezone_bytes(record, node)?;
+    let cols_bytes = charged_usize(size_of::<ScalarValue>(), node)?
+        .checked_mul(charged_usize(record.num_columns(), node)?)
+        .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))?;
+    let fixed_bytes = charged_usize(fixed, node)?;
+    256_u64
+        .checked_add(cols_bytes)
+        .and_then(|total| total.checked_add(timezone_bytes))
+        .and_then(|total| total.checked_add(fixed_bytes))
+        .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))
+}
+
+impl<'a> SharedBatchCostSpec<'a> {
+    pub(super) fn new(record: &'a RecordBatch, node: &str) -> Result<Option<Self>> {
+        let Some(mut charges) = super::super::row_cost::ColumnCharges::read(record)? else {
+            return Ok(None);
+        };
+        charges.validity.retain(|mask| mask.null_count() != 0);
+        let per_row_fixed = per_row_fixed_bytes(record, charges.fixed, node)?;
+        Ok(Some(Self {
+            per_row_fixed,
+            charges,
+        }))
+    }
+
+    pub(super) fn charge_for(&self, rows: &SharedRowIndex, node: &str) -> Result<StateCharge> {
+        let count = charged_usize(rows.len(), node)?;
+        let var_bytes = variable_rows_bytes(&self.charges.variable, rows, node)?;
+        let null_bytes = validity_rows_bytes(&self.charges.validity, rows, node)?;
+        let extra = var_bytes
+            .checked_add(null_bytes)
+            .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))?;
+        let bytes = self
+            .per_row_fixed
+            .checked_mul(count)
+            .and_then(|base| base.checked_add(charged_usize(extra, node).ok()?))
+            .ok_or_else(|| operator_error(node, "rolling state byte charge overflowed"))?;
+        Ok(StateCharge { rows: count, bytes })
+    }
+}
+
+pub(super) fn shared_rows_charge(
+    record: &RecordBatch,
+    rows: &SharedRowIndex,
+    node: &str,
+) -> Result<StateCharge> {
+    let Some(spec) = SharedBatchCostSpec::new(record, node)? else {
+        return Err(super::internal_error(
+            "shared columnar history has unsupported state charge",
+        ));
+    };
+    spec.charge_for(rows, node)
+}
+
 pub(super) fn ordered_buffer_record_charge(
     record: &RecordBatch,
     compiled: &CompiledRollingSpec,
@@ -252,6 +361,28 @@ pub(super) fn history_entity_charge_snapshot(
     history_entity_charge_snapshot_with_work(key, state, node, &mut RollingWorkBatch::new(None))
 }
 
+fn chunk_retained_charge(
+    chunk: HistoryChunkRef<'_>,
+    node: &str,
+    work: &mut RollingWorkBatch<'_>,
+) -> Result<StateCharge> {
+    match chunk {
+        HistoryChunkRef::Scalar(rows) => {
+            rows.iter().try_fold(StateCharge::default(), |acc, row| {
+                acc.checked_add(scalar_history_row_charge(row, node, work)?, node)
+            })
+        }
+        HistoryChunkRef::Columnar(record) => columnar_history_charge(record, node, work)?
+            .ok_or_else(|| {
+                super::internal_error("rolling columnar history has unsupported state charge")
+            }),
+        HistoryChunkRef::Shared(shared) => {
+            work.add(RollingWork::HistoryChargeColumnarChunks, 1);
+            Ok(shared.charge)
+        }
+    }
+}
+
 pub(super) fn history_entity_charge_snapshot_with_work(
     key: &[Option<KeyValue>],
     state: &EntityRollingState,
@@ -261,22 +392,8 @@ pub(super) fn history_entity_charge_snapshot_with_work(
     let metadata = history_metadata_charge(key, &state.windows, &state.indicators, node)?;
     let mut retained = StateCharge::default();
     for chunk in state.retained_chunks() {
-        match chunk {
-            HistoryChunkRef::Scalar(rows) => {
-                for row in rows {
-                    retained =
-                        retained.checked_add(scalar_history_row_charge(row, node, work)?, node)?;
-                }
-            }
-            HistoryChunkRef::Columnar(record) => {
-                let Some(next) = columnar_history_charge(record, node, work)? else {
-                    return Err(super::internal_error(
-                        "rolling columnar history has unsupported state charge",
-                    ));
-                };
-                retained = retained.checked_add(next, node)?;
-            }
-        }
+        let next = chunk_retained_charge(chunk, node, work)?;
+        retained = retained.checked_add(next, node)?;
     }
     Ok(HistoryCharge { retained, metadata })
 }

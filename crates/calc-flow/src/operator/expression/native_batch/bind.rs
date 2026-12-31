@@ -462,6 +462,23 @@ fn map_int_arith(op: &BinaryOperator) -> Option<IntArith> {
     }
 }
 
+fn bind_u64_cast_int(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
+    let Expr::Cast {
+        expr,
+        data_type,
+        format: None,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if !is_uint64_type(data_type) {
+        return None;
+    }
+    let (inner, nullable) = bind_int(expr, input)?;
+    Some((UIntExpr::CastIntExpr(Box::new(inner)), nullable))
+}
+
 fn bind_u64_col_or_lit(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> {
     let expr = unwrap_nested(expr);
     if let Some(name) = column_ident(expr) {
@@ -469,7 +486,10 @@ fn bind_u64_col_or_lit(expr: &Expr, input: &Schema) -> Option<(UIntExpr, bool)> 
         return (field.data_type() == &DataType::UInt64)
             .then_some((UIntExpr::Col(idx), field.is_nullable()));
     }
-    parse_u64_literal(expr).map(|v| (UIntExpr::Lit(v), false))
+    if let Some(v) = parse_u64_literal(expr) {
+        return Some((UIntExpr::Lit(v), false));
+    }
+    bind_u64_cast_int(expr, input)
 }
 
 fn map_u64_cmp_arith(op: &BinaryOperator) -> Option<UIntArith> {
@@ -713,6 +733,7 @@ fn bind_cast_double_col(idx: usize, field: &Field) -> Option<(FloatExpr, bool)> 
         DataType::Int32 => FloatExpr::CastInt32(idx),
         DataType::UInt64 => FloatExpr::CastUInt64(idx),
         DataType::UInt32 => FloatExpr::CastUInt32(idx),
+        DataType::Boolean => FloatExpr::CastBoolExpr(Box::new(BoolExpr::Col(idx))),
         _ => return None,
     };
     Some((expr, field.is_nullable()))
@@ -741,6 +762,9 @@ fn bind_cast_double_expr(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool
     }
     if let Some((e, n)) = bind_int(expr, input) {
         return Some((FloatExpr::CastIntExpr(Box::new(e)), n));
+    }
+    if let Some((e, n)) = bind_bool(expr, input) {
+        return Some((FloatExpr::CastBoolExpr(Box::new(e)), n));
     }
     bind_float(expr, input)
 }
@@ -1081,21 +1105,30 @@ fn bind_int_compound(expr: &Expr, input: &Schema) -> Option<(IntExpr, bool)> {
     }
 }
 
+fn bind_cast_int64_col(idx: usize, field: &Field) -> Option<(IntExpr, bool)> {
+    let expr = match field.data_type() {
+        DataType::Int64 => IntExpr::Col(idx),
+        DataType::Int32 => IntExpr::CastInt32(idx),
+        DataType::UInt32 => IntExpr::CastUInt32(idx),
+        DataType::Boolean => IntExpr::CastBoolExpr(Box::new(BoolExpr::Col(idx))),
+        _ => return None,
+    };
+    Some((expr, field.is_nullable()))
+}
+
 fn bind_cast_int64(expr: &Expr, input: &Schema) -> Option<(IntExpr, bool)> {
     if is_null_literal(expr) {
         return Some((IntExpr::Null, true));
     }
     if let Some(name) = column_ident(expr) {
         let (idx, field) = lookup_col(input, &name)?;
-        return match field.data_type() {
-            DataType::Int64 => Some((IntExpr::Col(idx), field.is_nullable())),
-            DataType::Int32 => Some((IntExpr::CastInt32(idx), field.is_nullable())),
-            DataType::UInt32 => Some((IntExpr::CastUInt32(idx), field.is_nullable())),
-            _ => None,
-        };
+        return bind_cast_int64_col(idx, field);
     }
     if let Some((e, n)) = bind_int32(expr, input) {
         return Some((IntExpr::CastInt32Expr(Box::new(e)), n));
+    }
+    if let Some((e, n)) = bind_bool(expr, input) {
+        return Some((IntExpr::CastBoolExpr(Box::new(e)), n));
     }
     bind_int(expr, input)
 }
@@ -1397,6 +1430,22 @@ fn bind_bool_func(func: &Function, input: &Schema) -> Option<(BoolExpr, bool)> {
     Some((BoolExpr::IsNan(Box::new(inner)), n))
 }
 
+fn simplify_bool_nan_guard(
+    branches: &[(BoolExpr, BoolExpr)],
+    else_expr: Option<&BoolExpr>,
+) -> Option<BoolExpr> {
+    let [(BoolExpr::IsNan(arg), BoolExpr::Lit(None))] = branches else {
+        return None;
+    };
+    let FloatExpr::CastBoolExpr(cast_inner) = arg.as_ref() else {
+        return None;
+    };
+    let (BoolExpr::Col(a), Some(BoolExpr::Col(b))) = (cast_inner.as_ref(), else_expr) else {
+        return None;
+    };
+    (a == b).then_some(BoolExpr::Col(*a))
+}
+
 fn bind_bool_case_or_coalesce(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
     match expr {
         Expr::Function(func) => bind_bool_func(func, input),
@@ -1414,6 +1463,9 @@ fn bind_bool_case_or_coalesce(expr: &Expr, input: &Schema) -> Option<(BoolExpr, 
                 bind_bool,
                 || BoolExpr::Lit(None),
             )?;
+            if let Some(simplified) = simplify_bool_nan_guard(&branches, else_expr.as_deref()) {
+                return Some((simplified, n));
+            }
             Some((
                 BoolExpr::Case {
                     branches,

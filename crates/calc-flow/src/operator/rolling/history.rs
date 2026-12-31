@@ -1,5 +1,7 @@
 //! Failure-atomic retained history appends shared by rolling stream paths.
 
+use std::sync::Arc;
+
 use datafusion::arrow::{
     array::{TimestampMicrosecondArray, UInt64Array},
     compute::take_record_batch,
@@ -221,12 +223,103 @@ impl RetentionPolicy {
     }
 }
 
+/// Compact ascending row selection into a shared retained `RecordBatch`.
+#[derive(Clone, Debug)]
+pub(super) enum SharedRowIndex {
+    Strided { start: u32, stride: u32, len: u32 },
+    List(Box<[u32]>),
+}
+
+fn try_strided_index(rows: &VecDeque<usize>, start: u32, len: u32) -> Option<SharedRowIndex> {
+    if len <= 1 {
+        return Some(SharedRowIndex::Strided {
+            start,
+            stride: 0,
+            len,
+        });
+    }
+    let step = rows[1].checked_sub(rows[0])?;
+    let stride = u32::try_from(step).ok()?;
+    rows.iter()
+        .enumerate()
+        .all(|(k, &row)| row == rows[0] + k * step)
+        .then_some(SharedRowIndex::Strided { start, stride, len })
+}
+
+impl SharedRowIndex {
+    pub(super) fn from_shifted(rows: &VecDeque<usize>, base: usize) -> Option<Self> {
+        let len = u32::try_from(rows.len()).ok()?;
+        let Some(&first_row) = rows.front() else {
+            return Some(Self::Strided {
+                start: 0,
+                stride: 0,
+                len: 0,
+            });
+        };
+        let start = u32::try_from(first_row.checked_sub(base)?).ok()?;
+        if let Some(strided) = try_strided_index(rows, start, len) {
+            return Some(strided);
+        }
+        let list = rows
+            .iter()
+            .map(|&row| row.checked_sub(base).and_then(|v| u32::try_from(v).ok()))
+            .collect::<Option<Box<[u32]>>>()?;
+        Some(Self::List(list))
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::Strided { len, .. } => *len as usize,
+            Self::List(list) => list.len(),
+        }
+    }
+
+    pub(super) fn get(&self, pos: usize) -> usize {
+        match self {
+            Self::Strided { start, stride, .. } => (*start as usize) + pos * (*stride as usize),
+            Self::List(list) => list[pos] as usize,
+        }
+    }
+
+    pub(super) fn advance(&self, discard: usize) -> Self {
+        match self {
+            Self::Strided { start, stride, len } => {
+                let d = u32::try_from(discard).expect("discard fits u32");
+                Self::Strided {
+                    start: start + d * stride,
+                    stride: *stride,
+                    len: len - d,
+                }
+            }
+            Self::List(list) => Self::List(list[discard..].into()),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len()).map(|pos| self.get(pos))
+    }
+}
+
+/// Multiple entities sharing one compact retained `RecordBatch` with exact
+/// precomputed per-entity logical charge.
+#[derive(Clone, Debug)]
+pub(super) struct SharedBatchRows {
+    pub(super) batch: Arc<RecordBatch>,
+    pub(super) rows: SharedRowIndex,
+    pub(super) charge: StateCharge,
+}
+
+pub(super) enum PreparedFront {
+    Columnar(RecordBatch),
+    Shared(SharedBatchRows),
+}
+
 /// Stage only newly retained rows. Existing tails remain owned and untouched
 /// until all output chunks have been emitted successfully.
 pub(super) struct RetainedHistoryAppend {
     pub(super) entity: Vec<Option<KeyValue>>,
     pub(super) rows: RetainedRows,
-    pub(super) prepared_front: Option<RecordBatch>,
+    pub(super) prepared_front: Option<PreparedFront>,
     pub(super) transition_count: u64,
     pub(super) discarded_rows: usize,
     pub(super) windows: Vec<WindowState>,
@@ -238,6 +331,7 @@ type ScalarRows = VecDeque<Vec<ScalarValue>>;
 #[derive(Clone, Debug)]
 pub(super) enum RetainedRows {
     Columnar(RecordBatch),
+    Shared(SharedBatchRows),
     Scalar(ScalarRows),
 }
 
@@ -245,6 +339,7 @@ impl RetainedRows {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Columnar(record) => record.num_rows(),
+            Self::Shared(shared) => shared.rows.len(),
             Self::Scalar(rows) => rows.len(),
         }
     }
@@ -252,6 +347,7 @@ impl RetainedRows {
     pub(super) fn as_ref(&self) -> HistoryChunkRef<'_> {
         match self {
             Self::Columnar(record) => HistoryChunkRef::Columnar(record),
+            Self::Shared(shared) => HistoryChunkRef::Shared(shared),
             Self::Scalar(rows) => HistoryChunkRef::Scalar(rows),
         }
     }
@@ -261,6 +357,7 @@ impl RetainedRows {
 pub(super) enum HistoryChunkRef<'a> {
     Scalar(&'a ScalarRows),
     Columnar(&'a RecordBatch),
+    Shared(&'a SharedBatchRows),
 }
 
 impl HistoryChunkRef<'_> {
@@ -268,6 +365,7 @@ impl HistoryChunkRef<'_> {
         match self {
             Self::Scalar(rows) => rows.len(),
             Self::Columnar(record) => record.num_rows(),
+            Self::Shared(shared) => shared.rows.len(),
         }
     }
 
@@ -295,6 +393,26 @@ impl HistoryChunkRef<'_> {
                     .values()
                     .partition_point(|&time| i128::from(time) <= bound))
             }
+            Self::Shared(shared) => {
+                let times = shared
+                    .batch
+                    .column(compiled.event_time_index)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .ok_or_else(|| internal_error("retained rolling timestamp type changed"))?;
+                let values = times.values();
+                let mut lo = 0_usize;
+                let mut hi = shared.rows.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if i128::from(values[shared.rows.get(mid)]) <= bound {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Ok(lo)
+            }
         }
     }
 }
@@ -313,12 +431,78 @@ pub(super) struct ColumnarHistory {
     pub(super) rows: usize,
 }
 
+fn prepare_columnar_front(
+    record: &RecordBatch,
+    count: usize,
+    node_id: &str,
+) -> Result<PreparedFront> {
+    let retained = record.slice(count, record.num_rows() - count);
+    let Some(logical_bytes) = crate::operator::row_cost::RowCosts::try_total(&retained)? else {
+        return Err(internal_error(
+            "columnar history has unsupported row charges",
+        ));
+    };
+    let backing_bytes = retained.columns().iter().fold(0_usize, |bytes, column| {
+        bytes.saturating_add(column.get_buffer_memory_size())
+    });
+    // Compact geometrically by bytes, not rows: one evicted string can
+    // own almost the whole buffer. The small-buffer floor avoids a
+    // fresh allocation for every single-row append to a short window.
+    if backing_bytes <= logical_bytes.saturating_mul(2).max(4_096) {
+        return Ok(PreparedFront::Columnar(retained));
+    }
+    let indices = UInt64Array::from_iter_values(
+        (0..retained.num_rows())
+            .map(|index| u64::try_from(index).expect("Arrow row index fits u64")),
+    );
+    take_record_batch(&retained, &indices)
+        .map(PreparedFront::Columnar)
+        .map_err(|error| operator_error(node_id, &error.to_string()))
+}
+
+fn prepare_shared_front(
+    shared: &SharedBatchRows,
+    count: usize,
+    node_id: &str,
+) -> Result<PreparedFront> {
+    let remaining = shared.rows.advance(count);
+    let charge = budget::shared_rows_charge(&shared.batch, &remaining, node_id)?;
+    if Arc::strong_count(&shared.batch) == 1 {
+        let backing_bytes = shared
+            .batch
+            .columns()
+            .iter()
+            .fold(0_usize, |bytes, column| {
+                bytes.saturating_add(column.get_buffer_memory_size())
+            });
+        let logical_cap = usize::try_from(charge.bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2)
+            .max(4_096);
+        if backing_bytes > logical_cap {
+            let indices = UInt64Array::from_iter_values(
+                remaining
+                    .iter()
+                    .map(|row| u64::try_from(row).expect("Arrow row index fits u64")),
+            );
+            return take_record_batch(&shared.batch, &indices)
+                .map(PreparedFront::Columnar)
+                .map_err(|error| operator_error(node_id, &error.to_string()));
+        }
+    }
+    Ok(PreparedFront::Shared(SharedBatchRows {
+        batch: Arc::clone(&shared.batch),
+        rows: remaining,
+        charge,
+    }))
+}
+
 impl ColumnarHistory {
     pub(super) fn prepare_discard_front(
         &self,
         mut count: usize,
         node_id: &str,
-    ) -> Result<Option<RecordBatch>> {
+    ) -> Result<Option<PreparedFront>> {
         if count == 0 {
             return Ok(None);
         }
@@ -330,46 +514,32 @@ impl ColumnarHistory {
                 }
                 continue;
             }
-            let RetainedRows::Columnar(record) = chunk else {
-                return Ok(None);
+            return match chunk {
+                RetainedRows::Columnar(record) => {
+                    prepare_columnar_front(record, count, node_id).map(Some)
+                }
+                RetainedRows::Shared(shared) => {
+                    prepare_shared_front(shared, count, node_id).map(Some)
+                }
+                RetainedRows::Scalar(_) => Ok(None),
             };
-            let retained = record.slice(count, record.num_rows() - count);
-            let Some(logical_bytes) = crate::operator::row_cost::RowCosts::try_total(&retained)?
-            else {
-                return Err(internal_error(
-                    "columnar history has unsupported row charges",
-                ));
-            };
-            let backing_bytes = retained.columns().iter().fold(0_usize, |bytes, column| {
-                bytes.saturating_add(column.get_buffer_memory_size())
-            });
-            // Compact geometrically by bytes, not rows: one evicted string can
-            // own almost the whole buffer. The small-buffer floor avoids a
-            // fresh allocation for every single-row append to a short window.
-            if backing_bytes <= logical_bytes.saturating_mul(2).max(4_096) {
-                return Ok(Some(retained));
-            }
-            let indices = UInt64Array::from_iter_values(
-                (0..retained.num_rows())
-                    .map(|index| u64::try_from(index).expect("Arrow row index fits u64")),
-            );
-            return take_record_batch(&retained, &indices)
-                .map(Some)
-                .map_err(|error| operator_error(node_id, &error.to_string()));
         }
         Ok(None)
     }
 
-    fn discard_front(&mut self, mut count: usize, prepared_front: Option<RecordBatch>) {
+    fn discard_front(&mut self, mut count: usize, prepared_front: Option<PreparedFront>) {
         self.rows -= count;
         while count > 0 {
             let chunk = self.records.pop_front().expect("retained rows are present");
             let rows = chunk.len();
             if count < rows {
                 let retained = match chunk {
-                    RetainedRows::Columnar(_) => RetainedRows::Columnar(
-                        prepared_front.expect("partial history discard was prepared"),
-                    ),
+                    RetainedRows::Columnar(_) | RetainedRows::Shared(_) => {
+                        match prepared_front.expect("partial history discard was prepared") {
+                            PreparedFront::Columnar(record) => RetainedRows::Columnar(record),
+                            PreparedFront::Shared(shared) => RetainedRows::Shared(shared),
+                        }
+                    }
                     RetainedRows::Scalar(mut values) => {
                         for _ in 0..count {
                             values.pop_front();
@@ -401,7 +571,7 @@ impl ColumnarHistory {
     pub(super) fn has_columnar(&self) -> bool {
         self.records
             .iter()
-            .any(|chunk| matches!(chunk, RetainedRows::Columnar(_)))
+            .any(|chunk| matches!(chunk, RetainedRows::Columnar(_) | RetainedRows::Shared(_)))
     }
 
     fn prepare_materialize(
@@ -412,17 +582,31 @@ impl ColumnarHistory {
     ) -> Result<Vec<Option<ScalarRows>>> {
         self.records
             .iter()
-            .map(|chunk| {
-                let RetainedRows::Columnar(record) = chunk else {
-                    return Ok(None);
-                };
-                let mut rows = VecDeque::with_capacity(record.num_rows());
-                for index in 0..record.num_rows() {
-                    rows.push_back(read_buffered_row(record, index, compiled, node_id)?.values);
-                    work.add(RollingWork::HistoryRowsMaterialized, 1);
-                    work.add(RollingWork::ScalarValueConversions, record.num_columns());
+            .map(|chunk| match chunk {
+                RetainedRows::Scalar(_) => Ok(None),
+                RetainedRows::Columnar(record) => {
+                    let mut rows = VecDeque::with_capacity(record.num_rows());
+                    for index in 0..record.num_rows() {
+                        rows.push_back(read_buffered_row(record, index, compiled, node_id)?.values);
+                        work.add(RollingWork::HistoryRowsMaterialized, 1);
+                        work.add(RollingWork::ScalarValueConversions, record.num_columns());
+                    }
+                    Ok(Some(rows))
                 }
-                Ok(Some(rows))
+                RetainedRows::Shared(shared) => {
+                    let mut rows = VecDeque::with_capacity(shared.rows.len());
+                    for index in shared.rows.iter() {
+                        rows.push_back(
+                            read_buffered_row(&shared.batch, index, compiled, node_id)?.values,
+                        );
+                        work.add(RollingWork::HistoryRowsMaterialized, 1);
+                        work.add(
+                            RollingWork::ScalarValueConversions,
+                            shared.batch.num_columns(),
+                        );
+                    }
+                    Ok(Some(rows))
+                }
             })
             .collect()
     }
@@ -432,7 +616,7 @@ impl ColumnarHistory {
         for (chunk, prepared) in std::mem::take(&mut self.records).into_iter().zip(prepared) {
             match chunk {
                 RetainedRows::Scalar(rows) => target.extend(rows),
-                RetainedRows::Columnar(_) => {
+                RetainedRows::Columnar(_) | RetainedRows::Shared(_) => {
                     target.extend(prepared.expect("columnar conversion was prepared"));
                 }
             }
@@ -555,7 +739,11 @@ impl RetainedHistoryAppend {
                 budget::columnar_history_charge(record, node, work)?
                     .ok_or_else(|| internal_error("columnar tail has unsupported charge"))
             }
-            RetainedRows::Columnar(_) => Ok(StateCharge::default()),
+            RetainedRows::Shared(shared) if shared.rows.len() != 0 => {
+                work.add(RollingWork::HistoryChargeColumnarChunks, 1);
+                Ok(shared.charge)
+            }
+            RetainedRows::Columnar(_) | RetainedRows::Shared(_) => Ok(StateCharge::default()),
             RetainedRows::Scalar(rows) => {
                 rows.iter().try_fold(StateCharge::default(), |charge, row| {
                     charge.checked_add(budget::scalar_history_row_charge(row, node, work)?, node)
@@ -588,11 +776,81 @@ impl RetainedHistoryAppend {
     }
 }
 
+fn prepared_front_charge(
+    front: &PreparedFront,
+    node: &str,
+    work: &mut RollingWorkBatch<'_>,
+) -> Result<StateCharge> {
+    match front {
+        PreparedFront::Columnar(record) => budget::columnar_history_charge(record, node, work)?
+            .ok_or_else(|| internal_error("columnar history has unsupported charge")),
+        PreparedFront::Shared(shared) => {
+            work.add(RollingWork::HistoryChargeColumnarChunks, 1);
+            Ok(shared.charge)
+        }
+    }
+}
+
+fn partial_discard_delta(
+    original: StateCharge,
+    rows: usize,
+    discard: usize,
+    prepared_front: Option<&PreparedFront>,
+    node: &str,
+    work: &mut RollingWorkBatch<'_>,
+) -> Result<StateCharge> {
+    if discard >= rows {
+        return Ok(original);
+    }
+    let front = prepared_front.expect("partial discard has a prepared front");
+    original.checked_sub(prepared_front_charge(front, node, work)?)
+}
+
+fn chunk_discarded_charge(
+    chunk: &RetainedRows,
+    discard: usize,
+    prepared_front: Option<&PreparedFront>,
+    node: &str,
+    work: &mut RollingWorkBatch<'_>,
+) -> Result<StateCharge> {
+    match chunk {
+        RetainedRows::Scalar(values) => values
+            .iter()
+            .take(discard)
+            .try_fold(StateCharge::default(), |acc, row| {
+                acc.checked_add(budget::scalar_history_row_charge(row, node, work)?, node)
+            }),
+        RetainedRows::Columnar(record) => {
+            let original = budget::columnar_history_charge(record, node, work)?
+                .ok_or_else(|| internal_error("columnar history has unsupported charge"))?;
+            partial_discard_delta(
+                original,
+                record.num_rows(),
+                discard,
+                prepared_front,
+                node,
+                work,
+            )
+        }
+        RetainedRows::Shared(shared) => {
+            work.add(RollingWork::HistoryChargeColumnarChunks, 1);
+            partial_discard_delta(
+                shared.charge,
+                shared.rows.len(),
+                discard,
+                prepared_front,
+                node,
+                work,
+            )
+        }
+    }
+}
+
 impl ColumnarHistory {
     fn discarded_charge(
         &self,
         mut discard: usize,
-        prepared_front: Option<&RecordBatch>,
+        prepared_front: Option<&PreparedFront>,
         node: &str,
         work: &mut RollingWorkBatch<'_>,
     ) -> Result<StateCharge> {
@@ -602,29 +860,9 @@ impl ColumnarHistory {
                 break;
             }
             let rows = chunk.len();
-            if let RetainedRows::Scalar(values) = chunk {
-                for row in values.iter().take(discard) {
-                    charge = charge
-                        .checked_add(budget::scalar_history_row_charge(row, node, work)?, node)?;
-                }
-                discard = discard.saturating_sub(rows);
-                continue;
-            }
-            let RetainedRows::Columnar(record) = chunk else {
-                unreachable!()
-            };
-            let original = budget::columnar_history_charge(record, node, work)?
-                .ok_or_else(|| internal_error("columnar history has unsupported charge"))?;
-            if discard >= rows {
-                charge = charge.checked_add(original, node)?;
-                discard -= rows;
-                continue;
-            }
-            let retained = prepared_front.expect("partial discard has a prepared front");
-            let retained_charge = budget::columnar_history_charge(retained, node, work)?
-                .ok_or_else(|| internal_error("columnar history has unsupported charge"))?;
-            charge = charge.checked_add(original.checked_sub(retained_charge)?, node)?;
-            discard = 0;
+            let part = chunk_discarded_charge(chunk, discard, prepared_front, node, work)?;
+            charge = charge.checked_add(part, node)?;
+            discard = discard.saturating_sub(rows);
         }
         Ok(charge)
     }

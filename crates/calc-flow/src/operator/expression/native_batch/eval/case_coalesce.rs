@@ -409,7 +409,8 @@ fn is_infallible_f64(expr: &FloatExpr) -> bool {
         FloatExpr::Sqrt(_)
         | FloatExpr::Ln(_)
         | FloatExpr::CastIntExpr(_)
-        | FloatExpr::CastInt32Expr(_) => false,
+        | FloatExpr::CastInt32Expr(_)
+        | FloatExpr::CastBoolExpr(_) => false,
         _ => true,
     }
 }
@@ -765,22 +766,220 @@ fn try_fused_f64_extremum(
     Some(eval_extremum_nonnull(op, xs, ys))
 }
 
+fn match_cast_int_col(expr: &FloatExpr) -> Option<usize> {
+    match expr {
+        FloatExpr::CastInt(idx) => Some(*idx),
+        FloatExpr::CastIntExpr(inner) => match inner.as_ref() {
+            IntExpr::Col(idx) => Some(*idx),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn match_int_valid_fallback(expr: Option<&FloatExpr>, c_idx: usize) -> Option<f64> {
+    let Some(FloatExpr::Case {
+        branches,
+        else_expr: Some(else_inner),
+    }) = expr
+    else {
+        return None;
+    };
+    if !matches!(else_inner.as_ref(), FloatExpr::Null) {
+        return None;
+    }
+    let [
+        (
+            BoolExpr::CmpInt {
+                op: CmpOp::Eq,
+                left,
+                right,
+            },
+            FloatExpr::Lit(fallback),
+        ),
+    ] = branches.as_slice()
+    else {
+        return None;
+    };
+    let (IntExpr::Col(a), IntExpr::Col(b)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    (*a == c_idx && *b == c_idx).then_some(*fallback)
+}
+
+fn match_pos_int_div(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+) -> Option<(usize, usize, f64)> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let BoolExpr::CmpInt {
+        op: CmpOp::Gt,
+        left,
+        right,
+    } = cond
+    else {
+        return None;
+    };
+    let (IntExpr::Col(c_idx), IntExpr::Lit(0)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    let FloatExpr::Binary {
+        op: super::BinArith::Div,
+        left: num,
+        right: den,
+    } = then_expr
+    else {
+        return None;
+    };
+    let FloatExpr::Col(s_idx) = num.as_ref() else {
+        return None;
+    };
+    if match_cast_int_col(den) != Some(*c_idx) {
+        return None;
+    }
+    let fallback = match_int_valid_fallback(else_expr, *c_idx)?;
+    Some((*c_idx, *s_idx, fallback))
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "SQL CAST(BIGINT AS DOUBLE) follows IEEE-754 float64 conversion"
+)]
+fn eval_pos_int_div_nullable(
+    cs: &[i64],
+    ss: &[f64],
+    c_nulls: Option<&NullBuffer>,
+    s_nulls: Option<&NullBuffer>,
+    fallback: f64,
+) -> (Vec<f64>, Option<NullBuffer>) {
+    let mut out = Vec::with_capacity(cs.len());
+    let mut valid = BooleanBufferBuilder::new(cs.len());
+    let mut any_null = false;
+    for (i, (&c, &s)) in cs.iter().zip(ss).enumerate() {
+        let c_ok = c_nulls.is_none_or(|m| m.is_valid(i));
+        let (val, ok) = if !c_ok {
+            (0.0, false)
+        } else if c > 0 {
+            if s_nulls.is_none_or(|m| m.is_valid(i)) {
+                (s / (c as f64), true)
+            } else {
+                (0.0, false)
+            }
+        } else {
+            (fallback, true)
+        };
+        any_null |= !ok;
+        valid.append(ok);
+        out.push(val);
+    }
+    (out, any_null.then(|| NullBuffer::new(valid.finish())))
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "SQL CAST(BIGINT AS DOUBLE) follows IEEE-754 float64 conversion"
+)]
+fn try_fused_f64_pos_int_div(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let (c_idx, s_idx, fallback) = match_pos_int_div(branches, else_expr)?;
+    let c_col = super::i64_col(batch, c_idx);
+    let s_col = f64_col(batch, s_idx);
+    let cs = &c_col.values()[range.clone()];
+    let ss = &s_col.values()[range.clone()];
+    let c_nulls = c_col.nulls().map(|n| n.slice(range.start, range.len()));
+    let s_nulls = s_col.nulls().map(|n| n.slice(range.start, range.len()));
+    if c_nulls.is_none() && s_nulls.is_none() {
+        let out: Vec<f64> = cs
+            .iter()
+            .zip(ss)
+            .map(|(&c, &s)| if c > 0 { s / (c as f64) } else { fallback })
+            .collect();
+        return Some((out, None));
+    }
+    Some(eval_pos_int_div_nullable(
+        cs,
+        ss,
+        c_nulls.as_ref(),
+        s_nulls.as_ref(),
+        fallback,
+    ))
+}
+
+fn match_valid_col_lit_if(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+) -> Option<(usize, CmpOp, f64, f64)> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let idx = match_sign_valid_cond(cond)?;
+    if !matches!(else_expr, Some(FloatExpr::Null)) {
+        return None;
+    }
+    let FloatExpr::Case {
+        branches: inner,
+        else_expr: Some(inner_else),
+    } = then_expr
+    else {
+        return None;
+    };
+    let [(BoolExpr::CmpFloat { op, left, right }, FloatExpr::Col(t_idx))] = inner.as_slice() else {
+        return None;
+    };
+    let (FloatExpr::Col(l_idx), FloatExpr::Lit(lit), FloatExpr::Lit(else_lit)) =
+        (left.as_ref(), right.as_ref(), inner_else.as_ref())
+    else {
+        return None;
+    };
+    (*l_idx == idx && *t_idx == idx).then_some((idx, *op, *lit, *else_lit))
+}
+
+fn try_fused_f64_valid_col_lit_if(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let (idx, op, lit, else_lit) = match_valid_col_lit_if(branches, else_expr)?;
+    let col = f64_col(batch, idx);
+    let src = &col.values()[range.clone()];
+    let src_nulls = col.nulls().map(|n| n.slice(range.start, range.len()));
+    let mut out = Vec::with_capacity(src.len());
+    let mut any_nan = false;
+    for &v in src {
+        any_nan |= v.is_nan();
+        out.push(if super::filter::cmp_f64_total(op, v, lit) {
+            v
+        } else {
+            else_lit
+        });
+    }
+    let nulls = if any_nan {
+        Some(build_sign_validity(src, src_nulls.as_ref()))
+    } else {
+        src_nulls
+    };
+    Some((out, nulls))
+}
+
 fn try_fused_f64_special_case(
     branches: &[(BoolExpr, FloatExpr)],
     else_expr: Option<&FloatExpr>,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Option<(Vec<f64>, Option<NullBuffer>)> {
-    if let Some(hit) = try_fused_f64_clip(branches, else_expr, batch, range) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_fused_f64_nan_to_null(branches, else_expr, batch, range) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_fused_f64_sign(branches, else_expr, batch, range) {
-        return Some(hit);
-    }
-    try_fused_f64_extremum(branches, else_expr, batch, range)
+    try_fused_f64_clip(branches, else_expr, batch, range)
+        .or_else(|| try_fused_f64_nan_to_null(branches, else_expr, batch, range))
+        .or_else(|| try_fused_f64_sign(branches, else_expr, batch, range))
+        .or_else(|| try_fused_f64_valid_col_lit_if(branches, else_expr, batch, range))
+        .or_else(|| try_fused_f64_pos_int_div(branches, else_expr, batch, range))
+        .or_else(|| try_fused_f64_extremum(branches, else_expr, batch, range))
 }
 
 pub(super) fn eval_f64_case_slice(
@@ -832,12 +1031,59 @@ pub(super) fn eval_f64_coalesce_sel(
 
 // ---------- Int64 ----------
 
+fn match_valid_f64_cmp(
+    branches: &[(BoolExpr, IntExpr)],
+    else_expr: Option<&IntExpr>,
+) -> Option<(usize, CmpOp, f64)> {
+    let [(cond, IntExpr::CastBoolExpr(inner))] = branches else {
+        return None;
+    };
+    let idx = match_sign_valid_cond(cond)?;
+    if !matches!(else_expr, Some(IntExpr::Null)) {
+        return None;
+    }
+    let BoolExpr::CmpFloat { op, left, right } = inner.as_ref() else {
+        return None;
+    };
+    let (FloatExpr::Col(l_idx), FloatExpr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    (*l_idx == idx).then_some((idx, *op, *lit))
+}
+
+fn try_fused_i64_valid_f64_cmp(
+    branches: &[(BoolExpr, IntExpr)],
+    else_expr: Option<&IntExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<i64>, Option<NullBuffer>)> {
+    let (idx, op, lit) = match_valid_f64_cmp(branches, else_expr)?;
+    let col = f64_col(batch, idx);
+    let src = &col.values()[range.clone()];
+    let src_nulls = col.nulls().map(|n| n.slice(range.start, range.len()));
+    let mut out = Vec::with_capacity(src.len());
+    let mut any_nan = false;
+    for &v in src {
+        any_nan |= v.is_nan();
+        out.push(i64::from(super::filter::cmp_f64_total(op, v, lit)));
+    }
+    let nulls = if any_nan {
+        Some(build_sign_validity(src, src_nulls.as_ref()))
+    } else {
+        src_nulls
+    };
+    Some((out, nulls))
+}
+
 pub(super) fn eval_i64_case_slice(
     branches: &[(BoolExpr, IntExpr)],
     else_expr: Option<&IntExpr>,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    if let Some(hit) = try_fused_i64_valid_f64_cmp(branches, else_expr, batch, range) {
+        return Ok(hit);
+    }
     let sel: Vec<usize> = range.clone().collect();
     eval_primitive_case_sel(branches, else_expr, batch, &sel, eval_i64_array_sel)
 }

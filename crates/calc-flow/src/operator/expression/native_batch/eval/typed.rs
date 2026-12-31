@@ -22,6 +22,7 @@ use super::{
         eval_utf8_case_sel, eval_utf8_case_slice, eval_utf8_coalesce_sel, eval_utf8_coalesce_slice,
     },
     collect_float_nulls, collect_float_nulls_sel, eval_f64_sel_vec, eval_f64_vec,
+    eval_i64_array_sel, eval_i64_array_slice,
     filter::{eval_bool_trits, eval_bool_trits_sel},
     gather_col_nulls, i64_col, slice_col_nulls, u64_col, union_nulls,
 };
@@ -744,6 +745,24 @@ fn eval_u64_binary_slice(
     Ok((lv, nulls))
 }
 
+fn cast_i64_to_u64_checked(
+    vals: Vec<i64>,
+    nulls: Option<NullBuffer>,
+) -> Result<(Vec<u64>, Option<NullBuffer>), EvalFallback> {
+    let mut out = Vec::with_capacity(vals.len());
+    for (idx, val) in vals.into_iter().enumerate() {
+        let valid = nulls.as_ref().is_none_or(|n| n.is_valid(idx));
+        if !valid {
+            out.push(0);
+        } else if let Ok(u) = u64::try_from(val) {
+            out.push(u);
+        } else {
+            return Err(EvalFallback);
+        }
+    }
+    Ok((out, nulls))
+}
+
 pub(super) fn eval_u64_array_slice(
     expr: &UIntExpr,
     batch: &RecordBatch,
@@ -754,6 +773,10 @@ pub(super) fn eval_u64_array_slice(
             u64_col(batch, *idx).values()[range.clone()].to_vec(),
             slice_col_nulls(batch, *idx, range),
         )),
+        UIntExpr::CastIntExpr(inner) => {
+            let (vals, nulls) = eval_i64_array_slice(inner, batch, range)?;
+            cast_i64_to_u64_checked(vals, nulls)
+        }
         UIntExpr::Lit(v) => Ok((vec![*v; range.len()], None)),
         UIntExpr::Null => Ok((vec![0_u64; range.len()], all_null_buffer(range.len()))),
         UIntExpr::Binary { op, left, right } => {
@@ -792,6 +815,10 @@ pub(super) fn eval_u64_array_sel(
                 sel.iter().map(|&i| src[i]).collect(),
                 gather_col_nulls(batch, *idx, sel),
             ))
+        }
+        UIntExpr::CastIntExpr(inner) => {
+            let (vals, nulls) = eval_i64_array_sel(inner, batch, sel)?;
+            cast_i64_to_u64_checked(vals, nulls)
         }
         UIntExpr::Lit(v) => Ok((vec![*v; sel.len()], None)),
         UIntExpr::Null => Ok((vec![0_u64; sel.len()], all_null_buffer(sel.len()))),

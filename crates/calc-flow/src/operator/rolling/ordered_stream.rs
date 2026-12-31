@@ -10,7 +10,10 @@ use datafusion::arrow::{
 };
 
 pub(super) use super::history::ColumnarHistory;
-use super::history::{RetainedHistoryAppend, RetainedRows, RetentionPolicy};
+mod tail_gather;
+use super::history::{
+    RetainedHistoryAppend, RetainedRows, RetentionPolicy, SharedBatchRows, SharedRowIndex,
+};
 use super::kernel::{EntityRows, RecurrenceSeed, StreamKernelUpdate};
 use crate::operator::rolling_metrics::{
     NumericWorkLease, RollingMetricsRecorder, RollingStage, RollingWork, RollingWorkBatch,
@@ -1564,6 +1567,7 @@ struct RetainedInput<'a> {
     costs: PayloadCosts,
     retention: RetentionPolicy,
     times: &'a [i64],
+    node_id: &'a str,
 }
 
 struct PayloadCosts {
@@ -1728,63 +1732,98 @@ impl EntityTail {
         })
     }
 
+    fn entity_key(
+        input: &RecordBatch,
+        compiled: &CompiledRollingSpec,
+        first: usize,
+        node_id: &str,
+        work: &mut RollingWorkBatch<'_>,
+    ) -> Result<Vec<Option<KeyValue>>> {
+        if let [column] = compiled.partition_columns.as_slice()
+            && let Some(strings) = input
+                .column(column.index)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+            && strings.null_count() == 0
+        {
+            return Ok(vec![Some(KeyValue::String(
+                strings.value(first).to_owned(),
+            ))]);
+        }
+        compiled
+            .partition_columns
+            .iter()
+            .map(|column| {
+                let value = ScalarValue::try_from_array(input.column(column.index), first)
+                    .map_err(|error| operator_error(node_id, &error.to_string()))?;
+                work.add(RollingWork::ScalarValueConversions, 1);
+                KeyValue::from_nullable_scalar(&value, node_id)
+            })
+            .collect()
+    }
+
+    fn materialize_rows(
+        rows: VecDeque<usize>,
+        source: &RetainedInput<'_>,
+        pregathered: Option<RetainedRows>,
+        node_id: &str,
+        work: &mut RollingWorkBatch<'_>,
+    ) -> Result<RetainedRows> {
+        let input = source.record;
+        if let Some(retained) = pregathered {
+            return Ok(retained);
+        }
+        if rows.is_empty() {
+            return Ok(RetainedRows::Scalar(VecDeque::new()));
+        }
+        if source.costs.columnar(rows.len()) {
+            let indices = UInt64Array::from_iter_values(
+                rows.into_iter()
+                    .map(|index| u64::try_from(index).expect("Arrow row index fits u64")),
+            );
+            #[cfg(test)]
+            RETAINED_FALLBACK_TAKES.with(|count| count.set(count.get() + 1));
+            let record = take_record_batch(input, &indices)
+                .map_err(|error| operator_error(node_id, &error.to_string()))?;
+            return Ok(RetainedRows::Columnar(record));
+        }
+        let scalar_rows = rows
+            .into_iter()
+            .map(|index| {
+                let values = input
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        ScalarValue::try_from_array(column, index)
+                            .map_err(|error| operator_error(node_id, &error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                work.add(RollingWork::HistoryRowsMaterialized, 1);
+                work.add(RollingWork::ScalarValueConversions, input.num_columns());
+                Ok(values)
+            })
+            .collect::<Result<VecDeque<_>>>()?;
+        Ok(RetainedRows::Scalar(scalar_rows))
+    }
+
     fn prepare(
         self,
         input: &RetainedInput<'_>,
         histories: &RollingHistories,
         compiled: &CompiledRollingSpec,
         seeds: impl Iterator<Item = (usize, RecurrenceSeed)>,
-        node_id: &str,
+        pregathered: Option<RetainedRows>,
         work: &mut RollingWorkBatch<'_>,
     ) -> Result<RetainedHistoryAppend> {
         let source = input;
-        let input = source.record;
-        let entity = compiled
-            .partition_columns
-            .iter()
-            .map(|column| {
-                let value = ScalarValue::try_from_array(input.column(column.index), self.first)
-                    .map_err(|error| operator_error(node_id, &error.to_string()))?;
-                work.add(RollingWork::ScalarValueConversions, 1);
-                KeyValue::from_nullable_scalar(&value, node_id)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let node_id = source.node_id;
+        let entity = Self::entity_key(source.record, compiled, self.first, node_id, work)?;
         let prior = histories.by_entity.get(&entity);
         let transition_count = prior
             .map_or(0, |state| state.transition_count)
             .checked_add(self.transitions)
             .ok_or_else(|| operator_error(node_id, "rolling entity transition count overflowed"))?;
-        let rows = if self.rows.is_empty() {
-            RetainedRows::Scalar(VecDeque::new())
-        } else if source.costs.columnar(self.rows.len()) {
-            let indices = UInt64Array::from_iter_values(
-                self.rows
-                    .into_iter()
-                    .map(|index| u64::try_from(index).expect("Arrow row index fits u64")),
-            );
-            let record = take_record_batch(input, &indices)
-                .map_err(|error| operator_error(node_id, &error.to_string()))?;
-            RetainedRows::Columnar(record)
-        } else {
-            let rows = self
-                .rows
-                .into_iter()
-                .map(|index| {
-                    let values = input
-                        .columns()
-                        .iter()
-                        .map(|column| {
-                            ScalarValue::try_from_array(column, index)
-                                .map_err(|error| operator_error(node_id, &error.to_string()))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    work.add(RollingWork::HistoryRowsMaterialized, 1);
-                    work.add(RollingWork::ScalarValueConversions, input.num_columns());
-                    Ok(values)
-                })
-                .collect::<Result<VecDeque<_>>>()?;
-            RetainedRows::Scalar(rows)
-        };
+        let rows = Self::materialize_rows(self.rows, source, pregathered, node_id, work)?;
         let discarded_rows = source.retention.discarded_history(
             prior,
             self.input_count,
@@ -1814,6 +1853,101 @@ impl EntityTail {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RETAINED_FALLBACK_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn dense_tail_span(tails: &[EntityTail], positions: &[usize]) -> Option<(usize, usize)> {
+    let mut total = 0_usize;
+    let mut min_row = usize::MAX;
+    let mut max_row = 0_usize;
+    for &idx in positions {
+        let rows = &tails[idx].rows;
+        total += rows.len();
+        min_row = min_row.min(*rows.front()?);
+        max_row = max_row.max(*rows.back()?);
+    }
+    let span = max_row.checked_sub(min_row)?.checked_add(1)?;
+    (span <= total.saturating_mul(2)).then_some((min_row, span))
+}
+
+fn collect_shared_tails(
+    shared: &Arc<RecordBatch>,
+    cost_spec: &super::budget::SharedBatchCostSpec<'_>,
+    tails: &[EntityTail],
+    positions: &[usize],
+    min_row: usize,
+    node_id: &str,
+) -> Result<Option<Vec<RetainedRows>>> {
+    let mut out = Vec::with_capacity(positions.len());
+    for &idx in positions {
+        let Some(rows) = SharedRowIndex::from_shifted(&tails[idx].rows, min_row) else {
+            return Ok(None);
+        };
+        let charge = cost_spec.charge_for(&rows, node_id)?;
+        out.push(RetainedRows::Shared(SharedBatchRows {
+            batch: Arc::clone(shared),
+            rows,
+            charge,
+        }));
+    }
+    Ok(Some(out))
+}
+
+fn try_build_shared_tails(
+    input: &RecordBatch,
+    tails: &[EntityTail],
+    positions: &[usize],
+    node_id: &str,
+) -> Result<Option<Vec<RetainedRows>>> {
+    let Some((min_row, span)) = (positions.len() >= 2)
+        .then(|| dense_tail_span(tails, positions))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let Some(compact) = tail_gather::try_slice_compact_batch(input, min_row, span, node_id)? else {
+        return Ok(None);
+    };
+    let shared = Arc::new(compact);
+    let Some(cost_spec) = super::budget::SharedBatchCostSpec::new(&shared, node_id)? else {
+        return Ok(None);
+    };
+    collect_shared_tails(&shared, &cost_spec, tails, positions, min_row, node_id)
+}
+
+fn pregather_columnar_tails(
+    input: &RetainedInput<'_>,
+    tails: &[EntityTail],
+    node_id: &str,
+) -> Result<Vec<Option<RetainedRows>>> {
+    let columnar_pos: Vec<usize> = tails
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tail)| {
+            (!tail.rows.is_empty() && input.costs.columnar(tail.rows.len())).then_some(idx)
+        })
+        .collect();
+    let mut pregathered: Vec<Option<RetainedRows>> = vec![None; tails.len()];
+    if let Some(shared) = try_build_shared_tails(input.record, tails, &columnar_pos, node_id)? {
+        for (idx, chunk) in columnar_pos.into_iter().zip(shared) {
+            pregathered[idx] = Some(chunk);
+        }
+        return Ok(pregathered);
+    }
+    let columnar_rows: Vec<&VecDeque<usize>> =
+        columnar_pos.iter().map(|&idx| &tails[idx].rows).collect();
+    if let Some(records) =
+        tail_gather::try_gather_entity_records(input.record, &columnar_rows, node_id)?
+    {
+        for (idx, record) in columnar_pos.into_iter().zip(records) {
+            pregathered[idx] = Some(RetainedRows::Columnar(record));
+        }
+    }
+    Ok(pregathered)
+}
+
 fn retained_histories(
     input: &RecordBatch,
     update: &StreamKernelUpdate,
@@ -1830,19 +1964,25 @@ fn retained_histories(
         costs: PayloadCosts::new(input),
         retention,
         times: times.values(),
+        node_id,
     };
-    entity_tails(
+    let tails: Vec<EntityTail> = entity_tails(
         update.entity_ids().as_ref(),
         update.entity_rows(),
         retention,
         input.times,
         node_id,
     )?
-    .map(|tail| {
-        let seeds = update.recurrence_seeds(tail.entity_id);
-        tail.prepare(&input, histories, compiled, seeds, node_id, &mut work)
-    })
-    .collect()
+    .collect();
+    let pregathered = pregather_columnar_tails(&input, &tails, node_id)?;
+    tails
+        .into_iter()
+        .zip(pregathered)
+        .map(|(tail, record)| {
+            let seeds = update.recurrence_seeds(tail.entity_id);
+            tail.prepare(&input, histories, compiled, seeds, record, &mut work)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2403,5 +2543,264 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn s41_typed_schema() -> std::sync::Arc<datafusion::arrow::datatypes::Schema> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        std::sync::Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("x", DataType::Float64, false),
+            Field::new("signed", DataType::Int64, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("fill", DataType::Float64, true),
+        ]))
+    }
+
+    fn s41_typed_batch(
+        schema: &std::sync::Arc<datafusion::arrow::datatypes::Schema>,
+        entities: usize,
+        start_tick: usize,
+        ticks: usize,
+    ) -> datafusion::arrow::record_batch::RecordBatch {
+        use datafusion::arrow::array::{
+            ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray,
+            TimestampMicrosecondArray, UInt64Array,
+        };
+        use std::sync::Arc;
+        let rows = entities * ticks;
+        let base_seq = start_tick * entities;
+        let times: Vec<i64> = (0..rows)
+            .map(|i| i64::try_from(start_tick + i / entities + 1).unwrap() * 1_000_000)
+            .collect();
+        let seqs: Vec<u64> = (0..rows)
+            .map(|i| u64::try_from(base_seq + i).unwrap())
+            .collect();
+        let syms: Vec<String> = (0..rows).map(|i| format!("S{:04}", i % entities)).collect();
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")) as ArrayRef,
+                Arc::new(UInt64Array::from(seqs)) as ArrayRef,
+                Arc::new(StringArray::from(syms)) as ArrayRef,
+                Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                    f64::from(u32::try_from((base_seq + i) * 37 % 97).unwrap()) + 0.5
+                }))) as ArrayRef,
+                Arc::new(Int64Array::from(
+                    (0..rows)
+                        .map(|i| {
+                            (!(base_seq + i).is_multiple_of(5))
+                                .then_some(i64::try_from((base_seq + i) % 7).unwrap() - 3)
+                        })
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(BooleanArray::from(
+                    (0..rows)
+                        .map(|i| {
+                            (!(base_seq + i).is_multiple_of(5))
+                                .then_some((base_seq + i).is_multiple_of(2))
+                        })
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Float64Array::from(
+                    (0..rows)
+                        .map(|i| {
+                            (!(base_seq + i).is_multiple_of(7))
+                                .then_some(f64::from(u32::try_from((base_seq + i) % 13).unwrap()))
+                        })
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    fn s41_rolling_spec(kind: &str) -> crate::RollingSpec {
+        serde_json::from_value(serde_json::json!({
+            "configuration_version": 1,
+            "state_layout_version": 1,
+            "value_policy": "stateful_numeric_v1",
+            "partition_by": ["symbol"],
+            "event_time": "event_time",
+            "sequence_by": ["sequence"],
+            "allowed_lateness_micros": 0,
+            "late_policy": { "kind": "error", "scope": "envelope" },
+            "outputs": [{
+                "output": "value",
+                "input": "x",
+                "kind": kind,
+                "frame": { "kind": "rows", "size": 20 },
+                "min_periods": 1,
+                "primitive_version": 1
+            }]
+        }))
+        .unwrap()
+    }
+
+    async fn s41_feed(
+        op: &mut crate::RollingOperator,
+        rec: datafusion::arrow::record_batch::RecordBatch,
+        end_tick: usize,
+        ctx: &crate::StreamOperatorContext<'_>,
+        out: &mut crate::EdgeCollector,
+    ) {
+        use crate::{Batch, BatchMetadata, StreamOperator};
+        op.process_data(
+            "input",
+            Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+            ctx,
+            out,
+        )
+        .await
+        .unwrap();
+        op.on_watermark(
+            crate::EventTime::from_micros(i64::try_from(end_tick).unwrap() * 1_000_000),
+            ctx,
+            out,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn s41_drain(c: &mut crate::EdgeCollector) -> datafusion::arrow::record_batch::RecordBatch {
+        let recs: Vec<_> = c
+            .drain("output")
+            .into_iter()
+            .flat_map(|m| {
+                m.as_data()
+                    .unwrap()
+                    .table_payload()
+                    .unwrap()
+                    .batches()
+                    .to_vec()
+            })
+            .collect();
+        datafusion::arrow::compute::concat_batches(&recs[0].schema(), &recs).unwrap()
+    }
+
+    #[tokio::test]
+    async fn p11_s41_retained_histories_avoids_arrow_take_on_typed_schema() {
+        use crate::{
+            CancellationToken, EdgeCollector, JsonMap, RollingOperator, StreamJobContext,
+            StreamOperator, StreamOperatorContext,
+        };
+        use std::sync::Arc;
+
+        let schema = s41_typed_schema();
+        let entities = 8_usize;
+        let ticks = 30_usize;
+        let batch_rec = s41_typed_batch(&schema, entities, 0, ticks);
+        let mut op =
+            RollingOperator::new("roll", Arc::clone(&schema), s41_rolling_spec("max")).unwrap();
+        let job = StreamJobContext::new(
+            77,
+            "0".repeat(64),
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        )
+        .with_checkpointing(true);
+        let ctx = StreamOperatorContext::new(&job, "roll", None);
+        let mut out = EdgeCollector::new(op.output_ports.clone());
+        super::RETAINED_FALLBACK_TAKES.with(|c| c.set(0));
+        s41_feed(&mut op, batch_rec, ticks, &ctx, &mut out).await;
+        assert_eq!(
+            super::RETAINED_FALLBACK_TAKES.with(std::cell::Cell::get),
+            0,
+            "typed columnar tail gather should avoid per-entity arrow take_record_batch calls"
+        );
+        let snap = op.checkpoint(crate::Epoch::INITIAL).unwrap();
+        assert_eq!(op.state.histories.by_entity.len(), entities);
+        for state in op.state.histories.by_entity.values() {
+            assert_eq!(state.columnar.rows + state.rows.len(), 20);
+        }
+        let mut restored = RollingOperator::new("roll", schema, s41_rolling_spec("max")).unwrap();
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.state.histories.by_entity.len(), entities);
+    }
+
+    #[tokio::test]
+    async fn p11_s41_shared_retained_history_deduplicates_entity_batches_and_preserves_charge_and_checkpoint()
+     {
+        use crate::{
+            CancellationToken, EdgeCollector, JsonMap, RollingOperator, StreamJobContext,
+            StreamOperator, StreamOperatorContext,
+            operator::rolling::{budget, history::HistoryChunkRef},
+        };
+        use datafusion::arrow::array::Array;
+        use std::sync::Arc;
+
+        let schema = s41_typed_schema();
+        let entities = 4_usize;
+        let mut op =
+            RollingOperator::new("roll", Arc::clone(&schema), s41_rolling_spec("argmax")).unwrap();
+        let mut reference =
+            RollingOperator::new("roll", Arc::clone(&schema), s41_rolling_spec("argmax")).unwrap();
+        let job = StreamJobContext::new(
+            78,
+            "0".repeat(64),
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        )
+        .with_checkpointing(true);
+        let ctx = StreamOperatorContext::new(&job, "roll", None);
+        let mut out = EdgeCollector::new(op.output_ports.clone());
+        let mut ref_out = EdgeCollector::new(reference.output_ports.clone());
+
+        let b1 = s41_typed_batch(&schema, entities, 0, 60);
+        s41_feed(&mut op, b1.clone(), 60, &ctx, &mut out).await;
+        s41_feed(&mut reference, b1, 60, &ctx, &mut ref_out).await;
+        let first_ptrs: Vec<usize> = op
+            .state
+            .histories
+            .by_entity
+            .values()
+            .map(
+                |state| match state.retained_chunks().find(|c| c.len() > 0).unwrap() {
+                    HistoryChunkRef::Columnar(rec) => {
+                        rec.column(3).to_data().buffers()[0].as_ptr() as usize
+                    }
+                    HistoryChunkRef::Shared(shared) => {
+                        shared.batch.column(3).to_data().buffers()[0].as_ptr() as usize
+                    }
+                    HistoryChunkRef::Scalar(_) => 0,
+                },
+            )
+            .collect();
+        assert!(
+            first_ptrs[0] != 0 && first_ptrs.iter().all(|&p| p == first_ptrs[0]),
+            "all entities in a dense retained suffix must share one compact batch buffer, got {first_ptrs:?}"
+        );
+        for (start, ticks) in [(60, 10), (70, 30)] {
+            let rec = s41_typed_batch(&schema, entities, start, ticks);
+            s41_feed(&mut op, rec.clone(), start + ticks, &ctx, &mut out).await;
+            s41_feed(&mut reference, rec, start + ticks, &ctx, &mut ref_out).await;
+            let full = budget::full_state_charge(
+                &op.state.buffer,
+                &op.state.ordered,
+                &op.state.histories,
+                &op.compiled,
+                "roll",
+            )
+            .unwrap();
+            assert_eq!(op.state.charge, full);
+        }
+
+        let snap = op.checkpoint(crate::Epoch::INITIAL).unwrap();
+        let mut restored =
+            RollingOperator::new("roll", Arc::clone(&schema), s41_rolling_spec("argmax")).unwrap();
+        restored.restore(&snap).unwrap();
+        let mut restored_out = EdgeCollector::new(restored.output_ports.clone());
+        let _ = ref_out.drain("output");
+        let b4 = s41_typed_batch(&schema, entities, 100, 25);
+        s41_feed(&mut restored, b4.clone(), 125, &ctx, &mut restored_out).await;
+        s41_feed(&mut reference, b4, 125, &ctx, &mut ref_out).await;
+        assert_eq!(s41_drain(&mut restored_out), s41_drain(&mut ref_out));
     }
 }

@@ -523,3 +523,142 @@ async fn p9_s32_norminv_filtered_nonnull_dynamic_and_structural_rejections() {
     );
     assert!(super::eval::norminv::try_match_norminv(&[(dummy_cond, dummy_val)], None).is_none());
 }
+
+#[tokio::test]
+async fn p11_s41_native_batch_binds_composite_rolling_predicates() {
+    use datafusion::arrow::array::{BooleanArray, Float64Array, Int64Array, UInt64Array};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("signed", DataType::Float64, true),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("roll_sum", DataType::Int64, true),
+        Field::new("roll_count", DataType::UInt64, false),
+    ]));
+    let record = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Float64Array::from(vec![
+                Some(-2.5),
+                Some(0.0),
+                Some(3.5),
+                Some(f64::NAN),
+                None,
+                Some(1.25),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+                Some(true),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+                Some(5),
+            ])),
+            Arc::new(UInt64Array::from(vec![0, 1, 3, 2, 4, 5])),
+        ],
+    )
+    .unwrap();
+    let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+
+    let count_pos = r#"(CASE WHEN ((CAST("signed" AS DOUBLE) = CAST("signed" AS DOUBLE)) AND (NOT isnan(CAST(CAST("signed" AS DOUBLE) AS DOUBLE)))) THEN CAST((CAST("signed" AS DOUBLE) > 0.0) AS BIGINT) ELSE CAST(NULL AS BIGINT) END) AS cp"#;
+    let bool_ind = r#"CAST((CASE WHEN isnan(CAST("flag" AS DOUBLE)) THEN CAST(NULL AS BOOLEAN) ELSE CAST("flag" AS BOOLEAN) END) AS BIGINT) AS bi"#;
+    let all_true_post = r#"(CAST("roll_sum" AS BIGINT UNSIGNED) = "roll_count") AS at_out"#;
+
+    let sql = format!("SELECT {count_pos}, {bool_ind}, {all_true_post} FROM input");
+    let tpl = super::NativeExprTemplate::from_query(&parse_select_query(&sql).unwrap()).unwrap();
+    let bound = super::bind_template(&tpl, &schema, None);
+    assert!(
+        bound.is_some(),
+        "composite rolling pre/post expressions must bind natively without DataFusion fallback"
+    );
+    assert_sql_and_expr_parity(&[count_pos, bool_ind, all_true_post], None, &batch).await;
+    assert_sql_and_expr_parity(
+        &[count_pos, bool_ind, all_true_post],
+        Some("roll_count >= 1"),
+        &batch,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn p11_s41_native_batch_fuses_composite_rolling_cases() {
+    use datafusion::arrow::array::{BooleanArray, Float64Array, Int64Array};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("signed", DataType::Float64, true),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("roll_cnt", DataType::Int64, true),
+        Field::new("roll_sum", DataType::Float64, true),
+    ]));
+    let record = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Float64Array::from(vec![
+                Some(-2.5),
+                Some(-0.0),
+                Some(0.0),
+                Some(3.5),
+                Some(f64::NAN),
+                None,
+                Some(f64::INFINITY),
+                Some(f64::NEG_INFINITY),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(0),
+                Some(1),
+                Some(3),
+                None,
+                Some(-2),
+                Some(4),
+                Some(2),
+                Some(0),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(0.0),
+                Some(2.5),
+                Some(9.0),
+                Some(5.0),
+                Some(1.0),
+                None,
+                Some(7.0),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+
+    let count_pos = r#"(CASE WHEN ((CAST("signed" AS DOUBLE) = CAST("signed" AS DOUBLE)) AND (NOT isnan(CAST(CAST("signed" AS DOUBLE) AS DOUBLE)))) THEN CAST((CAST("signed" AS DOUBLE) > 0.0) AS BIGINT) ELSE CAST(NULL AS BIGINT) END) AS cp"#;
+    let pos_val = r#"(CASE WHEN ((CAST("signed" AS DOUBLE) = CAST("signed" AS DOUBLE)) AND (NOT isnan(CAST(CAST("signed" AS DOUBLE) AS DOUBLE)))) THEN (CASE WHEN (CAST("signed" AS DOUBLE) > 0.0) THEN CAST("signed" AS DOUBLE) ELSE 0.0 END) ELSE CAST(NULL AS DOUBLE) END) AS pv"#;
+    let mean_post = r#"(CASE WHEN ("roll_cnt" > 0) THEN ("roll_sum" / CAST("roll_cnt" AS DOUBLE)) ELSE (CASE WHEN ("roll_cnt" = "roll_cnt") THEN 0.0 ELSE CAST(NULL AS DOUBLE) END) END) AS mp"#;
+    let bool_ind = r#"CAST((CASE WHEN isnan(CAST("flag" AS DOUBLE)) THEN CAST(NULL AS BOOLEAN) ELSE CAST("flag" AS BOOLEAN) END) AS BIGINT) AS bi"#;
+
+    let sql = format!("SELECT {bool_ind}, {count_pos}, {pos_val}, {mean_post} FROM input");
+    let tpl = super::NativeExprTemplate::from_query(&parse_select_query(&sql).unwrap()).unwrap();
+    let bound = super::bind_template(&tpl, &schema, None).expect("composite cases must bind");
+    assert!(
+        matches!(
+            &bound.cols[0],
+            super::OutputCol::Int(super::ir::IntExpr::CastBoolExpr(inner))
+                if matches!(inner.as_ref(), BoolExpr::Col(1))
+        ),
+        "redundant isnan(CAST(bool AS DOUBLE)) guard must simplify directly to BoolExpr::Col, got {:?}",
+        bound.cols[0]
+    );
+    assert_sql_and_expr_parity(&[bool_ind, count_pos, pos_val, mean_post], None, &batch).await;
+}
