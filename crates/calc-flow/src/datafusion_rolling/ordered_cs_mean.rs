@@ -9,23 +9,21 @@ use datafusion::{
         datatypes::SchemaRef,
         record_batch::RecordBatch,
     },
-    common::{DFSchema, DataFusionError, Result as DataFusionResult, runtime::SpawnedTask},
+    common::{DFSchema, DataFusionError, Result as DataFusionResult},
     logical_expr::{
         Expr, LogicalPlan, Projection, Window, WindowFrame, WindowFrameBound, WindowFrameUnits,
         expr::WindowFunctionParams,
     },
-    physical_plan::{
-        SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
-    },
+    physical_plan::{SendableRecordBatchStream, metrics::BaselineMetrics},
 };
-use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     AggregateKind, inspect_logical_aggregate, logical_options_supported, logical_window_function,
     ordered_keys::{
-        CHUNK_ROWS, OutputCol, TILE_ROWS, build_super_chunks, chunk_lanes, project_slice,
-        scan_input, slice_batches, split_ranges, unalias,
+        CHUNK_ROWS, OutputCol, TILE_ROWS, chunk_lanes, effective_emit_size, inline_batches_stream,
+        offloaded_batches_stream, project_slice, run_work_stealing, scan_input, slice_batches,
+        split_ranges, unalias, work_stealing_ranges,
     },
 };
 use crate::Batch;
@@ -141,8 +139,29 @@ fn scan_batch_span(
     validate_nondecreasing_and_finite(times.values(), values.values(), stop)
 }
 
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "branchless chunk checks enable SIMD vectorization across timestamps and values"
+)]
 fn chunk_nondecreasing_and_finite(times: &[i64], values: &[f64]) -> bool {
-    times.windows(2).all(|w| w[0] <= w[1]) && values.iter().all(|v| v.is_finite())
+    let (v_chunks, v_tail) = values.as_chunks::<8>();
+    for c in v_chunks {
+        let ok = c[0].is_finite()
+            & c[1].is_finite()
+            & c[2].is_finite()
+            & c[3].is_finite()
+            & c[4].is_finite()
+            & c[5].is_finite()
+            & c[6].is_finite()
+            & c[7].is_finite();
+        if !ok {
+            return false;
+        }
+    }
+    if !v_tail.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    times.is_sorted()
 }
 
 fn validate_nondecreasing_and_finite(
@@ -500,40 +519,25 @@ impl OrderedCsMean {
         size: usize,
         metrics: BaselineMetrics,
     ) -> SendableRecordBatchStream {
-        let size = size.clamp(1, TILE_ROWS);
-        let chunks = build_super_chunks(&self.work.batches, self.lanes);
+        let size = effective_emit_size(size);
         let work = Arc::clone(&self.work);
         let output = Arc::clone(&schema);
-        let metrics = Arc::new(metrics);
-        let offload = self.offload;
-        let lanes = self.lanes;
-        let stream = stream::iter(chunks)
-            .enumerate()
-            .map(move |(index, range)| {
-                let work = Arc::clone(&work);
-                let output = Arc::clone(&output);
-                let metrics = Arc::clone(&metrics);
-                async move {
-                    if !offload {
-                        if index != 0 {
-                            tokio::task::yield_now().await;
-                        }
-                        return work.run_chunk(range, size, &output, &metrics, None);
-                    }
-                    let stop = CancellationToken::new();
-                    let _guard = stop.clone().drop_guard();
-                    SpawnedTask::spawn_blocking(move || {
-                        work.run_chunk(range, size, &output, &metrics, Some(&stop))
-                    })
-                    .await
-                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
-                }
-            })
-            .buffered(lanes)
-            .flat_map(|result| match result {
-                Ok(batches) => stream::iter(batches.into_iter().map(Ok).collect::<Vec<_>>()),
-                Err(error) => stream::iter(vec![Err(error)]),
+        if !self.offload {
+            return inline_batches_stream(schema, move || {
+                work.run_chunk(0..work.batches.len(), size, &output, &metrics, None)
             });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+        }
+        if self.lanes <= 1 {
+            return offloaded_batches_stream(schema, move |stop| {
+                work.run_chunk(0..work.batches.len(), size, &output, &metrics, Some(stop))
+            });
+        }
+        let chunks = work_stealing_ranges(self.work.batches.len(), self.lanes, 0, 1);
+        let lanes = self.lanes;
+        offloaded_batches_stream(schema, move |stop| {
+            run_work_stealing(&chunks, lanes, stop, |range| {
+                work.run_chunk(range.clone(), size, &output, &metrics, Some(stop))
+            })
+        })
     }
 }

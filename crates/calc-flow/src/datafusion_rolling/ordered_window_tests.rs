@@ -1292,3 +1292,116 @@ async fn multi_node_ordered_sql_scope_blocks_unordered_when_downstream_computed(
         .expect("sql_up metric");
     assert!(!up_metric.physical_plan.contains("CalcFlowOrderedAvgExec"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_s42_ordered_rolling_preserves_65536_batches_without_8k_chopping() {
+    let input = periodic_batch(2 * 65_536, 64, 65_536);
+    let tables = BTreeMap::from([("input".to_owned(), input.clone())]);
+
+    for (sql, label) in [(SMA20_SQL, "sma20"), (DUAL_SMA_SQL, "dual_sma")] {
+        for partitions in [1, 4] {
+            let rt = DataFusionRuntime::with_batch_templates(
+                DataFusionConfig {
+                    batch_size: 8192,
+                    min_rows_per_partition: 1,
+                    target_partitions: partitions,
+                    enable_rolling_rewrite: true,
+                    ..DataFusionConfig::default()
+                },
+                Arc::default(),
+                true,
+            )
+            .unwrap();
+            let out = rt.sql(sql, &tables, None).await.unwrap();
+            let out_batches = out.table_payload().unwrap().batches();
+            assert!(
+                out_batches.len() <= 4,
+                "{label} ({partitions}T) chopped 2x65536 input into {} output batches",
+                out_batches.len()
+            );
+            let (_, expected) = run_single(sql, &input, 1, 8192, false).await;
+            let actual =
+                concat_batches(out.table_payload().unwrap().schema(), out_batches).unwrap();
+            assert_eq!(
+                sorted_by_sequence(&actual),
+                sorted_by_sequence(&expected),
+                "{label} ({partitions}T) output mismatch"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_s42_ordered_window_subchunk_offload_and_indexed_paths_match_datafusion() {
+    let subchunk_batch = periodic_batch(16_384, 128, 4_096);
+    let argmax520 = "SELECT sequence, CAST(COUNT(*) OVER w - CAST(ARRAY_POSITION(ARRAY_AGG(price) OVER w, \
+        MAX(price) OVER w) AS BIGINT) AS DOUBLE) AS value FROM input \
+        WINDOW w AS (PARTITION BY symbol ORDER BY event_time, sequence \
+        ROWS BETWEEN 519 PRECEDING AND CURRENT ROW)";
+    let unique520 = "SELECT sequence, COUNT(DISTINCT price) OVER \
+        (PARTITION BY symbol ORDER BY event_time, sequence \
+        ROWS BETWEEN 519 PRECEDING AND CURRENT ROW) AS value FROM input";
+    let unique_seq = "SELECT sequence, COUNT(DISTINCT sequence) OVER \
+        (PARTITION BY symbol ORDER BY event_time, sequence \
+        ROWS BETWEEN 15 PRECEDING AND CURRENT ROW) AS value FROM input";
+
+    for (sql, plan_name) in [
+        (argmax520, "CalcFlowOrderedArgExtremaExec"),
+        (unique520, "CalcFlowOrderedUniqueExec"),
+        (CS_MEAN_SQL, "CalcFlowOrderedCsMeanExec"),
+    ] {
+        let (_, expected) = run_single(sql, &subchunk_batch, 1, 8192, false).await;
+        for partitions in [1, 2] {
+            let (metric, actual) = run_single(sql, &subchunk_batch, partitions, 8192, true).await;
+            assert!(
+                metric.physical_plan.contains(plan_name),
+                "{}",
+                metric.physical_plan
+            );
+            assert_eq!(sorted_multi_cols(&actual), sorted_multi_cols(&expected));
+        }
+    }
+
+    // Irregular indexed unique (1-lane and 2-lane) plus UInt64 & Int64 value bit paths.
+    let syms = ["A", "A", "B", "B", "C", "D", "E"];
+    let irregular = make_batch(
+        &(0..10_000_u64)
+            .map(|i| {
+                (
+                    i64::try_from(i).unwrap(),
+                    i,
+                    syms[usize::try_from(i % 7).unwrap()],
+                    Some(f64::from(u32::try_from((i * 13) % 17).unwrap())),
+                )
+            })
+            .collect::<Vec<_>>(),
+        2_500,
+    );
+    let unique64 = "SELECT sequence, COUNT(DISTINCT price) OVER \
+        (PARTITION BY symbol ORDER BY event_time, sequence \
+        ROWS BETWEEN 63 PRECEDING AND CURRENT ROW) AS value FROM input";
+    for sql in [unique64, unique_seq] {
+        let (_, expected) = run_single(sql, &irregular, 1, 8192, false).await;
+        for partitions in [1, 2] {
+            let (metric, actual) = run_single(sql, &irregular, partitions, 8192, true).await;
+            assert!(
+                metric.physical_plan.contains("CalcFlowOrderedUniqueExec"),
+                "{}",
+                metric.physical_plan
+            );
+            assert_eq!(sorted_multi_cols(&actual), sorted_multi_cols(&expected));
+        }
+    }
+    let int_batch = int_key_batch(10_240, 16, true);
+    let (_, exp_signed) = run_single(unique_seq, &int_batch, 1, 8192, false).await;
+    let (metric_signed, act_signed) = run_single(unique_seq, &int_batch, 2, 8192, true).await;
+    assert!(
+        metric_signed
+            .physical_plan
+            .contains("CalcFlowOrderedUniqueExec")
+    );
+    assert_eq!(
+        sorted_multi_cols(&act_signed),
+        sorted_multi_cols(&exp_signed)
+    );
+}
