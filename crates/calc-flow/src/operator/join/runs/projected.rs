@@ -65,7 +65,7 @@ impl ProjectedColumns {
         let right = self.right_sequence.as_mut();
         let (repeated, gathered) = if LEFT { (left, right) } else { (right, left) };
         if let Some(sequence) = repeated {
-            sequence.extend(std::iter::repeat_n(id, entries.len()));
+            sequence.resize(sequence.len() + entries.len(), id);
         }
         if let Some(sequence) = gathered {
             let ids = retained.sequence?;
@@ -95,21 +95,56 @@ impl ProjectedColumns {
     }
 }
 
-fn read_retained<'a>(
-    last: &mut Option<(RunId, Operands<'a>)>,
-    retained: &mut RunPayloads<'a>,
-    run: RunId,
-    sequence: Option<usize>,
-    price: usize,
-) -> Option<Operands<'a>> {
-    if let Some((cached_run, operands)) = *last
-        && cached_run == run
-    {
-        return Some(operands);
+#[cfg(test)]
+thread_local! {
+    static PROJECTED_OPERAND_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::operator::join) fn reset_projected_operand_reads() {
+    PROJECTED_OPERAND_READS.set(0);
+}
+
+#[cfg(test)]
+pub(in crate::operator::join) fn projected_operand_reads() -> usize {
+    PROJECTED_OPERAND_READS.get()
+}
+
+struct RetainedCache<'a> {
+    slots: [Option<(RunId, Operands<'a>)>; 2],
+}
+
+impl<'a> RetainedCache<'a> {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+        }
     }
-    let operands = Operands::read(retained.record(run), sequence, price)?;
-    *last = Some((run, operands));
-    Some(operands)
+
+    fn get(
+        &mut self,
+        retained: &mut RunPayloads<'a>,
+        run: RunId,
+        sequence: Option<usize>,
+        price: usize,
+    ) -> Option<Operands<'a>> {
+        if let Some((cached_run, operands)) = self.slots[0]
+            && cached_run == run
+        {
+            return Some(operands);
+        }
+        if let Some((cached_run, operands)) = self.slots[1]
+            && cached_run == run
+        {
+            return Some(operands);
+        }
+        #[cfg(test)]
+        PROJECTED_OPERAND_READS.set(PROJECTED_OPERAND_READS.get() + 1);
+        let operands = Operands::read(retained.record(run), sequence, price)?;
+        self.slots[1] = self.slots[0];
+        self.slots[0] = Some((run, operands));
+        Some(operands)
+    }
 }
 
 impl Prepared {
@@ -153,8 +188,27 @@ impl Prepared {
         }
         let buckets =
             BucketLookup::new(&retained.side.buckets, self.incoming.len().min(range.len()));
-        let mut last: Option<(RunId, Operands<'_>)> = None;
-        let mut columns = ProjectedColumns::new(range.len(), projection.right_sequence.is_some());
+        self.gather_windows::<LEFT>(
+            incoming,
+            &buckets,
+            retained,
+            (retained_sequence, retained_price),
+            projection.right_sequence.is_some(),
+            range,
+        )
+    }
+
+    fn gather_windows<const LEFT: bool>(
+        &self,
+        incoming: Operands<'_>,
+        buckets: &BucketLookup<'_>,
+        retained: &mut RunPayloads<'_>,
+        (retained_sequence, retained_price): (Option<usize>, usize),
+        include_right_sequence: bool,
+        range: &Range<usize>,
+    ) -> Option<Vec<ArrayRef>> {
+        let mut cache = RetainedCache::new();
+        let mut columns = ProjectedColumns::new(range.len(), include_right_sequence);
         for (position, window) in self.probe.windows(range.clone()) {
             let (id, price) = incoming.at(position);
             let bucket = buckets
@@ -163,8 +217,7 @@ impl Prepared {
             let entries = &bucket.active()[window];
             // Only adjacent locators can share a gather without reordering matches.
             for chunk in entries.chunk_by(|a, b| a.locator.run == b.locator.run) {
-                let operands = read_retained(
-                    &mut last,
+                let operands = cache.get(
                     retained,
                     chunk[0].locator.run,
                     retained_sequence,

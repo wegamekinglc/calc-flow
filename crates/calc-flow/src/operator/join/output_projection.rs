@@ -21,7 +21,7 @@ pub(super) mod tests;
 
 pub(super) enum HotOutputPacking {
     PerMorsel,
-    TerminalEqui,
+    TerminalHot,
 }
 
 impl StreamJoinOperator {
@@ -45,16 +45,18 @@ impl StreamJoinOperator {
     pub(crate) fn set_terminal_hot_output_packing(&mut self, terminal: bool) {
         self.hot_output_packing = if terminal
             && self.hot_projection.is_some()
-            && super::hot::projection_kind(self) == Some(super::hot::HotKind::Equi)
-        {
-            HotOutputPacking::TerminalEqui
+            && matches!(
+                super::hot::projection_kind(self),
+                Some(super::hot::HotKind::Equi | super::hot::HotKind::Band)
+            ) {
+            HotOutputPacking::TerminalHot
         } else {
             HotOutputPacking::PerMorsel
         };
     }
 
     pub(crate) const fn terminal_hot_output_packing(&self) -> bool {
-        matches!(self.hot_output_packing, HotOutputPacking::TerminalEqui)
+        matches!(self.hot_output_packing, HotOutputPacking::TerminalHot)
     }
 
     /// Installs physical columns after logical validation; admission keeps its

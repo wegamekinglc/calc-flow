@@ -12,18 +12,19 @@ use datafusion::arrow::{
     array::{BooleanArray, BooleanBufferBuilder},
     datatypes::SchemaRef,
 };
-use futures::future::try_join_all;
+use futures::future::{try_join, try_join_all};
 
 use super::{
     Batch, BatchMetadata, Bucket, BucketLookup, GroupId, HotProjection, Incoming, InputMatches,
     JoinSide, JoinTimeBounds, LocatorEntry, Prepared, Probe, ProbeCursors, Run, RunId,
-    RunOutputContext, RunPayloads, RunState, Side, StreamJoinType, finite_parallel,
-    merge_one_bucket, next_output_sequence, opposite, pack_output_envelopes, run_error, witnesses,
+    RunOutputContext, RunPayloads, RunState, Side, StreamJoinType, ensure_sorted_expiration,
+    finite_parallel, merge_one_bucket, next_output_sequence, opposite, pack_output_envelopes,
+    run_error, witnesses,
 };
 use crate::{
     CalcFlowError, EdgeBudget, Result, StreamCollector, StreamOperatorContext,
     runtime::streaming::morsel_pool::{
-        ManagedMorsel, ManagedMorselRunner, MorselCost, MorselLease,
+        JobMorselOwner, ManagedMorsel, ManagedMorselRunner, MorselCost, MorselLease,
     },
 };
 
@@ -607,6 +608,184 @@ pub(super) async fn merge_buckets_stream_parallel(
     Ok(merged)
 }
 
+fn expiration_cost(rows: usize) -> MorselCost {
+    MorselCost {
+        rows: rows.max(1),
+        scratch_bytes: 0,
+        output_bytes: rows.saturating_mul(size_of::<LocatorEntry>()),
+    }
+}
+
+fn partition_dense_groups(
+    counts: &[usize],
+    lanes: usize,
+    total_rows: usize,
+) -> Vec<(Range<usize>, usize)> {
+    let target = total_rows.div_ceil(lanes).max(1);
+    let mut ranges = Vec::with_capacity(lanes);
+    let mut start = 0;
+    let mut acc = 0;
+    for (idx, &count) in counts.iter().enumerate() {
+        acc += count;
+        let remaining_lanes = lanes.saturating_sub(ranges.len() + 1);
+        if remaining_lanes > 0 && acc >= target {
+            ranges.push((start..idx + 1, acc));
+            start = idx + 1;
+            acc = 0;
+        }
+    }
+    if start < counts.len() && acc > 0 {
+        ranges.push((start..counts.len(), acc));
+    }
+    ranges
+}
+
+fn admit_scatter_merge(
+    owner: &JobMorselOwner,
+    ranges: &[(Range<usize>, usize)],
+    added_rows: usize,
+) -> bool {
+    let exp = expiration_cost(added_rows);
+    if !owner.admits(exp.rows, exp.scratch_bytes.saturating_add(exp.output_bytes)) {
+        return false;
+    }
+    ranges.iter().all(|&(_, rows)| {
+        let cost = merge_cost(rows);
+        owner.admits(
+            cost.rows,
+            cost.scratch_bytes.saturating_add(cost.output_bytes),
+        )
+    })
+}
+
+struct BucketScatterWork {
+    side: Arc<Side>,
+    runs: Arc<[Arc<Run>]>,
+    group_start: usize,
+    counts: Vec<usize>,
+}
+
+fn scatter_group_range(
+    runs: &[Arc<Run>],
+    group_start: usize,
+    counts: Vec<usize>,
+    lease: &MorselLease,
+) -> Result<Vec<Vec<LocatorEntry>>> {
+    let group_end = group_start + counts.len();
+    let mut local: Vec<Vec<LocatorEntry>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (run_idx, run) in runs.iter().enumerate() {
+        if run_idx.is_multiple_of(8) {
+            lease.check()?;
+        }
+        for &row in &run.order {
+            let index = run.groups[row].index();
+            if index >= group_start && index < group_end {
+                local[index - group_start].push(run.entry_at(row));
+            }
+        }
+    }
+    Ok(local)
+}
+
+fn run_bucket_scatter_morsel(
+    work: BucketScatterWork,
+    lease: &MorselLease,
+) -> Result<Vec<(GroupId, Bucket)>> {
+    let local = scatter_group_range(&work.runs, work.group_start, work.counts, lease)?;
+    let mut out = Vec::with_capacity(local.len());
+    for (idx, entries) in local.into_iter().enumerate() {
+        if idx.is_multiple_of(64) {
+            lease.check()?;
+        }
+        if !entries.is_empty() {
+            out.push(merge_one_bucket(&work.side, entries[0].group, entries));
+        }
+    }
+    Ok(out)
+}
+
+struct ExpirationBuildWork {
+    runs: Arc<[Arc<Run>]>,
+    expiration_cap: usize,
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "ManagedMorsel executes callbacks with owned work values"
+)]
+fn run_expiration_build_morsel(
+    work: ExpirationBuildWork,
+    lease: &MorselLease,
+) -> Result<Vec<LocatorEntry>> {
+    let mut expiration = Vec::with_capacity(work.expiration_cap);
+    for (run_idx, run) in work.runs.iter().enumerate() {
+        if run_idx.is_multiple_of(8) {
+            lease.check()?;
+        }
+        expiration.extend(run.entries());
+    }
+    ensure_sorted_expiration(&mut expiration);
+    Ok(expiration)
+}
+
+fn plan_scatter_ranges(
+    counts: &[usize],
+    added_rows: usize,
+    context: &StreamOperatorContext<'_>,
+) -> Option<Vec<(Range<usize>, usize)>> {
+    let workers = stream_workers(context);
+    let active_groups = counts.iter().filter(|&&c| c > 0).count();
+    if workers < 2 || active_groups < 8 {
+        return None;
+    }
+    let owner = context.job().morsel_owner()?;
+    let bucket_lanes = (workers - 1).max(1).min(active_groups);
+    let ranges = partition_dense_groups(counts, bucket_lanes, added_rows);
+    (!ranges.is_empty() && admit_scatter_merge(owner, &ranges, added_rows)).then_some(ranges)
+}
+
+pub(super) async fn try_scatter_merge_side_update(
+    side: &Arc<Side>,
+    runs: &[Arc<Run>],
+    counts: &[usize],
+    added_rows: usize,
+    expiration_cap: usize,
+    context: &StreamOperatorContext<'_>,
+) -> Result<Option<(Vec<(GroupId, Bucket)>, Vec<LocatorEntry>)>> {
+    let Some(ranges) = plan_scatter_ranges(counts, added_rows, context) else {
+        return Ok(None);
+    };
+    let shared_runs: Arc<[Arc<Run>]> = Arc::from(runs);
+    let runner = ManagedMorselRunner::new(context.job(), Some(ranges.len() + 1))?;
+    let op_id = context.operator_id();
+    let task_id = context.task_id();
+    let bucket_futures: Vec<_> = ranges
+        .into_iter()
+        .map(|(range, lane_rows)| {
+            let work = BucketScatterWork {
+                side: Arc::clone(side),
+                runs: Arc::clone(&shared_runs),
+                group_start: range.start,
+                counts: counts[range].to_vec(),
+            };
+            let morsel = ManagedMorsel::new(work, merge_cost(lane_rows), run_bucket_scatter_morsel);
+            runner.execute(op_id, task_id, morsel, map_morsel_error)
+        })
+        .collect();
+    let exp_morsel = ManagedMorsel::new(
+        ExpirationBuildWork {
+            runs: shared_runs,
+            expiration_cap,
+        },
+        expiration_cost(added_rows),
+        run_expiration_build_morsel,
+    );
+    let exp_future = runner.execute(op_id, task_id, exp_morsel, map_morsel_error);
+    let (parts, expiration) = try_join(try_join_all(bucket_futures), exp_future).await?;
+    let merged = parts.into_iter().flatten().collect();
+    Ok(Some((merged, expiration)))
+}
+
 struct MaterializeWork {
     view: Arc<MaterializeView>,
     pieces: Vec<Prepared>,
@@ -1128,5 +1307,53 @@ mod tests {
             assert_eq!(drain_records(&mut par_out), drain_records(&mut ser_out));
             owner.close_and_drain().await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_s40_side_update_parallel_scatter_matches_serial_with_existing_and_ooo_state() {
+        let (ls, left_a) = make_batch(36_000, 64, 1_000_000, 1_000, 0.5);
+        // Second batch overlaps timestamps out-of-order to cover both empty & non-empty merges.
+        let (_, left_b) = make_batch(36_000, 64, 500_000, 1_000, 0.75);
+        let (rs, right) = make_batch(36_000, 64, 1_000_000, 1_000, 1.25);
+        let spec = StreamJoinSpec::inner(
+            ["sym"],
+            ["sym"],
+            "ts",
+            "ts",
+            JoinTimeBounds::new(Duration::from_millis(2), Duration::from_millis(2)).unwrap(),
+            JoinStateLimits::new(200_000, 128 << 20, 500_000).unwrap(),
+        )
+        .unwrap();
+
+        let owner = JobMorselOwner::new(61, 4, Arc::default());
+        owner.set_worker_limit_for_test(4);
+        let par_job =
+            StreamJobContext::new(61, "j", JsonMap::new(), None, CancellationToken::new())
+                .with_morsel_owner(owner.clone());
+        let par_ctx =
+            StreamOperatorContext::new(&par_job, "j", None).with_task_id(Some(TaskId::new(1)));
+        let ser_job =
+            StreamJobContext::new(62, "j", JsonMap::new(), None, CancellationToken::new());
+        let ser_ctx = StreamOperatorContext::new(&ser_job, "j", None);
+
+        let mut par =
+            StreamJoinOperator::new("j", Arc::clone(&ls), Arc::clone(&rs), spec.clone()).unwrap();
+        let mut ser = StreamJoinOperator::new("j", ls, rs, spec).unwrap();
+        par.enable_native_checkpoint().unwrap();
+        ser.enable_native_checkpoint().unwrap();
+
+        let mut par_out = EdgeCollector::new(par.output_ports().to_vec());
+        let mut ser_out = EdgeCollector::new(ser.output_ports().to_vec());
+        for (port, batch) in [("left", left_a), ("left", left_b), ("right", right)] {
+            par.process_data(port, batch.clone(), &par_ctx, &mut par_out)
+                .await
+                .unwrap();
+            ser.process_data(port, batch, &ser_ctx, &mut ser_out)
+                .await
+                .unwrap();
+        }
+        assert!(owner.started_workers() >= 4);
+        assert_eq!(drain_records(&mut par_out), drain_records(&mut ser_out));
+        owner.close_and_drain().await.unwrap();
     }
 }

@@ -682,3 +682,87 @@ fn test_dense_product_keeps_the_nullable_path_nan_bits_across_chunk_sizes() {
         assert_eq!(difference, None, "{rows} valid rows");
     }
 }
+
+#[tokio::test]
+async fn p11_s40_terminal_band_hot_projection_packs_output_envelopes() {
+    let make = |rows: usize, seq_start: u64, price: f64| {
+        input(
+            RecordBatch::try_new(
+                quote_schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![0; rows]).with_timezone("UTC")),
+                    Arc::new(UInt64Array::from_iter_values(
+                        seq_start..seq_start + rows as u64,
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..rows)
+                            .map(|i| format!("S{:03}", i % 64))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Float64Array::from(vec![price; rows])),
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    let rows = 2 * crate::operator::keyed::MORSEL_ROWS;
+    let left = make(64, 0, 2.0);
+    let right = make(rows, 10_000, 3.0);
+    let mut spec = band_spec();
+    spec.limits = JoinStateLimits::new(20_000, 64 << 20, rows as u64 * 2).unwrap();
+
+    let mut packed = band_operator_with_spec(true, spec.clone());
+    packed.set_terminal_hot_output_packing(true);
+    assert!(
+        packed.terminal_hot_output_packing(),
+        "terminal band hot projection should enable output envelope packing"
+    );
+    let mut unpacked = band_operator_with_spec(true, spec);
+    let job = job();
+    let context = hot_progress_context(&job, -1, EdgeBudget::new(1_000_000, 64 << 20).unwrap());
+
+    let mut packed_out = EdgeCollector::new(packed.output_ports().to_vec());
+    let mut unpacked_out = EdgeCollector::new(unpacked.output_ports().to_vec());
+    for (op, out) in [
+        (&mut packed, &mut packed_out),
+        (&mut unpacked, &mut unpacked_out),
+    ] {
+        op.process_data("left", left.clone(), &context, out)
+            .await
+            .unwrap();
+        op.process_data("right", right.clone(), &context, out)
+            .await
+            .unwrap();
+    }
+    let packed_msgs = packed_out.drain("output");
+    let unpacked_msgs = unpacked_out.drain("output");
+    assert_eq!(
+        unpacked_msgs.len(),
+        2,
+        "two morsels emit two unpacked envelopes"
+    );
+    assert_eq!(
+        packed_msgs.len(),
+        1,
+        "terminal band hot projection should pack two morsels into one envelope within budget"
+    );
+    let packed_batch = packed_msgs[0].as_data().unwrap();
+    assert_eq!(packed_batch.num_rows(), rows);
+    assert_eq!(packed_batch.table_payload().unwrap().batches().len(), 2);
+    let schema = packed.output_ports()[0].schema().unwrap();
+    let concat = |msgs: &[crate::StreamMessage]| {
+        let recs: Vec<_> = msgs
+            .iter()
+            .flat_map(|m| {
+                m.as_data()
+                    .unwrap()
+                    .table_payload()
+                    .unwrap()
+                    .batches()
+                    .to_vec()
+            })
+            .collect();
+        datafusion::arrow::compute::concat_batches(schema, &recs).unwrap()
+    };
+    assert_eq!(concat(&packed_msgs), concat(&unpacked_msgs));
+}

@@ -75,6 +75,9 @@ pub(super) fn run_lookups() -> usize {
     RUN_LOOKUPS.get()
 }
 
+#[cfg(test)]
+pub(super) use projected::{projected_operand_reads, reset_projected_operand_reads};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct RunId(u64);
 
@@ -466,8 +469,8 @@ impl Run {
         times.iter().all(|time| (start..=end).contains(time))
     }
 
-    fn entries(&self) -> impl Iterator<Item = LocatorEntry> + '_ {
-        self.order.iter().map(|&row| LocatorEntry {
+    fn entry_at(&self, row: usize) -> LocatorEntry {
+        LocatorEntry {
             time: EventTime::from_micros(self.times[row]),
             row_id: self.row_ids[row],
             locator: RowLocator {
@@ -476,7 +479,11 @@ impl Run {
                 witnessed: false,
             },
             group: self.groups[row],
-        })
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = LocatorEntry> + '_ {
+        self.order.iter().map(|&row| self.entry_at(row))
     }
 }
 
@@ -815,24 +822,48 @@ fn incoming_expiration_capacity(side: &Side, added_rows: usize) -> Result<usize>
     }
 }
 
-fn incoming_locators(
+fn count_dense_incoming_groups(runs: &[Arc<Run>], dense_limit: usize) -> (Vec<usize>, bool) {
+    let mut counts = Vec::<usize>::new();
+    let mut has_sparse = false;
+    for run in runs {
+        for &group in &run.groups {
+            let index = group.index();
+            if index < dense_limit {
+                if index >= counts.len() {
+                    counts.resize(index + 1, 0);
+                }
+                counts[index] += 1;
+            } else {
+                has_sparse = true;
+            }
+        }
+    }
+    (counts, has_sparse)
+}
+
+fn ensure_sorted_expiration(entries: &mut [LocatorEntry]) {
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].identity() >= pair[1].identity())
+    {
+        entries.sort_unstable_by_key(|entry| entry.identity());
+    }
+}
+
+fn incoming_locators_with_counts(
     runs: &[Arc<Run>],
-    rows: usize,
+    counts: Vec<usize>,
     expiration_cap: usize,
 ) -> (
     impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
     Vec<LocatorEntry>,
 ) {
-    let dense_limit = rows.saturating_mul(2).min(MAX_DENSE_INCOMING_GROUPS);
-    let mut dense = Vec::<Vec<LocatorEntry>>::new();
+    let mut dense: Vec<Vec<LocatorEntry>> = counts.into_iter().map(Vec::with_capacity).collect();
     let mut sparse = BTreeMap::<GroupId, Vec<LocatorEntry>>::new();
     let mut expiration = Vec::with_capacity(expiration_cap);
     for entry in runs.iter().flat_map(|run| run.entries()) {
         let index = entry.group.index();
-        if index < dense_limit {
-            if index >= dense.len() {
-                dense.resize_with(index + 1, Vec::new);
-            }
+        if index < dense.len() {
             dense[index].push(entry);
         } else {
             sparse.entry(entry.group).or_default().push(entry);
@@ -845,6 +876,19 @@ fn incoming_locators(
         .map(|entries| (entries[0].group, entries))
         .chain(sparse);
     (grouped, expiration)
+}
+
+fn incoming_locators(
+    runs: &[Arc<Run>],
+    rows: usize,
+    expiration_cap: usize,
+) -> (
+    impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
+    Vec<LocatorEntry>,
+) {
+    let dense_limit = rows.saturating_mul(2).min(MAX_DENSE_INCOMING_GROUPS);
+    let (counts, _) = count_dense_incoming_groups(runs, dense_limit);
+    incoming_locators_with_counts(runs, counts, expiration_cap)
 }
 
 fn merge_one_bucket(
@@ -1002,12 +1046,7 @@ impl SideUpdate {
         let expiration_cap = incoming_expiration_capacity(side, added_rows)?;
         let (grouped, mut expiration_entries) =
             incoming_locators(&runs, added_rows, expiration_cap);
-        if expiration_entries
-            .windows(2)
-            .any(|pair| pair[0].identity() >= pair[1].identity())
-        {
-            expiration_entries.sort_unstable_by_key(|entry| entry.identity());
-        }
+        ensure_sorted_expiration(&mut expiration_entries);
         let buckets = prepare_side_buckets(side, grouped, added_rows, workers);
         Self::finalize_update(
             side,
@@ -1020,6 +1059,42 @@ impl SideUpdate {
         )
     }
 
+    async fn prepare_buckets_async(
+        side: &Arc<Side>,
+        grouped: impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
+        added_rows: usize,
+        finite_workers: usize,
+        context: &crate::StreamOperatorContext<'_>,
+    ) -> Result<Vec<(GroupId, Bucket)>> {
+        if added_rows < finite_parallel::MIN_PARALLEL_ROWS
+            || !stream_parallel::has_stream_pool(context)
+        {
+            return Ok(prepare_side_buckets(
+                side,
+                grouped,
+                added_rows,
+                finite_workers,
+            ));
+        }
+        let grouped_vec: Vec<_> = grouped.collect();
+        let stream_lanes = stream_parallel::merge_lanes(context, &grouped_vec, added_rows);
+        if stream_lanes >= 2 {
+            return stream_parallel::merge_buckets_stream_parallel(
+                side,
+                grouped_vec,
+                stream_lanes,
+                context,
+            )
+            .await;
+        }
+        Ok(prepare_side_buckets(
+            side,
+            grouped_vec.into_iter(),
+            added_rows,
+            finite_workers,
+        ))
+    }
+
     async fn prepare_async(
         side: &Arc<Side>,
         runs: Vec<Arc<Run>>,
@@ -1029,33 +1104,36 @@ impl SideUpdate {
     ) -> Result<Self> {
         let (rows, added_rows, run_bytes) = Self::count_runs(side, &runs)?;
         let expiration_cap = incoming_expiration_capacity(side, added_rows)?;
-        let (grouped, mut expiration_entries) =
-            incoming_locators(&runs, added_rows, expiration_cap);
-        if expiration_entries
-            .windows(2)
-            .any(|pair| pair[0].identity() >= pair[1].identity())
-        {
-            expiration_entries.sort_unstable_by_key(|entry| entry.identity());
-        }
-        let buckets = if added_rows >= finite_parallel::MIN_PARALLEL_ROWS
-            && stream_parallel::has_stream_pool(context)
-        {
-            let grouped_vec: Vec<_> = grouped.collect();
-            let stream_lanes = stream_parallel::merge_lanes(context, &grouped_vec, added_rows);
-            if stream_lanes >= 2 {
-                stream_parallel::merge_buckets_stream_parallel(
+        let dense_limit = added_rows.saturating_mul(2).min(MAX_DENSE_INCOMING_GROUPS);
+        let (counts, has_sparse) = count_dense_incoming_groups(&runs, dense_limit);
+        if !has_sparse
+            && added_rows >= finite_parallel::MIN_PARALLEL_ROWS
+            && let Some((buckets, expiration_entries)) =
+                stream_parallel::try_scatter_merge_side_update(
                     side,
-                    grouped_vec,
-                    stream_lanes,
+                    &runs,
+                    &counts,
+                    added_rows,
+                    expiration_cap,
                     context,
                 )
                 .await?
-            } else {
-                prepare_side_buckets(side, grouped_vec.into_iter(), added_rows, finite_workers)
-            }
-        } else {
-            prepare_side_buckets(side, grouped, added_rows, finite_workers)
-        };
+        {
+            return Self::finalize_update(
+                side,
+                runs,
+                buckets,
+                expiration_entries,
+                rows,
+                run_bytes,
+                limits,
+            );
+        }
+        let (grouped, mut expiration_entries) =
+            incoming_locators_with_counts(&runs, counts, expiration_cap);
+        ensure_sorted_expiration(&mut expiration_entries);
+        let buckets =
+            Self::prepare_buckets_async(side, grouped, added_rows, finite_workers, context).await?;
         Self::finalize_update(
             side,
             runs,
@@ -2282,12 +2360,7 @@ impl RunState {
         matched_rows: usize,
         context: &crate::StreamOperatorContext<'_>,
     ) -> Result<BuiltOutputs> {
-        let pack = can_pack_dense_outputs(
-            &prepared,
-            incoming_side,
-            no_update,
-            output.pack_terminal_equi,
-        );
+        let pack = can_pack_hot_outputs(&prepared, incoming_side, no_update, output, matched_rows);
         if !pack
             && output.can_defer_fanout(matched_rows)
             && let Some(mut plan) =
@@ -2311,12 +2384,7 @@ impl RunState {
         matched_rows: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<BuiltOutputs> {
-        let pack = can_pack_dense_outputs(
-            &prepared,
-            incoming_side,
-            no_update,
-            output.pack_terminal_equi,
-        );
+        let pack = can_pack_hot_outputs(&prepared, incoming_side, no_update, output, matched_rows);
         if !pack
             && output.can_defer_fanout(matched_rows)
             && let Some(mut plan) = PlannedOutput::prepare(&prepared, self, output, check)?
@@ -2619,20 +2687,29 @@ fn next_output_sequence(start: u64, count: usize) -> Result<u64> {
         .ok_or_else(|| run_error("output sequence overflowed"))
 }
 
-fn can_pack_dense_outputs(
-    prepared: &[Prepared],
-    incoming_side: JoinSide,
-    transient: bool,
-    terminal_equi: bool,
-) -> bool {
-    terminal_equi
-        && incoming_side == JoinSide::Left
+fn is_dense_equi_pack(prepared: &[Prepared], incoming_side: JoinSide, transient: bool) -> bool {
+    incoming_side == JoinSide::Left
         && transient
-        && prepared.len() > 1
         && prepared.iter().all(|piece| {
             piece.probe.len() == piece.incoming.len()
                 && piece.probe.spans.iter().all(|span| span.window.len() == 1)
         })
+}
+
+fn can_pack_hot_outputs(
+    prepared: &[Prepared],
+    incoming_side: JoinSide,
+    transient: bool,
+    output: &RunOutputContext<'_>,
+    matched_rows: usize,
+) -> bool {
+    if !output.pack_terminal_equi || prepared.len() <= 1 || matched_rows == 0 {
+        return false;
+    }
+    if output.product.is_some_and(|p| p.right_sequence.is_some()) {
+        return true;
+    }
+    is_dense_equi_pack(prepared, incoming_side, transient)
 }
 
 #[derive(Default)]
