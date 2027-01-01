@@ -20,6 +20,7 @@ competing Python promotion table exists here.
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -1007,41 +1008,39 @@ class _Analyzer:
         return self._planned_sql_table(node, inputs, path, empty)
 
     def _sql_native_relation(self, node, path):
-        for parse in (
-            self._sql_over,
-            self._sql_order,
-            self._sql_distinct,
-            self._sql_asof_join,
-            self._sql_inner_join,
-            self._sql_window,
-        ):
-            relation = parse(node, path)
-            if relation is not None:
-                return relation
-        return None
+        from calc_flow import _native
+
+        result = _native._native_relation_query(
+            node.attr("query").value, list(_cstr_seq(node.attr("aliases")))
+        )
+        if result is None:
+            return None
+        kind, description = result
+        plan = json.loads(description)
+        if "error" in plan:
+            item = plan["error"]
+            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
+            return TableFacts(
+                (), _SQLRowOrigin(node.digest), frozenset({kind}), None, (), ()
+            )
+        handlers = {
+            "bounded_over": self._sql_over,
+            "bounded_order": self._sql_order,
+            "distinct": self._sql_distinct,
+            "stream_asof_join": self._sql_asof_join,
+            "stream_join": self._sql_inner_join,
+            "window": self._sql_window,
+        }
+        return handlers[kind](node, path, plan)
 
     def _over_table(self, node, path):
         from calc_flow.symbolic.over import analyze
 
         return analyze(self, node, path)
 
-    def _sql_over(self, node, path):
-        from calc_flow.symbolic.over import analyze, native_plan, relation_node
+    def _sql_over(self, node, path, plan):
+        from calc_flow.symbolic.over import analyze, relation_node
 
-        plan = native_plan(node)
-        if plan is None:
-            return None
-        if "error" in plan:
-            item = plan["error"]
-            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
-            return TableFacts(
-                (),
-                _SQLRowOrigin(node.digest),
-                frozenset({"bounded_over"}),
-                None,
-                (),
-                (),
-            )
         child = self.table(node.args[0], f"{path}.sql.over.value")
         relation = relation_node(node, plan, child.schema)
         self._sql_over_nodes[node.digest] = relation
@@ -1057,23 +1056,9 @@ class _Analyzer:
 
         return analyze(self, node, path)
 
-    def _sql_order(self, node, path):
-        from calc_flow.symbolic.order import analyze, native_plan, relation_node
+    def _sql_order(self, node, path, plan):
+        from calc_flow.symbolic.order import analyze, relation_node
 
-        plan = native_plan(node)
-        if plan is None:
-            return None
-        if "error" in plan:
-            item = plan["error"]
-            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
-            return TableFacts(
-                (),
-                _SQLRowOrigin(node.digest),
-                frozenset({"bounded_order"}),
-                None,
-                (),
-                (),
-            )
         child = self.table(node.args[0], f"{path}.sql.order.value")
         relation = relation_node(node, plan, child.schema)
         self._sql_order_nodes[node.digest] = relation
@@ -1089,18 +1074,9 @@ class _Analyzer:
 
         return analyze(self, node, path)
 
-    def _sql_distinct(self, node, path):
-        from calc_flow.symbolic.distinct import analyze, native_plan, relation_node
+    def _sql_distinct(self, node, path, plan):
+        from calc_flow.symbolic.distinct import analyze, relation_node
 
-        plan = native_plan(node)
-        if plan is None:
-            return None
-        if "error" in plan:
-            item = plan["error"]
-            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
-            return TableFacts(
-                (), _SQLRowOrigin(node.digest), frozenset({"distinct"}), None, (), ()
-            )
         child = self.table(node.args[0], f"{path}.sql.distinct.value")
         relation = relation_node(node, plan, child.schema)
         self._sql_distinct_nodes[node.digest] = relation
@@ -1111,63 +1087,27 @@ class _Analyzer:
         self._table_cache[relation.digest] = result
         return result
 
-    def _sql_asof_join(self, node, path):
+    def _sql_asof_join(self, node, path, plan):
         from calc_flow.symbolic.asof import analyze_asof
-        from calc_flow.symbolic.asof_sql import join_node, native_plan
+        from calc_flow.symbolic.asof_sql import join_node
 
-        plan = native_plan(node)
-        if plan is None:
-            return None
-        if "error" in plan:
-            item = plan["error"]
-            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
-            return TableFacts(
-                (),
-                _SQLRowOrigin(node.digest),
-                frozenset({"stream_asof_join"}),
-                None,
-                (),
-                (),
-            )
         joined = join_node(node, plan)
         self._sql_asof_nodes[node.digest] = joined
         facts = analyze_asof(self, joined, f"{path}.sql.asof_join")
         self._table_cache[joined.digest] = facts
         return facts
 
-    def _sql_inner_join(self, node, path):
-        from calc_flow.symbolic.inner_join_sql import join_node, native_plan
+    def _sql_inner_join(self, node, path, plan):
+        from calc_flow.symbolic.inner_join_sql import join_node
 
-        plan = native_plan(node)
-        if plan is None:
-            return None
-        if "error" in plan:
-            item = plan["error"]
-            self.issue(f"{path}.{item['path']}", item["code"], item["message"])
-            return TableFacts(
-                (), _SQLRowOrigin(node.digest), frozenset({"stream_join"}), None, (), ()
-            )
         joined = join_node(node, plan)
         self._sql_join_nodes[node.digest] = joined
         return self._stream_join_table(joined, path, role=f"{path}.sql.inner_join")
 
-    def _sql_window(self, node, path):
-        from calc_flow.symbolic.event_window_sql import native_plan, window_node
+    def _sql_window(self, node, path, plan):
+        from calc_flow.symbolic.event_window_sql import window_node
 
         try:
-            plan = native_plan(node)
-            if plan is None:
-                return None
-            if "error" in plan:
-                diagnostic = plan["error"]
-                self.issue(
-                    f"{path}.{diagnostic['path']}",
-                    diagnostic["code"],
-                    diagnostic["message"],
-                )
-                return TableFacts(
-                    (), _SQLRowOrigin(node.digest), frozenset({"window"}), None, (), ()
-                )
             window = window_node(node, plan)
             self._sql_window_nodes[node.digest] = window
             result = self._event_window_table(window, path, role=f"{path}.sql.window")

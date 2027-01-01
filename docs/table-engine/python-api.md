@@ -78,7 +78,7 @@ be inferred.
 | Operation                                      | Meaning                                                             |
 |------------------------------------------------|---------------------------------------------------------------------|
 | `t["price"]`                                   | Select one named column expression                                  |
-| `+`, `-`, `*`, `/`, unary `-`                  | Compose arithmetic, including reflected scalar arithmetic           |
+| `+`, `-`, `*`, `/`, `%`, unary `-`             | Compose arithmetic, including reflected scalar arithmetic           |
 | `==`, `!=`, `<`, `<=`, `>`, `>=`               | Build comparison expressions                                        |
 | `&`, `\|`, `~`                                 | Compose boolean expressions; parenthesize comparisons               |
 | `t.with_columns(mapping, **named)`             | Append named expressions; `mapping` is optional                     |
@@ -90,7 +90,11 @@ be inferred.
 | `expression.identical(other)`                  | Compare structural identity as a Python boolean                     |
 
 Use `&`, `|`, and `~` instead of `and`, `or`, and `not`; converting an expression
-to `bool` fails. Chained comparisons, `**`, `//`, and `%` are unsupported.
+to `bool` fails. Chained comparisons, `**`, and `//` are unsupported.
+The `%` operator computes the remainder with the sign of the dividend for
+matching numeric types. For an Int64 column `x` containing `-5`,
+`t["x"] % 4` yields `-1`. Reflected expressions such as `10 % t["x"]`
+also work.
 `select` requires at least one column and takes literal column-name strings,
 not formula source. Use named arguments for calculations. `with_columns` also accepts a `FeatureSet`
 and copies mappings in insertion order before appending keyword entries.

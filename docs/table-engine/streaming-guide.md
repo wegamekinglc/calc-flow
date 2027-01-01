@@ -2243,8 +2243,7 @@ the configured state budget.
 
 ### Cross-section execution choices
 
-Version `2026.12.20` adds cross-section calculations in sessions alongside
-`collect` and `stream`. The [portable package](../getting-started.md#install-published-packages)
+Cross-section calculations support `session`, `collect` and `stream`. The [portable package](../getting-started.md#install-published-packages)
 also includes `SourceBinding.from_complete_ticks` and `Runtime.single_worker()`.
 
 When one consumer needs both the mean and the deviation from that mean,

@@ -4,12 +4,11 @@ use crate::{AggregateFunction, Result, WindowSpec, dataframe::invalid};
 use datafusion::{
     execution::FunctionRegistry,
     sql::{
-        parser::Statement as DFStatement,
         planner::IdentNormalizer,
         sqlparser::ast::{
             Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
             ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-            Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
+            TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
         },
     },
 };
@@ -53,24 +52,13 @@ impl Visitor for FindWindow {
 fn error(message: impl std::fmt::Display) -> crate::CalcFlowError {
     invalid("sql.window", "capability_mismatch", message)
 }
-fn query(statement: &DFStatement) -> Option<&Query> {
-    let DFStatement::Statement(statement) = statement else {
-        return None;
-    };
-    let Statement::Query(query) = statement.as_ref() else {
-        return None;
-    };
-    Some(query)
-}
 
 #[doc(hidden)]
 pub fn event_window_query(text: &str, aliases: &[String]) -> Result<Option<EventWindowQuery>> {
-    let parsed = crate::expression::parse_select_query(text)
-        .map_err(|error| invalid("sql.query", "invalid_literal", error))?;
-    let statement = parsed.statement();
-    let Some(query) = query(&statement) else {
-        return Ok(None);
-    };
+    super::probe(text, aliases, recognize)
+}
+
+pub(super) fn recognize(query: &Query, aliases: &[String]) -> Result<Option<EventWindowQuery>> {
     if !matches!(query.visit(&mut FindWindow), ControlFlow::Break(())) {
         return Ok(None);
     }
@@ -207,12 +195,7 @@ fn validate_shape(query: &Query) -> Result<()> {
         unreachable!()
     };
     let seed = crate::expression::parse_select_query("SELECT x FROM input")?;
-    let seed_statement = seed.statement();
-    let SetExpr::Select(seed) = self::query(&seed_statement)
-        .expect("SELECT seed")
-        .body
-        .as_ref()
-    else {
+    let SetExpr::Select(seed) = super::query(&seed).expect("SELECT seed").body.as_ref() else {
         unreachable!()
     };
     clean.from.clone_from(&seed.from);
@@ -330,8 +313,7 @@ pub fn sql_passthrough_columns(
         return Ok(None);
     }
     let parsed = crate::expression::parse_select_query(text)?;
-    let statement = parsed.statement();
-    let Some(query) = query(&statement) else {
+    let Some(query) = super::query(&parsed) else {
         return Ok(None);
     };
     Ok(columns_for_query(query, text, alias))

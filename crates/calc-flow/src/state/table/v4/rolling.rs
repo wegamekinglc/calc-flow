@@ -979,15 +979,15 @@ mod tests {
 
     const FULL_WINDOW: usize = 50_000;
 
-    fn full_ring_schema() -> super::StateTable {
+    fn ring_schema(window: usize) -> super::StateTable {
         let mut table = super::StateTable::with_checkpointing(true);
         table.add_keyed_column("transition_count", crate::state::table::ValueKind::UInt64);
-        table.add_numeric_rows_column("numeric", FULL_WINDOW);
+        table.add_numeric_rows_column("numeric", window);
         table
     }
 
     fn populated_full_rings() -> (super::StateTable, [EntityKey; 2]) {
-        let mut hot = full_ring_schema();
+        let mut hot = ring_schema(FULL_WINDOW);
         let keys = [EntityKey::new(b"a".to_vec()), EntityKey::new(b"b".to_vec())];
         hot.begin().unwrap();
         for (key, offset) in keys.iter().zip([0, 50]) {
@@ -1002,18 +1002,25 @@ mod tests {
         (hot, keys)
     }
 
-    async fn persist_full_ring_cut(
+    async fn first_ring_cut(
         store: &mut super::V4Store,
         hot: &mut super::StateTable,
-    ) -> super::V4Manifest {
-        use super::{
-            RollingPageHandles, RollingPageSettlement, RollingPagesCapture, V4InflightBudget,
-            V4Manifest,
-        };
-        let mut manifest = V4Manifest::from_bytes(include_bytes!(
+    ) -> (super::V4Manifest, super::RollingPageHandles) {
+        let manifest = super::V4Manifest::from_bytes(include_bytes!(
             "../../../../tests/fixtures/checkpoint-v4/manifest-v4.json"
         ))
         .unwrap();
+        persist_ring_cut(store, hot, manifest, super::RollingPageHandles::default()).await
+    }
+
+    async fn persist_ring_cut(
+        store: &mut super::V4Store,
+        hot: &mut super::StateTable,
+        mut manifest: super::V4Manifest,
+        previous: super::RollingPageHandles,
+    ) -> (super::V4Manifest, super::RollingPageHandles) {
+        use super::{RollingPageSettlement, RollingPagesCapture, V4InflightBudget};
+
         let epoch = manifest.epoch;
         let metadata = serde_json::from_value(serde_json::json!({
             "operator_id": "rolling",
@@ -1029,7 +1036,7 @@ mod tests {
             hot.freeze(epoch).unwrap(),
             Vec::new(),
             metadata,
-            RollingPageHandles::default(),
+            previous,
             settlement.clone(),
             V4InflightBudget::default().reserve(0).unwrap(),
         )
@@ -1039,9 +1046,8 @@ mod tests {
             .await
             .unwrap();
         published.publish();
-        settlement.settle(hot, epoch).unwrap();
         manifest.operators.insert("rolling".into(), operator);
-        manifest
+        (manifest, settlement.settle(hot, epoch).unwrap())
     }
 
     #[tokio::test]
@@ -1050,7 +1056,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let namespace = directory.path().join("manifests");
         let mut store = super::V4Store::new(namespace.join("lineage"));
-        let mut manifest = persist_full_ring_cut(&mut store, &mut hot).await;
+        let (mut manifest, _) = first_ring_cut(&mut store, &mut hot).await;
         manifest.manifest_fingerprint =
             crate::state::v4::manifest::manifest_fingerprint(&manifest).unwrap();
         store.publish_manifest(&manifest).unwrap();
@@ -1090,7 +1096,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let mut store = V4Store::new(directory.path().join("lineage"));
-        let manifest = persist_full_ring_cut(&mut store, &mut hot).await;
+        let (manifest, _) = first_ring_cut(&mut store, &mut hot).await;
         let epoch = manifest.epoch;
         let root = &manifest.operators["rolling"].partitions().unwrap()[0].root;
         let index_bytes = store
@@ -1148,7 +1154,7 @@ mod tests {
         );
         assert_eq!(store.stats().recovery_hashes - before, 3);
         assert!(budget.reserve(1).is_err());
-        let mut cold = full_ring_schema();
+        let mut cold = ring_schema(FULL_WINDOW);
         let (_, pending) =
             restore_rolling_pages(&mut cold, &restored, "rolling", epoch, &Schema::empty())
                 .unwrap();
@@ -1174,6 +1180,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn rolling_index(store: &super::V4Store, manifest: &super::V4Manifest) -> PartitionIndex {
+        let root = &manifest.operators["rolling"].partitions().unwrap()[0].root;
+        let bytes = store
+            .read_typed_object_owned(root, super::ObjectKind::PartitionIndex, manifest.epoch)
+            .unwrap();
+        PartitionIndex::from_bytes(&bytes, manifest.epoch).unwrap()
+    }
+
+    #[tokio::test]
+    async fn parallel_restore_keeps_new_and_carried_rolling_packs_distinct() {
+        use super::{
+            V4InflightBudget, V4Store, load_rolling_pages_parallel, pack::pack_handles,
+            restore_rolling_pages,
+        };
+
+        const WINDOW: usize = 4;
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(directory.path().join("lineage"));
+        let mut hot = ring_schema(WINDOW);
+        let keys: Vec<_> = (0..160_u8).map(|i| EntityKey::new(vec![i])).collect();
+        hot.begin().unwrap();
+        for (key, value) in keys.iter().zip(0_u32..) {
+            let id = hot.resolve_or_append(key.clone()).unwrap();
+            hot.push_numeric_rows(0, id, Some(f64::from(value)))
+                .unwrap();
+            hot.set_u64(0, id, 1).unwrap();
+        }
+        hot.commit().unwrap();
+        let (mut manifest, handles) = first_ring_cut(&mut store, &mut hot).await;
+        let first = rolling_index(&store, &manifest);
+        let packs = pack_handles(&first).unwrap();
+        assert_eq!(packs.len(), 2);
+        let second = *packs
+            .values()
+            .find(|handle| handle.object_id == "rolling-pack-v1-1")
+            .unwrap();
+
+        // Only the first ring and its keyed page change. The new pack reuses
+        // the first pack's object ID, while clean rings still reference both old packs.
+        hot.begin().unwrap();
+        let id = hot.resolve_or_append(keys[0].clone()).unwrap();
+        hot.push_numeric_rows(0, id, Some(42.0)).unwrap();
+        hot.set_u64(0, id, 2).unwrap();
+        hot.commit().unwrap();
+        manifest.epoch += 1;
+        let (manifest, _) = persist_ring_cut(&mut store, &mut hot, manifest, handles).await;
+        let next = rolling_index(&store, &manifest);
+        let live = pack_handles(&next).unwrap();
+        assert_eq!(live.len(), 3);
+        for (key, handle) in packs {
+            assert_eq!(live[&key], handle);
+        }
+        assert!(live.values().any(|handle| handle.epoch == manifest.epoch));
+
+        let limit = 16 << 20;
+        let budget = V4InflightBudget::new(limit);
+        let load = || load_rolling_pages_parallel(&store, &manifest, "rolling", WINDOW, &budget, 2);
+        let snapshot = load().unwrap();
+        let mut cold = ring_schema(WINDOW);
+        restore_rolling_pages(
+            &mut cold,
+            &snapshot,
+            "rolling",
+            manifest.epoch,
+            &Schema::empty(),
+        )
+        .unwrap();
+        drop(snapshot);
+        for key in keys {
+            let next_mean = |table: &mut super::StateTable| {
+                table.begin().unwrap();
+                let id = table.resolve_or_append(key.clone()).unwrap();
+                table.push_numeric_rows(0, id, Some(3.0)).unwrap();
+                table.commit().unwrap();
+                table.numeric_mean(0, id).unwrap().map(f64::to_bits)
+            };
+            assert_eq!(next_mean(&mut cold), next_mean(&mut hot));
+        }
+        let path = directory.path().join(&second.relative_path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        let error = load().unwrap_err();
+        assert!(
+            matches!(error, crate::CalcFlowError::CheckpointMismatch { ref message } if message.contains("checksum"))
+        );
+        assert!(budget.reserve(limit).is_ok());
     }
 
     fn metadata_index() -> PartitionIndex {

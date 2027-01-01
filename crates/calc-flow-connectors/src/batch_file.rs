@@ -2,19 +2,102 @@
 
 use std::fs::{File, Metadata};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
     CalcFlowError, ConnectorDescriptor, ConnectorError, ConnectorKind, ConnectorOperation,
     FiniteSourceFactory, FormatIdentity, JsonMap, OpenedFiniteSource, ProjectSourceBinding, Result,
     SecretResolver,
 };
+use datafusion::common::DataFusionError;
+use tokio::sync::mpsc::Sender;
 
 use crate::{
     batch_csv, batch_ipc, batch_ndjson, batch_parquet, file_connector_descriptor,
     file_connector_identity, options,
 };
+
+pub(crate) type BatchSender = Sender<datafusion::common::Result<RecordBatch>>;
+
+fn scan_error(path: &Path, error: CalcFlowError) -> DataFusionError {
+    DataFusionError::External(Box::new(error)).context(path.display().to_string())
+}
+
+/// Decode concurrently, but drain the bounded per-file queues in snapshot order.
+pub(crate) fn read_ordered(
+    files: &[(PathBuf, FileStamp)],
+    sender: &BatchSender,
+    workers: usize,
+    capacity: usize,
+    format: &str,
+    read: impl Fn(&Path, &FileStamp, &BatchSender) -> Result<()>,
+    prefetch: impl Fn(&Path, &FileStamp, &SyncSender<RecordBatch>) -> Result<()> + Copy + Send,
+) -> datafusion::common::Result<()> {
+    if workers <= 1 || files.len() < 2 {
+        for (path, stamp) in files {
+            if sender.is_closed() {
+                break;
+            }
+            read(path, stamp, sender).map_err(|error| scan_error(path, error))?;
+        }
+        return Ok(());
+    }
+
+    for wave in files.chunks(workers) {
+        if sender.is_closed() {
+            break;
+        }
+        std::thread::scope(|scope| {
+            let mut receivers = Vec::with_capacity(wave.len());
+            let mut handles = Vec::with_capacity(wave.len());
+            for (path, stamp) in wave {
+                let (tx, rx) = sync_channel(capacity);
+                receivers.push(rx);
+                handles.push(scope.spawn(move || prefetch(path, stamp, &tx)));
+            }
+            // Drop all receivers before joining. File errors travel only via the
+            // worker results, which we inspect in snapshot order.
+            forward_receivers(receivers, sender);
+            join_workers(wave, handles, format)
+        })?;
+    }
+    Ok(())
+}
+
+fn forward_receivers(receivers: Vec<Receiver<RecordBatch>>, sender: &BatchSender) {
+    for rx in receivers {
+        for batch in rx {
+            if sender.blocking_send(Ok(batch)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn join_workers(
+    wave: &[(PathBuf, FileStamp)],
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>,
+    format: &str,
+) -> datafusion::common::Result<()> {
+    let mut first_err = None;
+    for ((path, _), handle) in wave.iter().zip(handles) {
+        let worker = handle.join().map_err(|_| {
+            DataFusionError::Execution(format!("{format} prefetch worker panicked"))
+        })?;
+        if first_err.is_none()
+            && let Err(error) = worker
+        {
+            first_err = Some(scan_error(path, error));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
 
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
 pub(crate) const DEFAULT_BATCH_BYTES: usize = 64 * 1024 * 1024;
@@ -329,4 +412,106 @@ pub(crate) fn open_unchanged(path: &Path, stamp: &FileStamp) -> std::io::Result<
         return Err(std::io::Error::other("file input changed during the run"));
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    fn inputs(dir: &Path) -> Vec<(PathBuf, FileStamp)> {
+        ["first", "second", "third"]
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, b"x").unwrap();
+                let stamp = FileStamp::at(&path).unwrap();
+                (path, stamp)
+            })
+            .into()
+    }
+
+    #[test]
+    fn test_ordered_scan_reports_first_file_error_in_serial_and_parallel() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = inputs(dir.path());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        for workers in [1, 2] {
+            let error = read_ordered(
+                &files,
+                &sender,
+                workers,
+                1,
+                "CSV",
+                |_, _, _| Err(failure("read", "unreadable")),
+                |_, _, _| Err(failure("read", "unreadable")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&files[0].0.display().to_string()), "{error}");
+            assert!(error.contains("unreadable"));
+        }
+    }
+
+    #[test]
+    fn test_full_downstream_preserves_every_batch_across_files() {
+        use arrow::array::{ArrayRef, Int64Array};
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let batches = (0..33)
+            .map(|id| {
+                let column: ArrayRef = Arc::new(Int64Array::from(vec![id]));
+                RecordBatch::try_from_iter([("id", column)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        sender.try_send(Ok(batches[0].clone())).unwrap();
+        let mut files = Vec::new();
+        for group in batches[1..].chunks(16) {
+            let (tx, rx) = sync_channel(group.len());
+            for batch in group {
+                tx.send(batch.clone()).unwrap();
+            }
+            files.push(rx);
+        }
+        let forward = std::thread::spawn(move || forward_receivers(files, &sender));
+        for expected in batches {
+            assert_eq!(receiver.blocking_recv().unwrap().unwrap(), expected);
+        }
+        assert!(receiver.blocking_recv().is_none());
+        forward.join().unwrap();
+    }
+
+    #[test]
+    fn test_downstream_close_unblocks_prefetch_and_skips_next_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = inputs(dir.path());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (done, finished) = std::sync::mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            let stopped = AtomicUsize::new(0);
+            let batch = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty()));
+            read_ordered(
+                &files,
+                &sender,
+                2,
+                1,
+                "NDJSON",
+                |_, _, _| panic!("expected parallel scan"),
+                |_, _, tx| {
+                    while tx.send(batch.clone()).is_ok() {}
+                    stopped.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            done.send(stopped.into_inner()).unwrap();
+        });
+        receiver.blocking_recv().unwrap().unwrap();
+        drop(receiver);
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        scan.join().unwrap();
+    }
 }

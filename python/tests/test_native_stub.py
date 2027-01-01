@@ -83,7 +83,7 @@ def test_session_stubs_match_native_methods() -> None:
     module = ast.parse(stub_path.read_text(encoding="utf-8"))
     classes = {
         node.name: {
-            item.name for item in node.body if isinstance(item, ast.FunctionDef)
+            item.name: item for item in node.body if isinstance(item, ast.FunctionDef)
         }
         for node in module.body
         if isinstance(node, ast.ClassDef)
@@ -99,3 +99,20 @@ def test_session_stubs_match_native_methods() -> None:
     ):
         assert method in classes["_StreamSession"]
         assert hasattr(_native._StreamSession, method)
+
+    for owner, name, result in (
+        ("_ArrowResultQueue", "try_next_table", "tuple[str, pa.Table] | None"),
+        (
+            "_ArrowResultQueue",
+            "next_table_async",
+            "Awaitable[tuple[str, pa.Table] | None]",
+        ),
+        ("_StreamSession", "_push_array", "NativeArray"),
+    ):
+        assert name in classes[owner]
+        method = classes[owner][name]
+        runtime = getattr(getattr(_native, owner), name)
+        assert [arg.arg for arg in method.args.args] == list(
+            inspect.signature(runtime).parameters
+        )
+        assert ast.unparse(method.returns) == result

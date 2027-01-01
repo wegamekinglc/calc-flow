@@ -6,6 +6,7 @@
 //! aggregate window state is rebuilt from the retained history rows on
 //! restore.
 
+use super::time_key::KeyValue;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
@@ -2876,106 +2877,6 @@ impl SumClass {
     }
 }
 
-/// One entity or sequence key component in the Arrow total order (null
-/// before non-null); floats compare with the IEEE total order (SCE-00 D4).
-#[derive(Clone, Debug)]
-enum KeyValue {
-    Boolean(bool),
-    Signed(i64),
-    Unsigned(u64),
-    Float32(f32),
-    Float64(f64),
-    String(String),
-    Date32(i32),
-    Date64(i64),
-    Timestamp(i64),
-}
-
-impl KeyValue {
-    fn from_nullable_scalar(scalar: &ScalarValue, node_id: &str) -> Result<Option<Self>> {
-        if scalar.is_null() {
-            return Ok(None);
-        }
-        Self::from_required_scalar(scalar, node_id).map(Some)
-    }
-
-    fn from_required_scalar(scalar: &ScalarValue, node_id: &str) -> Result<Self> {
-        let value = match scalar {
-            ScalarValue::Boolean(value) => value.map(Self::Boolean),
-            ScalarValue::Int8(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int16(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int32(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int64(value) => value.map(Self::Signed),
-            ScalarValue::UInt8(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt16(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt32(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt64(value) => value.map(Self::Unsigned),
-            ScalarValue::Float32(value) => value.map(Self::Float32),
-            ScalarValue::Float64(value) => value.map(Self::Float64),
-            ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) => {
-                value.clone().map(Self::String)
-            }
-            ScalarValue::Date32(value) => value.map(Self::Date32),
-            ScalarValue::Date64(value) => value.map(Self::Date64),
-            ScalarValue::TimestampMicrosecond(value, _) => value.map(Self::Timestamp),
-            other => {
-                return Err(operator_error(
-                    node_id,
-                    &format!(
-                        "rolling key column has unsupported value type {}",
-                        other.data_type()
-                    ),
-                ));
-            }
-        };
-        value.ok_or_else(|| operator_error(node_id, "rolling sequence key value is null"))
-    }
-}
-
-impl PartialEq for KeyValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for KeyValue {}
-
-impl PartialOrd for KeyValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for KeyValue {
-    fn cmp(&self, other: &Self) -> Ordering {
-        fn rank(value: &KeyValue) -> u8 {
-            match value {
-                KeyValue::Boolean(_) => 0,
-                KeyValue::Signed(_) => 1,
-                KeyValue::Unsigned(_) => 2,
-                KeyValue::Float32(_) => 3,
-                KeyValue::Float64(_) => 4,
-                KeyValue::String(_) => 5,
-                KeyValue::Date32(_) => 6,
-                KeyValue::Date64(_) => 7,
-                KeyValue::Timestamp(_) => 8,
-            }
-        }
-        match (self, other) {
-            (Self::Boolean(left), Self::Boolean(right)) => left.cmp(right),
-            (Self::Unsigned(left), Self::Unsigned(right)) => left.cmp(right),
-            (Self::Float32(left), Self::Float32(right)) => left.total_cmp(right),
-            (Self::Float64(left), Self::Float64(right)) => left.total_cmp(right),
-            (Self::String(left), Self::String(right)) => left.cmp(right),
-            (Self::Date32(left), Self::Date32(right)) => i64::from(*left).cmp(&i64::from(*right)),
-            (Self::Signed(left), Self::Signed(right))
-            | (Self::Date64(left), Self::Date64(right))
-            | (Self::Timestamp(left), Self::Timestamp(right)) => left.cmp(right),
-            _ => rank(self).cmp(&rank(other)),
-        }
-    }
-}
-
 fn key_scalar(value: &KeyValue, data_type: &DataType) -> Result<ScalarValue> {
     let mismatch = || {
         state_format(format!(
@@ -3991,6 +3892,7 @@ impl EntityRowView<'_> {
                     .map(|column| {
                         KeyValue::from_required_scalar(
                             &self.history[combined][column.index],
+                            "rolling",
                             "rolling",
                         )
                         .expect("rolling history rows carry required sequence keys")

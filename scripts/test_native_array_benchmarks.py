@@ -6,9 +6,14 @@ import numpy as np
 import pyarrow as pa
 
 import calc_flow.array as cfa
-from benchmarks.native_array_cases import EAGER_CASES, eager_case
+from benchmarks.native_array_cases import (
+    EAGER_CASES,
+    bridge_case,
+    eager_case,
+    program_case,
+)
 from benchmarks.native_array_support import measure_native
-from benchmarks.support import BenchmarkScale
+from benchmarks.support import BenchmarkScale, selected_scale
 from scripts.benchmark_suite.identity import validate_identity
 
 
@@ -48,6 +53,25 @@ class NativeArrayBenchmarkTests(unittest.TestCase):
         self.assertEqual(workload["parameters"]["signal_span"], 9)
         self.assertRegex(workload["input_sha256"], r"^[0-9a-f]{64}$")
         self.assertRegex(metadata["native_binary_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_collection_keeps_planning_context_outside_v1_identity(self) -> None:
+        for build, parameters in (
+            (program_case, {"expression": "mean(x*x+1)"}),
+            (bridge_case, {"input_width": 4, "output_width": 2}),
+        ):
+            with self.subTest(case=build.__name__):
+                benchmark = _Recorder()
+                measure_native(benchmark, build(selected_scale()))
+                metadata = benchmark.snapshot
+                validate_identity(metadata)
+                workload = metadata["workload_identity"]
+                self.assertEqual(
+                    workload["parameters"], {"planning": "fresh-per-call", **parameters}
+                )
+                self.assertNotIn("planning_context", workload)
+                self.assertEqual(
+                    metadata["planning_context"], "shared-runtime-cache-eligible"
+                )
 
 
 class _Recorder:

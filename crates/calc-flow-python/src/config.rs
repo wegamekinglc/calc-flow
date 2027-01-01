@@ -177,6 +177,21 @@ impl PyRuntime {
         })
     }
 
+    fn retain_python_root(&self, root: Arc<PythonRoot>) -> PyResult<()> {
+        let mut state = self.state.write();
+        let state = state
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_RUNTIME_MESSAGE))?;
+        if !state
+            .roots
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &root))
+        {
+            state.roots.push(root);
+        }
+        Ok(())
+    }
+
     #[allow(
         dead_code,
         reason = "Task 18 registers Python-hosted provider factories through this GC-safe seam"
@@ -200,18 +215,7 @@ impl PyRuntime {
         providers
             .register_batch(provider, name, version, Arc::clone(factory))
             .map_err(crate::error::to_py_err)?;
-        let mut state = self.state.write();
-        let state = state
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_RUNTIME_MESSAGE))?;
-        if !state
-            .roots
-            .iter()
-            .any(|existing| Arc::ptr_eq(existing, &root))
-        {
-            state.roots.push(root);
-        }
-        Ok(())
+        self.retain_python_root(root)
     }
 
     /// Registers a trusted stateless stream factory and retains its callback.
@@ -233,18 +237,7 @@ impl PyRuntime {
         providers
             .register_stream(provider, name, version, Arc::clone(factory))
             .map_err(crate::error::to_py_err)?;
-        let mut state = self.state.write();
-        let state = state
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_RUNTIME_MESSAGE))?;
-        if !state
-            .roots
-            .iter()
-            .any(|existing| Arc::ptr_eq(existing, &root))
-        {
-            state.roots.push(root);
-        }
-        Ok(())
+        self.retain_python_root(root)
     }
 
     #[allow(
@@ -271,18 +264,7 @@ impl PyRuntime {
             registry.register_datafusion(reference, Arc::clone(udf), argument_count)
         };
         registration.map_err(crate::error::to_py_err)?;
-        let mut state = self.state.write();
-        let state = state
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_RUNTIME_MESSAGE))?;
-        if !state
-            .roots
-            .iter()
-            .any(|existing| Arc::ptr_eq(existing, &root))
-        {
-            state.roots.push(root);
-        }
-        Ok(())
+        self.retain_python_root(root)
     }
 
     fn record_udf_metadata(&self, metadata: UdfCatalogMetadata) -> PyResult<()> {
@@ -593,18 +575,7 @@ impl PyRuntime {
         decoders
             .register(Arc::new(decoder))
             .map_err(crate::error::to_py_err)?;
-        let mut state = self.state.write();
-        let state = state
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_RUNTIME_MESSAGE))?;
-        if !state
-            .roots
-            .iter()
-            .any(|existing| Arc::ptr_eq(existing, &root))
-        {
-            state.roots.push(root);
-        }
-        Ok(())
+        self.retain_python_root(root)
     }
 
     fn catalog<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1064,58 +1035,92 @@ pub(crate) fn _union_all_queries(query: &str, aliases: &Bound<'_, PyList>) -> Py
     serde_json::to_string(&arms).map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
-#[pyfunction]
-fn _inner_join_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
-    let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::inner_join_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
+fn query_description(
+    plan: calc_flow::Result<serde_json::Result<serde_json::Value>>,
+    sql_prefix: Option<&str>,
+) -> PyResult<String> {
+    let description = match plan {
+        Ok(value) => value.map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
         Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
             let (code, message) = message
                 .split_once(": ")
                 .unwrap_or(("invalid_literal", &message));
-            serde_json::json!({"error": {"path": field, "code": code, "message": message}})
+            let path = if sql_prefix.is_some_and(|prefix| field.starts_with(prefix)) {
+                format!("sql.{field}")
+            } else {
+                field
+            };
+            serde_json::json!({"error": {"path": path, "code": code, "message": message}})
         }
         Err(error) => return Err(crate::error::to_py_err(error)),
     };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    serde_json::to_string(&description).map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+fn _native_relation_query(
+    query: &str,
+    aliases: &Bound<'_, PyList>,
+) -> PyResult<Option<(&'static str, String)>> {
+    use calc_flow::sql::NativeQuery;
+    let aliases = aliases.extract::<Vec<String>>()?;
+    let Some(plan) = calc_flow::sql::native_query(query, &aliases) else {
+        return Ok(None);
+    };
+    let (kind, description) = match plan {
+        NativeQuery::Over(plan) => (
+            "bounded_over",
+            query_description(plan.map(serde_json::to_value), Some("sort"))?,
+        ),
+        NativeQuery::Order(plan) => (
+            "bounded_order",
+            query_description(plan.map(serde_json::to_value), Some("sort"))?,
+        ),
+        NativeQuery::Distinct(plan) => (
+            "distinct",
+            query_description(plan.map(serde_json::to_value), Some("distinct"))?,
+        ),
+        NativeQuery::AsofJoin(plan) => (
+            "stream_asof_join",
+            query_description(plan.map(serde_json::to_value), None)?,
+        ),
+        NativeQuery::InnerJoin(plan) => (
+            "stream_join",
+            query_description(plan.map(serde_json::to_value), None)?,
+        ),
+        NativeQuery::EventWindow(plan) => (
+            "window",
+            query_description(plan.map(serde_json::to_value), Some("window"))?,
+        ),
+    };
+    Ok(Some((kind, description)))
+}
+
+#[pyfunction]
+fn _inner_join_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
+    let aliases = aliases.extract::<Vec<String>>()?;
+    query_description(
+        calc_flow::sql::inner_join_query(query, &aliases).map(serde_json::to_value),
+        None,
+    )
 }
 
 #[pyfunction]
 fn _asof_join_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
     let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::asof_join_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
-        Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
-            let (code, message) = message
-                .split_once(": ")
-                .unwrap_or(("invalid_literal", &message));
-            serde_json::json!({"error": {"path": field, "code": code, "message": message}})
-        }
-        Err(error) => return Err(crate::error::to_py_err(error)),
-    };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    query_description(
+        calc_flow::sql::asof_join_query(query, &aliases).map(serde_json::to_value),
+        None,
+    )
 }
 
 #[pyfunction]
 fn _over_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
     let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::over_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
-        Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
-            let (code, message) = message
-                .split_once(": ")
-                .unwrap_or(("invalid_literal", &message));
-            serde_json::json!({"error":{"path":if field.starts_with("sort") {format!("sql.{field}")} else {field},"code":code,"message":message}})
-        }
-        Err(error) => return Err(crate::error::to_py_err(error)),
-    };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    query_description(
+        calc_flow::sql::over_query(query, &aliases).map(serde_json::to_value),
+        Some("sort"),
+    )
 }
 
 #[pyfunction]
@@ -1132,7 +1137,7 @@ fn _over_schema<'py>(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("over.expressions: {e}")))?;
     let operator =
         calc_flow::BoundedOrderOperator::new_over("schema", schema.into_inner(), expressions, spec)
-            .map_err(|error| over_schema_error(py, error))?;
+            .map_err(|error| schema_error(py, error, "over", "over.spec.state_budget"))?;
     ArrowSchema(
         operator.output_ports()[0]
             .schema()
@@ -1142,7 +1147,12 @@ fn _over_schema<'py>(
     .into_pyarrow(py)
 }
 
-fn over_schema_error(py: Python<'_>, error: calc_flow::CalcFlowError) -> PyErr {
+fn schema_error(
+    py: Python<'_>,
+    error: calc_flow::CalcFlowError,
+    attribute: &str,
+    budget_path: &str,
+) -> PyErr {
     let details = match &error {
         calc_flow::CalcFlowError::InvalidArgument { field, message } => Some((
             field.clone(),
@@ -1154,18 +1164,15 @@ fn over_schema_error(py: Python<'_>, error: calc_flow::CalcFlowError) -> PyErr {
         calc_flow::CalcFlowError::OperatorReason {
             reason_code: calc_flow::StreamingFailureReason::StateBudgetExceeded,
             ..
-        } => Some((
-            "over.spec.state_budget".into(),
-            "state_budget_exceeded".into(),
-        )),
+        } => Some((budget_path.into(), "state_budget_exceeded".into())),
         _ => None,
     };
     let exception = crate::error::to_py_err(error);
     if let Some((path, code)) = details {
         let value = exception.value(py);
         if let Err(error) = value
-            .setattr("_calc_flow_over_path", path)
-            .and_then(|()| value.setattr("_calc_flow_over_code", code))
+            .setattr(format!("_calc_flow_{attribute}_path"), path)
+            .and_then(|()| value.setattr(format!("_calc_flow_{attribute}_code"), code))
         {
             return error;
         }
@@ -1176,19 +1183,10 @@ fn over_schema_error(py: Python<'_>, error: calc_flow::CalcFlowError) -> PyErr {
 #[pyfunction]
 fn _order_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
     let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::order_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
-        Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
-            let (code, message) = message
-                .split_once(": ")
-                .unwrap_or(("invalid_literal", &message));
-            serde_json::json!({"error":{"path":if field.starts_with("sort") {format!("sql.{field}")} else {field},"code":code,"message":message}})
-        }
-        Err(error) => return Err(crate::error::to_py_err(error)),
-    };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    query_description(
+        calc_flow::sql::order_query(query, &aliases).map(serde_json::to_value),
+        Some("sort"),
+    )
 }
 
 #[pyfunction]
@@ -1207,7 +1205,7 @@ fn _order_schema<'py>(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("sort.by: {e}")))?;
     let operator =
         calc_flow::BoundedOrderOperator::new("schema", schema.into_inner(), by, fetch, spec)
-            .map_err(|error| order_schema_error(py, error))?;
+            .map_err(|error| schema_error(py, error, "order", "sort.spec.state_budget"))?;
     ArrowSchema(
         operator.output_ports()[0]
             .schema()
@@ -1217,53 +1215,13 @@ fn _order_schema<'py>(
     .into_pyarrow(py)
 }
 
-fn order_schema_error(py: Python<'_>, error: calc_flow::CalcFlowError) -> PyErr {
-    let details = match &error {
-        calc_flow::CalcFlowError::InvalidArgument { field, message } => Some((
-            field.clone(),
-            message
-                .split_once(": ")
-                .map_or("invalid_literal", |(code, _)| code)
-                .to_owned(),
-        )),
-        calc_flow::CalcFlowError::OperatorReason {
-            reason_code: calc_flow::StreamingFailureReason::StateBudgetExceeded,
-            ..
-        } => Some((
-            "sort.spec.state_budget".into(),
-            "state_budget_exceeded".into(),
-        )),
-        _ => None,
-    };
-    let exception = crate::error::to_py_err(error);
-    if let Some((path, code)) = details {
-        let value = exception.value(py);
-        if let Err(error) = value
-            .setattr("_calc_flow_order_path", path)
-            .and_then(|()| value.setattr("_calc_flow_order_code", code))
-        {
-            return error;
-        }
-    }
-    exception
-}
-
 #[pyfunction]
 fn _distinct_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
     let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::distinct_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
-        Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
-            let (code, message) = message
-                .split_once(": ")
-                .unwrap_or(("invalid_literal", &message));
-            serde_json::json!({"error":{"path":if field.starts_with("distinct") {format!("sql.{field}")} else {field},"code":code,"message":message}})
-        }
-        Err(error) => return Err(crate::error::to_py_err(error)),
-    };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    query_description(
+        calc_flow::sql::distinct_query(query, &aliases).map(serde_json::to_value),
+        Some("distinct"),
+    )
 }
 
 #[pyfunction]
@@ -1276,8 +1234,9 @@ fn _distinct_schema<'py>(
     use calc_flow::OperatorMetadata;
     let spec = serde_json::from_str(spec)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("distinct.spec: {e}")))?;
-    let operator = calc_flow::DistinctOperator::new("schema", schema.into_inner(), columns, spec)
-        .map_err(|error| distinct_schema_error(py, error))?;
+    let operator =
+        calc_flow::DistinctOperator::new("schema", schema.into_inner(), columns, spec)
+            .map_err(|error| schema_error(py, error, "distinct", "distinct.spec.state_budget"))?;
     ArrowSchema(
         operator.output_ports()[0]
             .schema()
@@ -1287,58 +1246,13 @@ fn _distinct_schema<'py>(
     .into_pyarrow(py)
 }
 
-fn distinct_schema_error(py: Python<'_>, error: calc_flow::CalcFlowError) -> PyErr {
-    let details = match &error {
-        calc_flow::CalcFlowError::InvalidArgument { field, message } => Some((
-            field.clone(),
-            message
-                .split_once(": ")
-                .map_or("invalid_literal", |(code, _)| code)
-                .to_owned(),
-        )),
-        calc_flow::CalcFlowError::OperatorReason {
-            reason_code: calc_flow::StreamingFailureReason::StateBudgetExceeded,
-            ..
-        } => Some((
-            "distinct.spec.state_budget".into(),
-            "state_budget_exceeded".into(),
-        )),
-        _ => None,
-    };
-    let exception = crate::error::to_py_err(error);
-    if let Some((path, code)) = details {
-        let value = exception.value(py);
-        if let Err(error) = value
-            .setattr("_calc_flow_distinct_path", path)
-            .and_then(|()| value.setattr("_calc_flow_distinct_code", code))
-        {
-            return error;
-        }
-    }
-    exception
-}
-
 #[pyfunction]
 fn _event_window_query(query: &str, aliases: &Bound<'_, PyList>) -> PyResult<String> {
     let aliases = aliases.extract::<Vec<String>>()?;
-    let description = match calc_flow::sql::event_window_query(query, &aliases) {
-        Ok(plan) => {
-            serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        }
-        Err(calc_flow::CalcFlowError::InvalidArgument { field, message }) => {
-            let (code, message) = message
-                .split_once(": ")
-                .unwrap_or(("invalid_literal", &message));
-            let path = if field.starts_with("window") {
-                format!("sql.{field}")
-            } else {
-                field
-            };
-            serde_json::json!({"error": {"path": path, "code": code, "message": message}})
-        }
-        Err(error) => return Err(crate::error::to_py_err(error)),
-    };
-    serde_json::to_string(&description).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    query_description(
+        calc_flow::sql::event_window_query(query, &aliases).map(serde_json::to_value),
+        Some("window"),
+    )
 }
 
 #[pyfunction]
@@ -1376,6 +1290,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn register_query_planners(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_native_relation_query, module)?)?;
     module.add_function(wrap_pyfunction!(_over_query, module)?)?;
     module.add_function(wrap_pyfunction!(_over_schema, module)?)?;
     module.add_function(wrap_pyfunction!(_order_query, module)?)?;

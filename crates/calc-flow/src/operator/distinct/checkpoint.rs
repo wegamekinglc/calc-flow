@@ -1,3 +1,4 @@
+use super::super::history::History;
 use super::super::sql::{ipc, metadata};
 use super::{DistinctOperator, DistinctSpec, owned};
 use crate::{
@@ -44,10 +45,10 @@ struct Control {
     late_metrics: Option<crate::operator::stream::LateMetricDelta>,
 }
 
+const HISTORY: History = History("distinct_v2");
+
 fn mismatch(message: impl std::fmt::Display) -> CalcFlowError {
-    CalcFlowError::CheckpointMismatch {
-        message: format!("distinct_v2: {message}"),
-    }
+    HISTORY.mismatch(message)
 }
 fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(
@@ -272,7 +273,7 @@ impl DistinctOperator {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<owned::OwnedBatch> {
         check()?;
-        validate_ipc(data.bytes(), control.retained_rows, self.columns.len())?;
+        HISTORY.validate_ipc(data.bytes(), control.retained_rows, self.columns.len())?;
         let _decode = decode_lease(data, control, pool, self.columns.len())?;
         let (raw, _metadata) =
             decode_raw(data, meta, self.output[0].schema().unwrap(), pool, check)?;
@@ -300,7 +301,7 @@ impl DistinctOperator {
         match (self.spec.state_layout(), control.late_metrics) {
             (2, None) => Ok(()),
             (3, Some(metrics)) => {
-                validate_metrics(metrics, control.closed)?;
+                HISTORY.validate_metrics(metrics, control.closed)?;
                 validate_metric_cut(control, metrics)
             }
             _ => Err(mismatch("late policy/metrics layout mismatch")),
@@ -471,135 +472,6 @@ fn validate_window_cut(c: &Control) -> Result<()> {
         return Err(mismatch("open window has a closing watermark"));
     }
     Ok(())
-}
-fn validate_metrics(m: crate::operator::stream::LateMetricDelta, closed: bool) -> Result<()> {
-    if m.null_event_time_rows != 0 || m.null_event_time_batches != 0 {
-        return Err(mismatch("unexpected null-time telemetry"));
-    }
-    if m.late_rows == 0 {
-        return validate_zero_metrics(m);
-    }
-    if !closed
-        || m.affected_batches == 0
-        || m.affected_batches > m.late_rows
-        || m.max_lateness_micros.is_none_or(|n| n == 0)
-    {
-        return Err(mismatch("invalid late totals"));
-    }
-    Ok(())
-}
-fn validate_zero_metrics(m: crate::operator::stream::LateMetricDelta) -> Result<()> {
-    if m.affected_batches != 0 || m.max_lateness_micros.is_some() {
-        return Err(mismatch("inconsistent zero metrics"));
-    }
-    Ok(())
-}
-fn validate_ipc(bytes: &[u8], rows: usize, columns: usize) -> Result<()> {
-    let (footer, start) = read_footer(bytes)?;
-    let mut total = 0;
-    if let Some(blocks) = footer.recordBatches() {
-        for block in blocks {
-            total = owned::add(total, validate_block(bytes, block, start, columns)?)?;
-        }
-    }
-    if total != rows {
-        return Err(mismatch("IPC retained row count mismatch"));
-    }
-    Ok(())
-}
-fn read_footer(bytes: &[u8]) -> Result<(datafusion::arrow::ipc::Footer<'_>, usize)> {
-    if bytes.len() < 10 || &bytes[bytes.len() - 6..] != b"ARROW1" {
-        return Err(mismatch("invalid IPC trailer"));
-    }
-    let size =
-        u32::from_le_bytes(bytes[bytes.len() - 10..bytes.len() - 6].try_into().unwrap()) as usize;
-    let start = bytes
-        .len()
-        .checked_sub(owned::add(size, 10)?)
-        .ok_or_else(|| mismatch("IPC footer length"))?;
-    let footer = datafusion::arrow::ipc::root_as_footer(&bytes[start..bytes.len() - 10])
-        .map_err(mismatch)?;
-    if footer.dictionaries().is_some_and(|v| !v.is_empty()) {
-        return Err(mismatch("dictionary history is unsupported"));
-    }
-    Ok((footer, start))
-}
-fn validate_block(
-    bytes: &[u8],
-    block: &datafusion::arrow::ipc::Block,
-    start: usize,
-    columns: usize,
-) -> Result<usize> {
-    let batch = read_record(bytes, block, start)?;
-    validate_nodes(batch, columns)?;
-    validate_buffers(batch, block.bodyLength())?;
-    usize::try_from(batch.length()).map_err(mismatch)
-}
-fn read_record<'a>(
-    bytes: &'a [u8],
-    block: &datafusion::arrow::ipc::Block,
-    start: usize,
-) -> Result<datafusion::arrow::ipc::RecordBatch<'a>> {
-    let offset = usize::try_from(block.offset()).map_err(mismatch)?;
-    let metadata = usize::try_from(block.metaDataLength()).map_err(mismatch)?;
-    validate_block_range(offset, metadata, block.bodyLength(), start)?;
-    let message = read_message(bytes, offset, metadata)?;
-    let batch = message
-        .header_as_record_batch()
-        .ok_or_else(|| mismatch("non-record history message"))?;
-    if batch.compression().is_some() {
-        return Err(mismatch("compressed history is unsupported"));
-    }
-    Ok(batch)
-}
-fn validate_block_range(offset: usize, metadata: usize, body: i64, start: usize) -> Result<()> {
-    let body = usize::try_from(body).map_err(mismatch)?;
-    if owned::add(owned::add(offset, metadata)?, body)? > start || metadata < 8 {
-        return Err(mismatch("IPC block exceeds file"));
-    }
-    Ok(())
-}
-fn read_message(
-    bytes: &[u8],
-    offset: usize,
-    metadata: usize,
-) -> Result<datafusion::arrow::ipc::Message<'_>> {
-    let prefix = if bytes.get(offset..offset + 4) == Some(&[255, 255, 255, 255]) {
-        8
-    } else {
-        4
-    };
-    let range = bytes
-        .get(offset + prefix..offset + metadata)
-        .ok_or_else(|| mismatch("IPC message range"))?;
-    datafusion::arrow::ipc::root_as_message(range).map_err(mismatch)
-}
-fn validate_nodes(batch: datafusion::arrow::ipc::RecordBatch<'_>, columns: usize) -> Result<()> {
-    let nodes = batch.nodes().ok_or_else(|| mismatch("missing IPC nodes"))?;
-    if nodes.len() != columns || nodes.iter().any(|n| invalid_node(n, batch.length())) {
-        return Err(mismatch("IPC row/node count mismatch"));
-    }
-    Ok(())
-}
-fn invalid_node(node: &datafusion::arrow::ipc::FieldNode, length: i64) -> bool {
-    node.length() != length || node.null_count() < 0 || node.null_count() > length
-}
-fn validate_buffers(batch: datafusion::arrow::ipc::RecordBatch<'_>, body: i64) -> Result<()> {
-    let buffers = batch
-        .buffers()
-        .ok_or_else(|| mismatch("missing IPC buffers"))?;
-    if buffers.iter().any(|b| invalid_buffer(b, body)) {
-        return Err(mismatch("IPC buffer exceeds body"));
-    }
-    Ok(())
-}
-fn invalid_buffer(buffer: &datafusion::arrow::ipc::Buffer, body: i64) -> bool {
-    buffer.offset() < 0
-        || buffer.length() < 0
-        || buffer
-            .offset()
-            .checked_add(buffer.length())
-            .is_none_or(|end| end > body)
 }
 fn validate_metric_cut(c: &Control, m: crate::operator::stream::LateMetricDelta) -> Result<()> {
     if m.late_rows == 0 {

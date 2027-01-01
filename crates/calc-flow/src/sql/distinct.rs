@@ -1,11 +1,10 @@
 //! AST authority shared by Rust and Python's explicit DISTINCT declarations.
 use crate::{DistinctSpec, EventTime, Result, StateBudget, dataframe::invalid};
 use datafusion::sql::{
-    parser::Statement as DFStatement,
     planner::IdentNormalizer,
     sqlparser::ast::{
         Distinct, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, SelectItem,
-        SetExpr, Statement, TableFactor, Value, Visit, Visitor,
+        SetExpr, TableFactor, Value, Visit, Visitor,
     },
 };
 use serde::Serialize;
@@ -72,15 +71,6 @@ pub(crate) fn window_time_from_columns(
         _ => Err(invalid()),
     }
 }
-fn query(statement: &DFStatement) -> Option<&Query> {
-    let DFStatement::Statement(s) = statement else {
-        return None;
-    };
-    let Statement::Query(q) = s.as_ref() else {
-        return None;
-    };
-    Some(q)
-}
 
 /// Recognizes explicit DISTINCT macros; malformed macro shapes never fall back.
 ///
@@ -88,12 +78,10 @@ fn query(statement: &DFStatement) -> Option<&Query> {
 /// Returns a clause/literal diagnostic outside the admitted top-level subset.
 #[doc(hidden)]
 pub fn distinct_query(text: &str, aliases: &[String]) -> Result<Option<DistinctQuery>> {
-    let parsed = crate::expression::parse_select_query(text)
-        .map_err(|error| invalid("sql.query", "invalid_literal", error))?;
-    let statement = parsed.statement();
-    let Some(q) = query(&statement) else {
-        return Ok(None);
-    };
+    super::probe(text, aliases, recognize)
+}
+
+pub(super) fn recognize(q: &Query, aliases: &[String]) -> Result<Option<DistinctQuery>> {
     if !matches!(q.visit(&mut Find), ControlFlow::Break(())) {
         return Ok(None);
     }
@@ -264,8 +252,7 @@ fn key_columns(
 }
 fn validate_shape(q: &Query) -> Result<()> {
     let seed = crate::expression::parse_select_query("SELECT x FROM input")?;
-    let seed_statement = seed.statement();
-    let SetExpr::Select(seed) = query(&seed_statement).unwrap().body.as_ref() else {
+    let SetExpr::Select(seed) = super::query(&seed).unwrap().body.as_ref() else {
         unreachable!()
     };
     let mut clean = q.clone();

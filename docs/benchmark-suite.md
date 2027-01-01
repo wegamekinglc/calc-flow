@@ -259,6 +259,16 @@ against the independent Arrow oracle. The additional native and Finance-Python
 rolling and cross-section cases run at every tier through 10M rows. `window_sum`
 and `asof_join` have no equivalent Finance-Python operator in this comparison.
 
+## Python execution boundaries
+
+The [execution benchmarks](../benchmarks/README.md#execution-boundaries) time
+the first `compute` call on a fresh Runtime, `run` on a prepared native Float32
+array graph, and the complete rolling stream lifecycle with late side output.
+The first two use the selected scale. The third always consumes 990 accepted
+and 10 late rows. Each case validates its results outside the timer, with one
+warmup and ten single-call samples. At `overhead` the 1,000-element array
+case stays below the 65,536-element parallel threshold.
+
 ## Native Array interfaces
 
 The Python shards additionally collect sixteen native Array API cases per
@@ -273,8 +283,12 @@ These cases validate numerical values, dtypes, shapes and null masks against
 independent finite-input references. They record a correctness preflight and
 one warmup outside ten single-call samples. Oracle construction, validation
 and identity hashing stay outside timers. Eager scopes include binding and
-allocation costs; collection scopes include fresh planning; stream scope
-includes the complete owned lifecycle through Arrow concatenation and cleanup.
+allocation costs. ArrayExpr and Table collection reuse a Runtime across
+preflight, warmup and sampling. Cached templates may be reused. The v1
+fingerprint retains `planning=fresh-per-call` for compatibility. The separate
+`extra_info.planning_context` field records `shared-runtime-cache-eligible`.
+The stream scope covers the full owned lifecycle through Arrow concatenation
+and cleanup.
 The native binary hash is evidence, separate from comparable dependencies.
 Input hashes, shapes, parameters and thread settings enter workload identity.
 

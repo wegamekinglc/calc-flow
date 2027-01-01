@@ -1887,7 +1887,7 @@ impl EntityTail {
                 let value = ScalarValue::try_from_array(input.column(column.index), first)
                     .map_err(|error| operator_error(node_id, &error.to_string()))?;
                 work.add(RollingWork::ScalarValueConversions, 1);
-                KeyValue::from_nullable_scalar(&value, node_id)
+                KeyValue::from_nullable_scalar(&value, node_id, "rolling")
             })
             .collect()
     }

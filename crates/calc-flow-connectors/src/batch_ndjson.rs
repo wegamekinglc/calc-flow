@@ -14,27 +14,23 @@ use arrow_json::reader::Decoder;
 use async_trait::async_trait;
 use calc_flow::{OpenedFiniteSource, ProjectSourceBinding, Result};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use tokio::sync::mpsc::Sender;
 
 use crate::arrow_schema::schema_from_spec;
 use crate::batch_file::{
-    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, FileFormat, FileStamp, MAX_BYTE_LIMIT, MAX_ROW_LIMIT,
-    binding_path, bounded_option, check_options, failure, invalid, open_unchanged,
-    snapshot_identity, snapshot_paths,
+    BatchSender, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, FileFormat, FileStamp, MAX_BYTE_LIMIT,
+    MAX_ROW_LIMIT, binding_path, bounded_option, check_options, failure, invalid, open_unchanged,
+    read_ordered, snapshot_identity, snapshot_paths,
 };
 
 const TAPE_BYTES_PER_FIELD: usize = 32;
 const NDJSON_READ_BUF_BYTES: usize = 64 * 1024;
 const NDJSON_CHANNEL_CAPACITY: usize = 4;
 const MAX_NDJSON_WORKERS: usize = 8;
-
-type BatchSender = Sender<datafusion::common::Result<RecordBatch>>;
 
 #[derive(Debug)]
 struct SourceOptions {
@@ -197,63 +193,27 @@ impl PartitionStream for NdjsonPartition {
 
 impl NdjsonPartition {
     fn read_all(&self, sender: &BatchSender, workers: usize) -> datafusion::common::Result<()> {
-        if workers <= 1 || self.files.len() < 2 {
-            for (path, stamp) in &*self.files {
-                if sender.is_closed() {
-                    break;
-                }
-                self.read_file(path, stamp, sender).map_err(|error| {
-                    DataFusionError::External(Box::new(error)).context(path.display().to_string())
-                })?;
-            }
-            return Ok(());
-        }
-        self.read_files_parallel_ordered(sender, workers)
-    }
-
-    fn read_files_parallel_ordered(
-        &self,
-        sender: &BatchSender,
-        workers: usize,
-    ) -> datafusion::common::Result<()> {
-        for wave in self.files.chunks(workers) {
-            if sender.is_closed() {
-                break;
-            }
-            self.read_file_wave(wave, sender)?;
-        }
-        Ok(())
-    }
-
-    fn read_file_wave(
-        &self,
-        wave: &[(PathBuf, FileStamp)],
-        sender: &BatchSender,
-    ) -> datafusion::common::Result<()> {
-        std::thread::scope(|scope| {
-            let mut receivers = Vec::with_capacity(wave.len());
-            let mut handles = Vec::with_capacity(wave.len());
-            for (path, stamp) in wave {
-                let (tx, rx) =
-                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(NDJSON_CHANNEL_CAPACITY);
-                receivers.push((path, rx));
-                handles.push(scope.spawn(move || self.read_file_into(path, stamp, &tx)));
-            }
-            let forward = forward_ndjson_receivers(receivers, sender);
-            join_ndjson_workers(wave, handles, forward)
-        })
+        read_ordered(
+            &self.files,
+            sender,
+            workers,
+            NDJSON_CHANNEL_CAPACITY,
+            "NDJSON",
+            |path, stamp, tx| self.read_file(path, stamp, tx),
+            |path, stamp, tx| self.read_file_into(path, stamp, tx),
+        )
     }
 
     fn read_file_into(
         &self,
         path: &Path,
         stamp: &FileStamp,
-        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+        tx: &std::sync::mpsc::SyncSender<RecordBatch>,
     ) -> Result<()> {
         let file = open_unchanged(path, stamp).map_err(|error| failure("read", error))?;
         let mut input = BufReader::with_capacity(NDJSON_READ_BUF_BYTES, file);
         let mut scan = NdjsonReader::new(&self.options, &self.schema)?;
-        scan.read_with_sink(&mut input, &mut |batch| Ok(tx.send(Ok(batch)).is_ok()))?;
+        scan.read_with_sink(&mut input, &mut |batch| Ok(tx.send(batch).is_ok()))?;
         if &FileStamp::at(path).map_err(|error| failure("read", error))? != stamp {
             return Err(failure("read", "NDJSON input changed during the run"));
         }
@@ -618,47 +578,6 @@ fn find_newline(buf: &[u8]) -> Option<usize> {
         .iter()
         .position(|&b| b == b'\n')
         .map(|pos| offset + pos)
-}
-
-fn forward_ndjson_receivers(
-    receivers: Vec<(&PathBuf, std::sync::mpsc::Receiver<Result<RecordBatch>>)>,
-    sender: &BatchSender,
-) -> datafusion::common::Result<()> {
-    for (path, rx) in receivers {
-        for item in rx {
-            let batch = item.map_err(|error| {
-                DataFusionError::External(Box::new(error)).context(path.display().to_string())
-            })?;
-            if sender.blocking_send(Ok(batch)).is_err() {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn join_ndjson_workers(
-    wave: &[(PathBuf, FileStamp)],
-    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>,
-    forward: datafusion::common::Result<()>,
-) -> datafusion::common::Result<()> {
-    let mut first_err = forward.err();
-    for ((path, _), handle) in wave.iter().zip(handles) {
-        let worker_res = handle
-            .join()
-            .map_err(|_| DataFusionError::Execution("NDJSON prefetch worker panicked".into()))?;
-        if first_err.is_none()
-            && let Err(error) = worker_res
-        {
-            first_err = Some(
-                DataFusionError::External(Box::new(error)).context(path.display().to_string()),
-            );
-        }
-    }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
 }
 
 fn build_arrow_decoder(projected: &SchemaRef, batch_rows: usize) -> Result<Decoder> {

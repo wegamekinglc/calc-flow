@@ -221,108 +221,61 @@ class _SQLGraph:
         return output_id
 
     def _bounded_relation(self, node):
-        for kind, sql_nodes, append in (
-            ("bounded_over", self.analyzer._sql_over_nodes, self._append_over),
-            ("bounded_order", self.analyzer._sql_order_nodes, self._append_order),
-            ("distinct", self.analyzer._sql_distinct_nodes, self._append_distinct),
+        for kind, sql_nodes, schemas, prefix in (
+            (
+                "bounded_over",
+                self.analyzer._sql_over_nodes,
+                self.analyzer._over_input_schemas,
+                "over",
+            ),
+            (
+                "bounded_order",
+                self.analyzer._sql_order_nodes,
+                self.analyzer._order_input_schemas,
+                "order",
+            ),
+            (
+                "distinct",
+                self.analyzer._sql_distinct_nodes,
+                self.analyzer._distinct_input_schemas,
+                "distinct",
+            ),
         ):
             if node.op.name == kind or node.digest in sql_nodes:
-                return append(node)
+                relation = sql_nodes.get(node.digest, node)
+                return self._append_bounded(node, relation, schemas, prefix, kind)
         return None
 
-    def _append_over(self, node):
+    def _append_bounded(self, node, relation, schemas, prefix, kind):
         import json
 
-        over = self.analyzer._sql_over_nodes.get(node.digest, node)
-        parent = self.table(over.args[0])
-        output_id = self.graph.allocate(f"cf_over_{node.digest[:24]}")
-        schema = self.analyzer.table(node, "over.output").schema
+        parent = self.table(relation.args[0])
+        output_id = self.graph.allocate(f"cf_{prefix}_{node.digest[:24]}")
+        schema = self.analyzer.table(node, f"{prefix}.output").schema
         self.schemas[node.digest] = schema
+        input_port = _table_port(schemas[node.digest], "input")
+        output_port = _table_port(schema, "output")
+        if kind == "bounded_over":
+            operator = dict(
+                kind=kind, expressions=json.loads(relation.attr("expressions").value)
+            )
+        elif kind == "bounded_order":
+            operator = dict(
+                kind=kind,
+                by=json.loads(relation.attr("by").value),
+                fetch=json.loads(relation.attr("fetch").value),
+            )
+        else:
+            operator = dict(
+                kind=kind, columns=list(_cstr_seq(relation.attr("columns")))
+            )
+        operator["spec"] = json.loads(relation.attr("spec").value)
         self.graph.nodes.append(
             dict(
                 id=output_id,
-                input_ports=[
-                    _table_port(self.analyzer._over_input_schemas[node.digest], "input")
-                ],
-                output_ports=[_table_port(schema, "output")],
-                operator=dict(
-                    kind="bounded_over",
-                    expressions=json.loads(over.attr("expressions").value),
-                    spec=json.loads(over.attr("spec").value),
-                ),
-            )
-        )
-        self.graph.edges.append(
-            dict(
-                source_node=parent,
-                source_port="output",
-                target_node=output_id,
-                target_port="input",
-            )
-        )
-        self._remember(node, output_id)
-        return output_id
-
-    def _append_order(self, node):
-        import json
-
-        order = self.analyzer._sql_order_nodes.get(node.digest, node)
-        parent = self.table(order.args[0])
-        output_id = self.graph.allocate(f"cf_order_{node.digest[:24]}")
-        schema = self.analyzer.table(node, "order.output").schema
-        self.schemas[node.digest] = schema
-        self.graph.nodes.append(
-            dict(
-                id=output_id,
-                input_ports=[
-                    _table_port(
-                        self.analyzer._order_input_schemas[node.digest], "input"
-                    )
-                ],
-                output_ports=[_table_port(schema, "output")],
-                operator=dict(
-                    kind="bounded_order",
-                    by=json.loads(order.attr("by").value),
-                    fetch=json.loads(order.attr("fetch").value),
-                    spec=json.loads(order.attr("spec").value),
-                ),
-            )
-        )
-        self.graph.edges.append(
-            dict(
-                source_node=parent,
-                source_port="output",
-                target_node=output_id,
-                target_port="input",
-            )
-        )
-        self._remember(node, output_id)
-        return output_id
-
-    def _append_distinct(self, node):
-        import json
-
-        from calc_flow.symbolic.analyzer import _cstr_seq
-
-        distinct = self.analyzer._sql_distinct_nodes.get(node.digest, node)
-        parent = self.table(distinct.args[0])
-        output_id = self.graph.allocate(f"cf_distinct_{node.digest[:24]}")
-        schema = self.analyzer.table(node, "distinct.output").schema
-        self.schemas[node.digest] = schema
-        self.graph.nodes.append(
-            dict(
-                id=output_id,
-                input_ports=[
-                    _table_port(
-                        self.analyzer._distinct_input_schemas[node.digest], "input"
-                    )
-                ],
-                output_ports=[_table_port(schema, "output")],
-                operator=dict(
-                    kind="distinct",
-                    columns=list(_cstr_seq(distinct.attr("columns"))),
-                    spec=json.loads(distinct.attr("spec").value),
-                ),
+                input_ports=[input_port],
+                output_ports=[output_port],
+                operator=operator,
             )
         )
         self.graph.edges.append(

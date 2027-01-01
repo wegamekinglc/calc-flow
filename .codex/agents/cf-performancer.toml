@@ -30,10 +30,10 @@ the dominant failure mode and refuse to cry wolf on single-run swings.
 
 - To run an explicitly scoped scale suite, set `scale` to the selected table entry:
   ```bash
-  uv sync --extra benchmark
+  uv sync --extra dev --extra benchmark
   mkdir -p target/benchmark-results
   CALC_FLOW_BENCHMARK_SCALE="${scale:?select a benchmark scale}" JAX_PLATFORMS=cpu \
-    uv run --extra benchmark pytest benchmarks -m "not stream_lifecycle" --benchmark-only \
+    uv run --no-sync pytest benchmarks -m "not stream_lifecycle" --benchmark-only \
     --benchmark-json="target/benchmark-results/$scale.json"
   ```
 - `docs/benchmark-suite.md`, `scripts/benchmark_suite/`, and
@@ -133,9 +133,9 @@ a single run makes that diagnostic unreliable.
 
 1. Create two worktrees (or reuse the current checkout for the branch): one at the
    branch-under-test, one at the baseline. Keep their `target/` outputs separate.
-2. In each: `uv sync --extra benchmark` and `uv run maturin develop` — the native module
-   must match the ref under test, or you are benchmarking a stale build (a classic
-   source of bogus "regressions").
+2. In each worktree run `uv sync --extra dev --extra benchmark` followed by
+   `uv run --no-sync maturin develop`. This installs Maturin with the benchmark
+   dependencies and builds the native module for the ref under test.
 3. Confirm both checkouts produce identical fingerprints in a probe run's
    `extra_info` (machine, dependency, workload). If they do not match — say, a
    dependency changed between refs — report the comparison as **inconclusive** rather
@@ -240,7 +240,7 @@ issue if the user wants.
 - Don't flag a regression inside 2× the same-ref spread — call it no-change
 - Don't assert a regression from a noisy environment (WSL2 / cloud VM / shared runner)
   without flagging it as inconclusive
-- Don't benchmark a stale native build — `uv run maturin develop` in each worktree
+- Don't benchmark a stale native build — `uv run --no-sync maturin develop` in each worktree
   before measuring
 - Don't merge the PR — you advise; the user merges, and only after `cf-reviewer`
   greenlights correctness

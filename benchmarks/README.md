@@ -160,14 +160,14 @@ Python scales included in the scheduled and manual suite:
 | `standard` | 100,000    | 100,000        | 256              |
 | `nightly`  | 1,000,000  | 1,000,000      | 512              |
 
-Each benchmark reports the active problem scale in two places: the group
-header carries the full spec (for example
-`datafusion-expression [overhead rows=1000 array=1000 matmul=16]`), and each
-test ID / results-table row carries the scale name (for example
-`test_group_by_aggregation[overhead]`), so a result names its data size
-whether read in context or in isolation. The JSON `extra_info` for every case
-records the scenario, scale, scale dimensions (table rows, array elements,
-matrix dimension), input/output rows, process RSS, and active array backend.
+Group headers include the scale and its default dimensions, for example
+`datafusion-expression [overhead rows=1000 array=1000 matmul=16]`. Tests
+parameterized by scale also include it in the test ID, as in
+`test_group_by_aggregation[overhead]`. Cases using `record_benchmark` record
+`table_rows`, `array_elements` and `matrix_dimension` in JSON `extra_info`.
+The three execution boundary cases omit those defaults and the test ID suffix.
+Their `extra_info` records the scenario, scope, backend, scale, actual
+`input_rows` and `output_rows`, and process RSS.
 DataFusion cases additionally record planning time, execution time, and query
 count reported by the runtime.
 
@@ -175,6 +175,22 @@ The v2 suite covers DataFusion projections, filters, aggregates, joins,
 windows, trusted Python scalar UDFs, explicit session configuration, and
 repeated execution of a compiled plan. The runtime scenario covers graph
 fan-out.
+
+## Execution boundaries
+
+`test_execution_boundaries.py` records one warmup and ten single-call samples
+after checking the output. At `overhead`, the first two cases use 1,000 rows
+or elements and follow the selected scale. The stream fixture stays fixed.
+
+- `test_compute_first_call` prepares a fresh Runtime outside each sample.
+  Timing includes Arrow binding, building two levels of shared expressions,
+  planning, execution and returning three Arrow columns.
+- `test_prepared_float32_array` times only `plan.run(inputs)` for `x*x+x`.
+  Registration, input conversion and `prepare_arrays` happen once. The
+  1,000-element result measures the serial path.
+- `test_rolling_late_output` times a complete owned stream through close.
+  Explicit watermarks route 10 of 1,000 rows to diagnostics. Checks cover
+  both sequences, the 990 accepted rolling means and the late-row metadata.
 
 ## Native Array API coverage
 
@@ -192,9 +208,12 @@ thread settings, dependency/machine/workload identities and the loaded native
 binary hash. Collection uses one correctness preflight, one warmup and ten
 single-call measured rounds.
 
-The scopes are public API boundaries: eager calls include Python/PyO3 dispatch
-and result allocation; ArrayExpr and Table collection include fresh planning;
-the owned stream includes startup, processing, Arrow concatenation and awaited
+Eager calls include Python/PyO3 dispatch and result allocation. ArrayExpr and
+Table collection reuse the same Runtime from preflight through sampling.
+Plan caches may hit. The v1 workload fingerprint retains the historical
+`planning=fresh-per-call` label for compatibility. The separate
+`extra_info.planning_context` field records `shared-runtime-cache-eligible`.
+The owned stream includes startup, processing, Arrow concatenation and awaited
 cleanup. They have new identities and preserve existing NumPy/JAX scopes.
 Native-only additions absent from the baseline remain new coverage, with no
 fabricated baseline or speedup verdict.

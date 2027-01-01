@@ -16,9 +16,9 @@ CrossSection, WindowAggregate, StreamJoin, and StreamAsofJoin through fresh
 owned `Program.stream` jobs. Rolling has one incremental-state case and two
 scan cases with 64- and 256-row frames; each scan case requests argmax,
 argmin, rank, quantile, distinct count, and linear decay. CrossSection
-requests mean, residual, and top/bottom quantile masks. The native-only Union
-operator has a two-input forwarding case in the Rust `stream_union` Criterion
-target.
+requests mean, residual, and top/bottom quantile masks. The Rust `stream_union` Criterion
+target measures native two-input forwarding. Python supports
+[`union_all`](relational-frontends.md) in both batch and stream mode.
 
 The Python timing scope includes compilation, runner startup, prepared Arrow
 batch delivery, watermarks, output conversion, and job completion. Input

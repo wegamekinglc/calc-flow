@@ -102,6 +102,10 @@ result = orders_output.collect(orders, options=options)
 | `restore`              | `session`, where `True` resumes the highest complete session epoch                            |
 | `portability`          | `Program.collect/collect_async`, `Program.stream`, and `Program.compile_batch/compile_stream` |
 
+The `session` entries above describe table sessions. `ArrayExpr.session`
+accepts only `stream`, `checkpoint_directory`, and `restore` from
+`RunOptions`. Supplying `datafusion` or `watermarks` raises `ValueError`.
+
 For local file publication, `Program.write_async` accepts `execution`,
 `datafusion`, and `portability`. Pass the same options to a batch
 `Program.to_project` export. It checks the portability request and saves

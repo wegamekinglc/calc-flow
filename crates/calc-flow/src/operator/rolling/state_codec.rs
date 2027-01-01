@@ -627,7 +627,9 @@ pub(super) fn ewma_entity_from_values(
     compiled
         .partition_columns
         .iter()
-        .map(|column| KeyValue::from_nullable_scalar(&values[column.index], "rolling EWMA"))
+        .map(|column| {
+            KeyValue::from_nullable_scalar(&values[column.index], "rolling EWMA", "rolling")
+        })
         .collect()
 }
 
@@ -670,12 +672,12 @@ pub(super) fn buffered_row_from_values(
     let entity = compiled
         .partition_columns
         .iter()
-        .map(|column| KeyValue::from_nullable_scalar(&values[column.index], "rolling"))
+        .map(|column| KeyValue::from_nullable_scalar(&values[column.index], "rolling", "rolling"))
         .collect::<Result<Vec<_>>>()?;
     let sequence = compiled
         .sequence_columns
         .iter()
-        .map(|column| KeyValue::from_required_scalar(&values[column.index], "rolling"))
+        .map(|column| KeyValue::from_required_scalar(&values[column.index], "rolling", "rolling"))
         .collect::<Result<Vec<_>>>()?;
     Ok(BufferedRow::new(entity, sequence, event_time, values))
 }
@@ -987,7 +989,7 @@ fn live_row_from_values(
         .iter()
         .map(|column| {
             check()?;
-            KeyValue::from_nullable_scalar(&values[column.index], node_id)
+            KeyValue::from_nullable_scalar(&values[column.index], node_id, "rolling")
         })
         .collect::<Result<Vec<_>>>()?;
     let sequence = compiled
@@ -995,7 +997,7 @@ fn live_row_from_values(
         .iter()
         .map(|column| {
             check()?;
-            KeyValue::from_required_scalar(&values[column.index], node_id)
+            KeyValue::from_required_scalar(&values[column.index], node_id, "rolling")
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(BufferedRow::new(entity, sequence, event_time, values))

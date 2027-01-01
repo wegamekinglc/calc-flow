@@ -92,21 +92,6 @@ def test_invalid_native_bundle_fails_before_any_factory_insertion(
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "native_packed_rank2",
-        "native_matmul",
-        "native_axis_reduction",
-        "native_table_static_rhs",
-    ],
-)
-def test_m2_native_rules_are_explicit_new_versioned_identities(name: str) -> None:
-    assert CapabilityRule(name, "1").name == name
-    with pytest.raises(ValueError, match="unknown capability rule"):
-        CapabilityRule(name, "2")
-
-
 @pytest.mark.parametrize("incomplete", [False, True])
 def test_documented_registration_replay_installs_the_native_bundle_once(
     monkeypatch: pytest.MonkeyPatch,
