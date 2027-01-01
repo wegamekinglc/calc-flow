@@ -1364,15 +1364,24 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertIn("excludes runner startup", report)
         self.assertNotIn("includes runner startup/drain", report)
 
-    def test_native_stream_filter_is_labeled_sql_backed(self):
-        case = next(
+    def test_stream_filter_reports_symbolic_modulo_and_sql_fallback(self):
+        cases = [
             case
             for case in engine_cases(100)
-            if case["backend"] == "calc-flow-stream" and case["scenario"] == "filter"
+            if case["backend"].startswith("calc-flow-stream")
+            and case["scenario"] == "filter"
+        ]
+        self.assertEqual(
+            {case["backend"] for case in cases},
+            {"calc-flow-stream-1t", "calc-flow-stream"},
         )
-        self.assertEqual(case["execution"], "sql")
-        report = render_report([measured_case(**case)], [])
-        self.assertIn("(SQL-backed)", report)
+        for case in cases:
+            self.assertEqual(case["execution"], "symbolic-modulo-or-sql")
+            report = render_report([measured_case(**case)], [])
+            self.assertIn("(symbolic modulo or SQL fallback)", report)
+            legacy = measured_case(**case)
+            legacy["execution"] = "sql"
+            self.assertIn("(SQL-backed)", render_report([legacy], []))
 
     def test_cross_library_table_reports_measured_native_stream_join(self):
         report = render_report(

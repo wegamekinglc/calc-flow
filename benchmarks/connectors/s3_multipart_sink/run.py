@@ -8,11 +8,13 @@ import os
 import re
 import subprocess  # nosec B404
 import time
+from functools import cache
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
+import numpy as np
 import pyarrow.parquet as pq
 
 from benchmarks.connectors.batch_s3.fixture import VERSIONING, checked_endpoint, request
@@ -51,6 +53,23 @@ SOURCES = (
     "benchmarks/connectors/s3_multipart_sink/regressions.py",
 )
 PART_BYTES = 5 * 1024 * 1024
+ROWS = 6
+
+
+@cache
+def expected_payloads() -> tuple[bytes, ...]:
+    """Compute the six SplitMix64 rows once, during the lost-completion preflight."""
+    # The worker advances once at initialization and once before each word.
+    # Compute each position directly, with wrapping arithmetic and LE output.
+    positions = np.arange(2, 2 + 1024 * 1024 // 8, dtype=np.uint64)
+    offsets = positions * np.uint64(0x9E3779B97F4A7C15)
+    rows = []
+    for seed in range(ROWS):
+        words = offsets + seed
+        words = (words ^ (words >> 30)) * np.uint64(0xBF58476D1CE4E5B9)
+        words = (words ^ (words >> 27)) * np.uint64(0x94D049BB133111EB)
+        rows.append((words ^ (words >> 31)).astype("<u8", copy=False).tobytes())
+    return tuple(rows)
 
 
 def prepare(
@@ -85,7 +104,7 @@ def verified_part(bucket: str, case: Path, part: dict) -> int:
     ):
         raise ValueError("independent read differs from the staged part identity")
     values = pq.ParquetFile(destination).read()["payload"].to_pylist()
-    if values != [bytes([row]) * (1024 * 1024) for row in range(6)]:
+    if tuple(values) != expected_payloads():
         raise ValueError(
             "the manifested Parquet bytes differ from the independent oracle"
         )
@@ -374,7 +393,7 @@ def run(binary: Path, service: Path, cpu: str, output: Path) -> None:
         "parameters": {
             "worker_cpu": cpu,
             "observer_cpus": sorted(os.sched_getaffinity(0)),
-            "rows": 6,
+            "rows": ROWS,
             "part_bytes": PART_BYTES,
             "rounds": ROUNDS,
             "pairs_per_round": PAIRS,

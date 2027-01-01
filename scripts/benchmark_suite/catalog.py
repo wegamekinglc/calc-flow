@@ -307,7 +307,7 @@ def engine_cases(rows: int | None = None) -> list[dict]:
         if case["scenario"] == "filter" and case["backend"].startswith(
             "calc-flow-stream"
         ):
-            case["execution"] = "sql"
+            case["execution"] = "symbolic-modulo-or-sql"
     return [
         *cases,
         *(

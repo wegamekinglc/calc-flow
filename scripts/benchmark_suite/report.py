@@ -310,6 +310,8 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
         scope += " (cross-dependency release)"
     if case.get("execution") == "sql":
         scope += " (SQL-backed)"
+    elif case.get("execution") == "symbolic-modulo-or-sql":
+        scope += " (symbolic modulo or SQL fallback)"
     prefix = [case["id"], dimensions, scope]
     rss = _process_peak_rss_medians(case)
     rss_cells = [_rss_mib(rss["baseline"]), _rss_mib(rss["candidate"])]
@@ -560,8 +562,8 @@ def _result_tables(
                 "cache is warmed before sampling; raw DataFusion creates a fresh "
                 "`SessionContext` and plans each sample. Effective Calc Flow "
                 "partitions can be lower than the requested 4T. The Calc Flow stream "
-                "`filter` case executes a row-local SQL predicate because the "
-                "expression language lacks modulo. Finance-Python engine "
+                "`filter` case uses symbolic modulo when the wheel supports it "
+                "and an equivalent SQL predicate otherwise. Finance-Python engine "
                 "samples include frame copy/masking with GC disabled; the "
                 "report-operator Finance table times only `transform`. See "
                 "docs/benchmark-suite.md for pinned versions, batch sizes, and "
