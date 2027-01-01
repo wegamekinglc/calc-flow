@@ -1062,38 +1062,25 @@ fn _native_relation_query(
     query: &str,
     aliases: &Bound<'_, PyList>,
 ) -> PyResult<Option<(&'static str, String)>> {
-    use calc_flow::sql::NativeQuery;
     let aliases = aliases.extract::<Vec<String>>()?;
-    let Some(plan) = calc_flow::sql::native_query(query, &aliases) else {
-        return Ok(None);
+    calc_flow::sql::native_query(query, &aliases)
+        .map(native_query_description)
+        .transpose()
+}
+
+fn native_query_description(plan: calc_flow::sql::NativeQuery) -> PyResult<(&'static str, String)> {
+    use calc_flow::sql::NativeQuery;
+    use serde_json::to_value;
+
+    let (kind, value, prefix) = match plan {
+        NativeQuery::Over(plan) => ("bounded_over", plan.map(to_value), Some("sort")),
+        NativeQuery::Order(plan) => ("bounded_order", plan.map(to_value), Some("sort")),
+        NativeQuery::Distinct(plan) => ("distinct", plan.map(to_value), Some("distinct")),
+        NativeQuery::AsofJoin(plan) => ("stream_asof_join", plan.map(to_value), None),
+        NativeQuery::InnerJoin(plan) => ("stream_join", plan.map(to_value), None),
+        NativeQuery::EventWindow(plan) => ("window", plan.map(to_value), Some("window")),
     };
-    let (kind, description) = match plan {
-        NativeQuery::Over(plan) => (
-            "bounded_over",
-            query_description(plan.map(serde_json::to_value), Some("sort"))?,
-        ),
-        NativeQuery::Order(plan) => (
-            "bounded_order",
-            query_description(plan.map(serde_json::to_value), Some("sort"))?,
-        ),
-        NativeQuery::Distinct(plan) => (
-            "distinct",
-            query_description(plan.map(serde_json::to_value), Some("distinct"))?,
-        ),
-        NativeQuery::AsofJoin(plan) => (
-            "stream_asof_join",
-            query_description(plan.map(serde_json::to_value), None)?,
-        ),
-        NativeQuery::InnerJoin(plan) => (
-            "stream_join",
-            query_description(plan.map(serde_json::to_value), None)?,
-        ),
-        NativeQuery::EventWindow(plan) => (
-            "window",
-            query_description(plan.map(serde_json::to_value), Some("window"))?,
-        ),
-    };
-    Ok(Some((kind, description)))
+    Ok((kind, query_description(value, prefix)?))
 }
 
 #[pyfunction]

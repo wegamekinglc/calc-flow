@@ -1081,7 +1081,7 @@ class CsNamespace:
         min_samples: int = 1,
     ) -> ColumnExpr:
         return self._rank(
-            "rank", value, group, direction, tie_method, null_placement, min_samples
+            "rank", value, group, (direction, tie_method, null_placement), min_samples
         )
 
     def percentile(
@@ -1099,9 +1099,7 @@ class CsNamespace:
             "percentile",
             value,
             group,
-            direction,
-            tie_method,
-            null_placement,
+            (direction, tie_method, null_placement),
             min_samples,
         )
 
@@ -1110,11 +1108,10 @@ class CsNamespace:
         operation: Literal["rank", "percentile"],
         value: ColumnExpr,
         group: CrossSectionGroup,
-        direction: str,
-        tie_method: str,
-        null_placement: str,
+        ordering: tuple[str, str, str],
         min_samples: int,
     ) -> ColumnExpr:
+        direction, tie_method, null_placement = ordering
         function = f"cs.{operation}"
         validated = self._group(group, function)
         return ColumnExpr(

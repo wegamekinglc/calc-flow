@@ -630,14 +630,9 @@ async fn test_distinct_v2_finite_owned_history_and_policy() {
     }
 }
 
-#[tokio::test]
-async fn test_corrupt_history_ipc_keeps_order_and_distinct_state() -> Result<()> {
-    use calc_flow::{
-        BoundedOrderOperator, CalcFlowError, CancellationToken, EdgeCollector, Epoch, JsonMap,
-        NullPlacement, SortDirection, SortKey, SortSpec, StateSegment, StreamJobContext,
-        StreamOperator, StreamOperatorContext,
-    };
-    let mut order = BoundedOrderOperator::new(
+fn history_order_operator() -> Result<calc_flow::BoundedOrderOperator> {
+    use calc_flow::{NullPlacement, SortDirection, SortKey, SortSpec};
+    calc_flow::BoundedOrderOperator::new(
         "order",
         Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
         vec![SortKey::new(
@@ -647,7 +642,16 @@ async fn test_corrupt_history_ipc_keeps_order_and_distinct_state() -> Result<()>
         )?],
         Some(1),
         SortSpec::bounded_source(StateBudget::new(2, 8 << 20)?)?,
-    )?;
+    )
+}
+
+#[tokio::test]
+async fn test_corrupt_history_ipc_keeps_order_and_distinct_state() -> Result<()> {
+    use calc_flow::{
+        CalcFlowError, CancellationToken, EdgeCollector, Epoch, JsonMap, StateSegment,
+        StreamJobContext, StreamOperator, StreamOperatorContext,
+    };
+    let mut order = history_order_operator()?;
     let mut distinct = unique_operator(2);
     let job = StreamJobContext::new(1, "history", JsonMap::new(), None, CancellationToken::new());
     let ops: [(&str, &mut dyn StreamOperator); 2] = [

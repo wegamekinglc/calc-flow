@@ -37,13 +37,7 @@ pub(crate) fn read_ordered(
     prefetch: impl Fn(&Path, &FileStamp, &SyncSender<RecordBatch>) -> Result<()> + Copy + Send,
 ) -> datafusion::common::Result<()> {
     if workers <= 1 || files.len() < 2 {
-        for (path, stamp) in files {
-            if sender.is_closed() {
-                break;
-            }
-            read(path, stamp, sender).map_err(|error| scan_error(path, error))?;
-        }
-        return Ok(());
+        return read_sequential(files, sender, read);
     }
 
     for wave in files.chunks(workers) {
@@ -63,6 +57,20 @@ pub(crate) fn read_ordered(
             forward_receivers(receivers, sender);
             join_workers(wave, handles, format)
         })?;
+    }
+    Ok(())
+}
+
+fn read_sequential(
+    files: &[(PathBuf, FileStamp)],
+    sender: &BatchSender,
+    read: impl Fn(&Path, &FileStamp, &BatchSender) -> Result<()>,
+) -> datafusion::common::Result<()> {
+    for (path, stamp) in files {
+        if sender.is_closed() {
+            break;
+        }
+        read(path, stamp, sender).map_err(|error| scan_error(path, error))?;
     }
     Ok(())
 }

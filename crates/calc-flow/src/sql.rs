@@ -114,38 +114,27 @@ pub fn native_query(text: &str, aliases: &[String]) -> Option<NativeQuery> {
 
 fn native_relation(plan: NativeQuery, tables: &BTreeMap<String, TableExpr>) -> Result<TableExpr> {
     match plan {
-        NativeQuery::Over(plan) => {
-            let plan = plan?;
-            tables[&plan.alias].over_relation(plan.expressions, plan.spec, true)
-        }
-        NativeQuery::Order(plan) => {
-            let plan = plan?;
+        NativeQuery::Over(plan) => plan
+            .and_then(|plan| tables[&plan.alias].over_relation(plan.expressions, plan.spec, true)),
+        NativeQuery::Order(plan) => plan.and_then(|plan| {
             tables[&plan.alias].order_relation(plan.by, plan.fetch, plan.spec, true)
-        }
+        }),
         NativeQuery::Distinct(plan) => {
-            let plan = plan?;
-            tables[&plan.alias].distinct_sql_relation(plan.columns, plan.spec)
+            plan.and_then(|plan| tables[&plan.alias].distinct_sql_relation(plan.columns, plan.spec))
         }
-        NativeQuery::AsofJoin(plan) => {
-            let plan = plan?;
-            Ok(tables[&plan.left_alias].asof_join_relation(
-                &tables[&plan.right_alias],
-                plan.spec,
-                true,
-            ))
-        }
-        NativeQuery::InnerJoin(plan) => {
-            let plan = plan?;
+        NativeQuery::AsofJoin(plan) => plan.map(|plan| {
+            tables[&plan.left_alias].asof_join_relation(&tables[&plan.right_alias], plan.spec, true)
+        }),
+        NativeQuery::InnerJoin(plan) => plan.and_then(|plan| {
             tables[&plan.left_alias].interval_join_relation(
                 &tables[&plan.right_alias],
                 plan.spec,
                 plan.output_ordering,
                 true,
             )
-        }
+        }),
         NativeQuery::EventWindow(plan) => {
-            let plan = plan?;
-            tables[&plan.alias].window_relation(plan.spec, true)
+            plan.and_then(|plan| tables[&plan.alias].window_relation(plan.spec, true))
         }
     }
 }

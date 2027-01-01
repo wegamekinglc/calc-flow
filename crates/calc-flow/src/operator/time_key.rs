@@ -39,22 +39,22 @@ impl KeyValue {
     ) -> Result<Self> {
         let value = match scalar {
             ScalarValue::Boolean(value) => value.map(Self::Boolean),
-            ScalarValue::Int8(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int16(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int32(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int64(value) => value.map(Self::Signed),
-            ScalarValue::UInt8(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt16(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt32(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt64(value) => value.map(Self::Unsigned),
-            ScalarValue::Float32(value) => value.map(Self::Float32),
-            ScalarValue::Float64(value) => value.map(Self::Float64),
             ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) => {
                 value.clone().map(Self::String)
             }
-            ScalarValue::Date32(value) => value.map(Self::Date32),
-            ScalarValue::Date64(value) => value.map(Self::Date64),
-            ScalarValue::TimestampMicrosecond(value, _) => value.map(Self::Timestamp),
+            ScalarValue::Int8(_)
+            | ScalarValue::Int16(_)
+            | ScalarValue::Int32(_)
+            | ScalarValue::Int64(_) => Self::signed(scalar),
+            ScalarValue::UInt8(_)
+            | ScalarValue::UInt16(_)
+            | ScalarValue::UInt32(_)
+            | ScalarValue::UInt64(_) => Self::unsigned(scalar),
+            ScalarValue::Float32(value) => value.map(Self::Float32),
+            ScalarValue::Float64(value) => value.map(Self::Float64),
+            ScalarValue::Date32(_)
+            | ScalarValue::Date64(_)
+            | ScalarValue::TimestampMicrosecond(..) => Self::temporal(scalar),
             other => {
                 return Err(CalcFlowError::Operator {
                     node_id: node_id.into(),
@@ -69,6 +69,51 @@ impl KeyValue {
             node_id: node_id.into(),
             message: format!("{operator} sequence key value is null"),
         })
+    }
+
+    fn signed(scalar: &ScalarValue) -> Option<Self> {
+        let value = match scalar {
+            ScalarValue::Int8(Some(value)) => i64::from(*value),
+            ScalarValue::Int16(Some(value)) => i64::from(*value),
+            ScalarValue::Int32(Some(value)) => i64::from(*value),
+            ScalarValue::Int64(Some(value)) => *value,
+            _ => return None,
+        };
+        Some(Self::Signed(value))
+    }
+
+    fn unsigned(scalar: &ScalarValue) -> Option<Self> {
+        let value = match scalar {
+            ScalarValue::UInt8(Some(value)) => u64::from(*value),
+            ScalarValue::UInt16(Some(value)) => u64::from(*value),
+            ScalarValue::UInt32(Some(value)) => u64::from(*value),
+            ScalarValue::UInt64(Some(value)) => *value,
+            _ => return None,
+        };
+        Some(Self::Unsigned(value))
+    }
+
+    fn temporal(scalar: &ScalarValue) -> Option<Self> {
+        match scalar {
+            ScalarValue::Date32(value) => value.map(Self::Date32),
+            ScalarValue::Date64(value) => value.map(Self::Date64),
+            ScalarValue::TimestampMicrosecond(value, _) => value.map(Self::Timestamp),
+            _ => None,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Boolean(_) => 0,
+            Self::Signed(_) => 1,
+            Self::Unsigned(_) => 2,
+            Self::Float32(_) => 3,
+            Self::Float64(_) => 4,
+            Self::String(_) => 5,
+            // Date keys sort by storage width before timestamps.
+            Self::Date32(_) | Self::Date64(_) => 6 + u8::from(matches!(self, Self::Date64(_))),
+            Self::Timestamp(_) => 8,
+        }
     }
 }
 
@@ -88,19 +133,6 @@ impl PartialOrd for KeyValue {
 
 impl Ord for KeyValue {
     fn cmp(&self, other: &Self) -> Ordering {
-        fn rank(value: &KeyValue) -> u8 {
-            match value {
-                KeyValue::Boolean(_) => 0,
-                KeyValue::Signed(_) => 1,
-                KeyValue::Unsigned(_) => 2,
-                KeyValue::Float32(_) => 3,
-                KeyValue::Float64(_) => 4,
-                KeyValue::String(_) => 5,
-                KeyValue::Date32(_) => 6,
-                KeyValue::Date64(_) => 7,
-                KeyValue::Timestamp(_) => 8,
-            }
-        }
         match (self, other) {
             (Self::Boolean(left), Self::Boolean(right)) => left.cmp(right),
             (Self::Unsigned(left), Self::Unsigned(right)) => left.cmp(right),
@@ -111,7 +143,7 @@ impl Ord for KeyValue {
             (Self::Signed(left), Self::Signed(right))
             | (Self::Date64(left), Self::Date64(right))
             | (Self::Timestamp(left), Self::Timestamp(right)) => left.cmp(right),
-            _ => rank(self).cmp(&rank(other)),
+            _ => self.rank().cmp(&other.rank()),
         }
     }
 }
@@ -119,6 +151,26 @@ impl Ord for KeyValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_key_types_keep_their_total_order_across_variants() {
+        let keys = [
+            KeyValue::Boolean(true),
+            KeyValue::Signed(i64::MIN),
+            KeyValue::Unsigned(u64::MAX),
+            KeyValue::Float32(-0.0),
+            KeyValue::Float64(f64::NEG_INFINITY),
+            KeyValue::String(String::new()),
+            KeyValue::Date32(i32::MAX),
+            KeyValue::Date64(0),
+            KeyValue::Timestamp(i64::MIN),
+        ];
+        for (i, left) in keys.iter().enumerate() {
+            for (j, right) in keys.iter().enumerate() {
+                assert_eq!(left.cmp(right), i.cmp(&j));
+            }
+        }
+    }
 
     #[test]
     fn test_nullable_key_preserves_signed_zero_and_nan_payload_order() {
