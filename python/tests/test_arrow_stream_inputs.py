@@ -307,12 +307,49 @@ def test_materialized_named_results_preserve_names_and_per_output_order() -> Non
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("batch_queue", [False, True], ids=["table", "batch"])
+class _DelayedResultQueue:
+    def __init__(self, data: pa.Table) -> None:
+        self.data = data
+        self.reading = asyncio.Event()
+        self.deliver = asyncio.Event()
+        self.read_calls = 0
+        self.close_calls = 0
+
+    async def wait_for_delivery(self) -> None:
+        self.read_calls += 1
+        self.reading.set()
+        await self.deliver.wait()
+
+    async def close_async(self) -> None:
+        self.close_calls += 1
+
+
+class _TableQueue(_DelayedResultQueue):
+    def try_next_table(self) -> None:
+        return None
+
+    async def next_table_async(self) -> tuple[str, pa.Table]:
+        await self.wait_for_delivery()
+        return "result", self.data
+
+
+class _BatchQueue(_DelayedResultQueue):
+    def try_next(self) -> None:
+        return None
+
+    async def next_async(self) -> tuple[str, cf.Batch]:
+        await self.wait_for_delivery()
+        return "result", cf.Batch.from_pyarrow(self.data)
+
+
+@pytest.mark.parametrize(
+    "queue_type", [_TableQueue, _BatchQueue], ids=["table", "batch"]
+)
 @pytest.mark.parametrize("named", [False, True], ids=["expression", "program"])
 def test_native_result_wait_preserves_delivery_when_job_finishes_first(
     monkeypatch,
-    batch_queue,
-    named,
+    queue_type: type[_DelayedResultQueue],
+    named: bool,
 ) -> None:
     async def run() -> None:
         data = pa.table({"value": [1, 2]})
@@ -322,67 +359,39 @@ def test_native_result_wait_preserves_delivery_when_job_finishes_first(
             results = program.stream({"events": data})
         else:
             results = source.stream(data)
-        reading = asyncio.Event()
-        deliver = asyncio.Event()
+        queue = queue_type(data)
 
-        class Queue:
-            calls = 0
-            closed = False
+        async def finish_job() -> None:
+            await queue.reading.wait()
 
-            async def wait_for_delivery(self):
-                self.calls += 1
-                reading.set()
-                await deliver.wait()
-
-            async def close_async(self):
-                self.closed = True
-
-        class TableQueue(Queue):
-            def try_next_table(self):
-                return None
-
-            async def next_table_async(self):
-                await self.wait_for_delivery()
-                return "result", data
-
-        class BatchQueue(Queue):
-            def try_next(self):
-                return None
-
-            async def next_async(self):
-                await self.wait_for_delivery()
-                return "result", cf.Batch.from_pyarrow(data)
-
-        queue = BatchQueue() if batch_queue else TableQueue()
-
-        async def finish_job():
-            await reading.wait()
-
-        async def start():
+        async def start() -> None:
             results._job = object()
             results._native_queue = queue
             results._waiter = asyncio.create_task(finish_job())
 
-        monkeypatch.setattr(stream_module, "_ArrowResultQueue", TableQueue)
+        monkeypatch.setattr(stream_module, "_ArrowResultQueue", _TableQueue)
         monkeypatch.setattr(results, "_start", start)
         async with results:
             iterator = results.__aiter__()
             pending = asyncio.create_task(iterator.__anext__())
             await results._waiter
             assert not pending.done()
-            deliver.set()
+            assert queue.close_calls == 0
+            queue.deliver.set()
             output = await pending
             if named:
                 assert isinstance(output, cf.StreamOutput)
                 assert output.name == "result"
                 output = output.table
             assert output.equals(data)
-            with pytest.raises(StopAsyncIteration):
-                await iterator.__anext__()
-            assert queue.closed
+            for _ in range(2):
+                with pytest.raises(StopAsyncIteration):
+                    await iterator.__anext__()
+                assert queue.close_calls == 1
         with pytest.raises(StopAsyncIteration):
             await iterator.__anext__()
-        assert queue.calls == 1
+        assert queue.read_calls == 1
+        assert queue.close_calls == 1
         assert pending.done() and not pending.cancelled()
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
