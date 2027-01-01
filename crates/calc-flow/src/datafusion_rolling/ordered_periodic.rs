@@ -39,6 +39,7 @@ pub(crate) struct PeriodicPlan {
     pub(crate) lanes: usize,
     pub(crate) offload: bool,
     pub(crate) batch_prefix_sums: Option<Arc<[Vec<f64>]>>,
+    pub(crate) mean_buffers: Option<crate::runtime::streaming::morsel_pool::MeanBuffers>,
 }
 
 fn slice_nulls(
@@ -77,7 +78,11 @@ fn build_computed_arrays(
                 0,
                 rows,
             );
-            Arc::new(Float64Array::new(vals.into(), nulls)) as ArrayRef
+            let values = match &plan.mean_buffers {
+                Some(buffers) => buffers.publish(vals).into(),
+                None => vals.into(),
+            };
+            Arc::new(Float64Array::new(values, nulls)) as ArrayRef
         })
         .collect()
 }
@@ -122,7 +127,12 @@ fn eval_batch_all_ops(
     // Full-width results go straight into Arrow. Only split entity lanes
     // need to retain intermediate values until the other lanes finish.
     plan.ops.iter().zip(states).map(|(wop, state)| {
-        let mut out = Vec::new();
+        // Refill only a released mean column. Live Arrow slices keep the
+        // allocation until their last reader (including PyArrow) lets go.
+        let mut out = plan
+            .mean_buffers
+            .as_ref()
+            .map_or_else(Vec::new, |buffers| buffers.take(batch.num_rows()));
         state.eval_batch(batch_values(batch, wop.value_col), &mut out);
         out
     })
@@ -486,6 +496,53 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn serial_mean_reuses_only_released_arrow_storage() {
+        use crate::runtime::streaming::morsel_pool::MeanBuffers;
+        use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
+        use tokio_util::sync::CancellationToken;
+
+        const ROWS: usize = 65_536;
+        let prices = Arc::new(Float64Array::from(vec![7.0; ROWS])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter_with_nullable([("price", prices, true)]).unwrap();
+        let schema = batch.schema();
+        let plan = PeriodicPlan {
+            batches: Arc::from([batch]),
+            ops: Arc::from([PeriodicWindowOp {
+                value_col: 0,
+                op: PeriodicOp::Single {
+                    window: 20,
+                    min_periods: 20,
+                },
+            }]),
+            output_cols: Arc::from([MultiOutputCol::Computed(0)]),
+            width: 64,
+            mode: PeriodicExecMode::Serial,
+            lanes: 1,
+            offload: true,
+            batch_prefix_sums: None,
+            mean_buffers: Some(MeanBuffers::default()),
+        };
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let stop = CancellationToken::new();
+        let run = || {
+            super::run_parallel_chunk(&plan, 0..1, 0, ROWS, &schema, &metrics, &stop)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let held = run().column(0).slice(ROWS - 1, 1);
+        let other = run();
+        let allocated = allocation_counter::measure(|| drop(run()));
+        assert!(allocated.bytes_total >= (ROWS * size_of::<f64>()) as u64);
+        let recycled = allocation_counter::measure(|| drop(run()));
+        assert!(
+            recycled.bytes_total < (ROWS * size_of::<f64>()) as u64,
+            "{recycled:?}"
+        );
+        assert_eq!(held.as_ref(), other.column(0).slice(ROWS - 1, 1).as_ref());
+    }
+
+    #[test]
     fn serial_mean_windows_allocate_only_the_result_values() {
         let prices = Float64Array::from_iter_values((0..20).map(f64::from));
         let batch = RecordBatch::try_from_iter([("price", Arc::new(prices) as ArrayRef)]).unwrap();
@@ -516,6 +573,7 @@ mod tests {
                 lanes: 1,
                 offload: false,
                 batch_prefix_sums: None,
+                mean_buffers: None,
             };
             let mut states = make_op_states(&plan, 0..plan.width);
             let mut result = Vec::new();
