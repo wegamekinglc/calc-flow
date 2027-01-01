@@ -307,12 +307,21 @@ def test_materialized_named_results_preserve_names_and_per_output_order() -> Non
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("batch_queue", [False, True], ids=["table", "batch"])
+@pytest.mark.parametrize("named", [False, True], ids=["expression", "program"])
 def test_native_result_wait_preserves_delivery_when_job_finishes_first(
     monkeypatch,
+    batch_queue,
+    named,
 ) -> None:
     async def run() -> None:
         data = pa.table({"value": [1, 2]})
-        results = cf.table_input("events", schema=data.schema).stream(data)
+        source = cf.table_input("events", schema=data.schema)
+        if named:
+            program = cf.Program("tail", mode="stream", outputs={"result": source})
+            results = program.stream({"events": data})
+        else:
+            results = source.stream(data)
         reading = asyncio.Event()
         deliver = asyncio.Event()
 
@@ -320,19 +329,31 @@ def test_native_result_wait_preserves_delivery_when_job_finishes_first(
             calls = 0
             closed = False
 
-            def try_next_table(self):
-                return None
-
-            async def next_table_async(self):
+            async def wait_for_delivery(self):
                 self.calls += 1
                 reading.set()
                 await deliver.wait()
-                return "result", data
 
             async def close_async(self):
                 self.closed = True
 
-        queue = Queue()
+        class TableQueue(Queue):
+            def try_next_table(self):
+                return None
+
+            async def next_table_async(self):
+                await self.wait_for_delivery()
+                return "result", data
+
+        class BatchQueue(Queue):
+            def try_next(self):
+                return None
+
+            async def next_async(self):
+                await self.wait_for_delivery()
+                return "result", cf.Batch.from_pyarrow(data)
+
+        queue = BatchQueue() if batch_queue else TableQueue()
 
         async def finish_job():
             await reading.wait()
@@ -342,7 +363,7 @@ def test_native_result_wait_preserves_delivery_when_job_finishes_first(
             results._native_queue = queue
             results._waiter = asyncio.create_task(finish_job())
 
-        monkeypatch.setattr(stream_module, "_ArrowResultQueue", Queue)
+        monkeypatch.setattr(stream_module, "_ArrowResultQueue", TableQueue)
         monkeypatch.setattr(results, "_start", start)
         async with results:
             iterator = results.__aiter__()
@@ -350,11 +371,18 @@ def test_native_result_wait_preserves_delivery_when_job_finishes_first(
             await results._waiter
             assert not pending.done()
             deliver.set()
-            assert (await pending).equals(data)
+            output = await pending
+            if named:
+                assert isinstance(output, cf.StreamOutput)
+                assert output.name == "result"
+                output = output.table
+            assert output.equals(data)
             with pytest.raises(StopAsyncIteration):
                 await iterator.__anext__()
+            assert queue.closed
+        with pytest.raises(StopAsyncIteration):
+            await iterator.__anext__()
         assert queue.calls == 1
-        assert queue.closed
         assert pending.done() and not pending.cancelled()
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))

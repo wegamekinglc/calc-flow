@@ -150,6 +150,8 @@ def test_stream_enters_lazily_and_releases_source_at_eof() -> None:
     assert feed.opened == 0
 
     async def run() -> None:
+        with pytest.raises(RuntimeError, match=r"stream\.job: enter with async with"):
+            _ = results.job
         with pytest.raises(RuntimeError, match="async with"):
             await anext(results)
         async with results:
@@ -415,6 +417,21 @@ def test_stream_rejects_invalid_batches_by_logical_source(
 
     asyncio.run(run())
     assert feed.closed == 1
+
+
+def test_program_stream_validates_logical_bindings_before_opening_feeds() -> None:
+    program = cf.Program("bindings", mode="stream", outputs={"out": _source()})
+    feed = _Feed([])
+    with pytest.raises(TypeError, match=r"stream\.inputs: expected a mapping"):
+        program.stream([feed])
+
+    async def run() -> None:
+        with pytest.raises(ValueError, match=r"stream\.inputs\.events: missing input"):
+            async with program.stream({"wrong": feed}):
+                pytest.fail("a mismatched input name reached stream startup")
+
+    asyncio.run(run())
+    assert feed.opened == 0
 
 
 def test_stream_rejects_unconsumed_explicit_input_before_opening_feeds() -> None:
