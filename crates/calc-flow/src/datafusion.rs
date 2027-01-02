@@ -1212,7 +1212,7 @@ impl DataFusionRuntime {
                 partitions,
                 allow_native_projection: allow_projection,
                 allow_unordered_native: allow_unordered,
-                mean_buffers: &self.templates.mean_buffers,
+                window_buffers: &self.templates.window_buffers,
                 config: &self.config,
             },
         )

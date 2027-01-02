@@ -534,12 +534,14 @@ fn sorted_multi_cols(batch: &RecordBatch) -> Vec<(i64, Vec<Option<u64>>)> {
     rows
 }
 
+const ARGMAX64_SQL: &str = "SELECT sequence, CAST(COUNT(*) OVER w - CAST(ARRAY_POSITION(ARRAY_AGG(price) OVER w, \
+    MAX(price) OVER w) AS BIGINT) AS DOUBLE) AS value FROM input \
+    WINDOW w AS (PARTITION BY symbol ORDER BY event_time, sequence \
+    ROWS BETWEEN 63 PRECEDING AND CURRENT ROW)";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordered_arg_extrema_matches_datafusion_periodic_indexed_and_signed_zero() {
-    let argmax64 = "SELECT sequence, CAST(COUNT(*) OVER w - CAST(ARRAY_POSITION(ARRAY_AGG(price) OVER w, \
-        MAX(price) OVER w) AS BIGINT) AS DOUBLE) AS value FROM input \
-        WINDOW w AS (PARTITION BY symbol ORDER BY event_time, sequence \
-        ROWS BETWEEN 63 PRECEDING AND CURRENT ROW)";
+    let argmax64 = ARGMAX64_SQL;
     let argmax256 = argmax64.replace("63 PRECEDING", "255 PRECEDING");
     let argmin64 = argmax64.replace("MAX(price)", "MIN(price)");
 
@@ -618,6 +620,63 @@ async fn ordered_arg_extrema_matches_datafusion_periodic_indexed_and_signed_zero
     );
     assert!(metric.physical_plan.contains("parallelism=4"));
     assert_eq!(sorted_by_sequence(&actual), sorted_by_sequence(&expected));
+}
+
+#[tokio::test]
+async fn ordered_arg_extrema_reuses_only_released_serial_outputs() {
+    const ROWS: usize = 16_384;
+    const BYTES: usize = ROWS * size_of::<f64>();
+
+    fn age_at_second_tick(output: &Batch) -> Float64Array {
+        output.table_payload().unwrap().batches()[0]
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .slice(64, 1)
+    }
+
+    let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+    let runtime = || {
+        DataFusionRuntime::with_batch_templates(
+            DataFusionConfig {
+                batch_size: 4096,
+                target_partitions: 1,
+                ..DataFusionConfig::default()
+            },
+            Arc::clone(&templates),
+            true,
+        )
+        .unwrap()
+    };
+    let input = || periodic_batch(2 * ROWS + 1, 64, ROWS);
+    let tables = BTreeMap::from([("input".to_owned(), input())]);
+    let argmax = ARGMAX64_SQL.replace("63 PRECEDING", "255 PRECEDING");
+    let argmin = argmax.replace("MAX(price)", "MIN(price)");
+    let first = runtime().sql(&argmax, &tables, None).await.unwrap();
+    let held = age_at_second_tick(&first);
+    drop(first);
+
+    // The held slice pins the first allocation. Only the second full batch
+    // is recyclable, and the one-row tail is too small for the pool.
+    let pool = templates
+        .window_buffers
+        .get()
+        .expect("serial window buffers");
+    assert_eq!(pool.idle_bytes(), BYTES);
+    let second = runtime().sql(&argmin, &tables, None).await.unwrap();
+    assert_eq!(pool.idle_bytes(), 0);
+    assert_eq!(age_at_second_tick(&second), Float64Array::from(vec![1.0]));
+    assert_eq!(held, Float64Array::from(vec![0.0]));
+    assert_eq!(
+        tables["input"].table_payload().unwrap().batches(),
+        input().table_payload().unwrap().batches()
+    );
+    drop(second);
+    assert_eq!(pool.idle_bytes(), 2 * BYTES);
+    drop(held);
+    assert_eq!(pool.idle_bytes(), 3 * BYTES);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1316,7 +1375,7 @@ async fn ordered_rolling_reuses_released_mean_columns_across_batch_runs() {
         let tables =
             |width| BTreeMap::from([("input".to_owned(), periodic_batch(2 * ROWS, width, ROWS))]);
         let first = runtime().sql(sql, &tables(64), None).await.unwrap();
-        let pool = templates.mean_buffers.get().unwrap();
+        let pool = templates.window_buffers.get().unwrap();
         let held = first.table_payload().unwrap().batches()[0]
             .column_by_name("value")
             .unwrap()

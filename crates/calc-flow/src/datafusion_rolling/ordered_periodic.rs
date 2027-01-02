@@ -39,7 +39,7 @@ pub(crate) struct PeriodicPlan {
     pub(crate) lanes: usize,
     pub(crate) offload: bool,
     pub(crate) batch_prefix_sums: Option<Arc<[Vec<f64>]>>,
-    pub(crate) mean_buffers: Option<crate::runtime::streaming::morsel_pool::MeanBuffers>,
+    pub(crate) mean_buffers: Option<crate::runtime::streaming::morsel_pool::WindowBuffers>,
 }
 
 fn slice_nulls(
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn serial_mean_reuses_only_released_arrow_storage() {
-        use crate::runtime::streaming::morsel_pool::MeanBuffers;
+        use crate::runtime::streaming::morsel_pool::WindowBuffers;
         use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
         use tokio_util::sync::CancellationToken;
 
@@ -520,7 +520,7 @@ mod tests {
             lanes: 1,
             offload: true,
             batch_prefix_sums: None,
-            mean_buffers: Some(MeanBuffers::default()),
+            mean_buffers: Some(WindowBuffers::default()),
         };
         let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let stop = CancellationToken::new();

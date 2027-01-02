@@ -17,7 +17,7 @@ use crate::{CalcFlowError, Result};
 
 mod buffers;
 mod job;
-pub(crate) use buffers::{FilterBuffers, MeanBuffers};
+pub(crate) use buffers::{FilterBuffers, WindowBuffers};
 #[cfg(test)]
 pub(crate) use job::MorselTestHooks;
 pub(crate) use job::{

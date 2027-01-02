@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use datafusion::{
     arrow::{
         array::{ArrayRef, Float64Array},
+        buffer::ScalarBuffer,
         datatypes::{DataType, SchemaRef},
         record_batch::RecordBatch,
     },
@@ -30,7 +31,7 @@ use super::{
         scan_input, split_ranges, tick_offsets, unalias, work_stealing_ranges,
     },
 };
-use crate::{Batch, operator::rolling::MonoDeque};
+use crate::{Batch, operator::rolling::MonoDeque, runtime::streaming::morsel_pool::WindowBuffers};
 
 const MAX_ARG_WINDOW: usize = 4096;
 const STRIP: usize = 8;
@@ -55,6 +56,7 @@ struct PeriodicArgPlan {
     maximum: bool,
     lanes: usize,
     offload: bool,
+    buffers: Option<WindowBuffers>,
 }
 
 #[derive(Debug)]
@@ -195,6 +197,7 @@ impl OrderedArgExtrema {
         spec: ArgExtremaSpec,
         input: &Batch,
         partitions: usize,
+        buffers: Option<WindowBuffers>,
         stop: &CancellationToken,
     ) -> Option<Self> {
         let prepared = prepare_ordered_input(
@@ -204,7 +207,7 @@ impl OrderedArgExtrema {
             partitions,
             stop,
         )?;
-        let (exec, lanes) = build_arg_exec(prepared, spec, partitions);
+        let (exec, lanes) = build_arg_exec(prepared, spec, partitions, buffers);
         Some(Self { exec, lanes })
     }
 
@@ -229,6 +232,7 @@ fn build_arg_exec(
     prepared: PreparedInput,
     spec: ArgExtremaSpec,
     partitions: usize,
+    buffers: Option<WindowBuffers>,
 ) -> (ArgExec, usize) {
     match prepared.layout {
         EntityLayout::Periodic { width, .. } => {
@@ -242,6 +246,7 @@ fn build_arg_exec(
                 maximum: spec.maximum,
                 lanes,
                 offload: prepared.total_rows >= TILE_ROWS,
+                buffers,
             });
             (ArgExec::Periodic(plan), lanes)
         }
@@ -323,14 +328,14 @@ fn eval_arg_batch_strip(
 fn emit_single_arg_batch(
     plan: &PeriodicArgPlan,
     b_idx: usize,
-    vals: Vec<f64>,
+    vals: ScalarBuffer<f64>,
     size: usize,
     schema: &SchemaRef,
     emitted: &mut Vec<RecordBatch>,
 ) -> DataFusionResult<()> {
     let batch = &plan.batches[b_idx];
     let rows = batch.num_rows();
-    let arr = Float64Array::new(vals.into(), None);
+    let arr = Float64Array::new(vals, None);
     for start in (0..rows).step_by(size) {
         let len = size.min(rows - start);
         let computed: ArrayRef = Arc::new(arr.slice(start, len));
@@ -369,14 +374,26 @@ fn eval_periodic_arg_batchwise(
             ));
         }
         let vals = batch_values(&plan.batches[b_idx], plan.value_col);
-        let mut out = vec![0.0_f64; vals.len()];
+        let mut out = match &plan.buffers {
+            Some(buffers) => {
+                // Strips write out of order, so provide a full initialized slice.
+                let mut out = buffers.take(vals.len());
+                out.resize(vals.len(), 0.0);
+                out
+            }
+            None => vec![0.0; vals.len()],
+        };
         for j0 in (0..plan.width).step_by(STRIP) {
             let sw = STRIP.min(plan.width - j0);
             let _ =
                 eval_arg_batch_strip(vals, &mut out, plan, j0, cur_tick, &mut deques[j0..j0 + sw]);
         }
         cur_tick += vals.len() / plan.width;
-        emit_single_arg_batch(plan, b_idx, out, size, schema, &mut emitted)?;
+        let values = match &plan.buffers {
+            Some(buffers) => buffers.publish(out).into(),
+            None => out.into(),
+        };
+        emit_single_arg_batch(plan, b_idx, values, size, schema, &mut emitted)?;
     }
     Ok(emitted)
 }
@@ -422,7 +439,7 @@ fn eval_periodic_arg_subchunk(
     }
     let mut emitted = Vec::with_capacity(range.len());
     for (b_idx, vals) in range.zip(outs) {
-        emit_single_arg_batch(plan, b_idx, vals, size, schema, &mut emitted)?;
+        emit_single_arg_batch(plan, b_idx, vals.into(), size, schema, &mut emitted)?;
     }
     Ok(emitted)
 }

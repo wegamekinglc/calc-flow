@@ -16,7 +16,7 @@ type FreeList<T> = Mutex<Vec<Vec<T>>>;
 
 pub(crate) type FilterBuffers = OutputBuffers<u64, SLOTS>;
 /// At most 128 MiB of empty capacity per plan, shared across concurrent runs.
-pub(crate) type MeanBuffers = OutputBuffers<f64, 256>;
+pub(crate) type WindowBuffers = OutputBuffers<f64, 256>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OutputBuffers<T, const LIMIT: usize>(Arc<FreeList<T>>);
