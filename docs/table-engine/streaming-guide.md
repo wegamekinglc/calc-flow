@@ -2115,13 +2115,21 @@ The immutable `OperatorStateValidationReport` maps each compiled operator ID
 to an `OperatorStateValidation` value in `operators`.
 
 - `passed` means an isolated decoder accepted the state and progress under
-  the target settings. This covers snapshot SQL (including pending aligned
-  cuts) and native stream ASOF checkpoints.
+  the target settings. This covers paged rolling means, snapshot SQL
+  (including pending aligned cuts) and native stream ASOF checkpoints.
 - `failed` means the node could not restore its state, for example due to
   an incompatible layout, inconsistent progress or a smaller state budget.
   Check every result before proceeding. A returned report can contain failures.
-- `not_covered` applies to all other operators and ASOF checkpoints that
-  need source replay. These nodes still require a recovery rehearsal.
+- `not_covered` applies to opaque rolling state, ASOF checkpoints that need
+  source replay and other unsupported operators. These nodes still require
+  a recovery rehearsal.
+
+Rolling validation requires a v4 Runner table checkpoint for two row-based
+means over the same Float64 input. It restores the history and any rows
+waiting for a watermark under the target `checkpoint_inflight_max_bytes`
+and the operator's retained-state limits. Each operator is checked in
+isolation. A pass does not establish that all operators can load at once
+or that a durable session can resume.
 
 An incompatible runner identity, unsupported manifest or opaque operator
 state version, inconsistent terminal progress, or failed object verification

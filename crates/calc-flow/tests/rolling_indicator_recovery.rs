@@ -1,5 +1,8 @@
 //! Managed recovery must validate rolling indicator state before connectors open.
 
+#[path = "rolling_indicator_recovery/paged_means.rs"]
+mod paged_means;
+
 use std::{
     collections::BTreeMap,
     io::Cursor as IoCursor,
@@ -487,6 +490,10 @@ async fn write_manifest(path: PathBuf, manifest: &serde_json::Value) {
             .as_bytes(),
     ))
     .into();
+    write_signed_manifest(path, changed).await;
+}
+
+async fn write_signed_manifest(path: PathBuf, mut changed: serde_json::Value) {
     let mut unsigned = changed.clone();
     unsigned
         .as_object_mut()

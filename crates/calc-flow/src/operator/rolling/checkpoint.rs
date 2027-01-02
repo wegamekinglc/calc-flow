@@ -35,6 +35,24 @@ impl RollingOperator {
             .then(|| self.compiled.kernel_plan.paged_max_window())
     }
 
+    pub(crate) fn paged_restore_target(&self) -> Result<Option<(usize, Self)>> {
+        let Some(window) = self.paged_checkpoint_window() else {
+            return Ok(None);
+        };
+        let mut target = Self::from_compiled(
+            &self.name,
+            self.input_ports[0]
+                .schema()
+                .expect("rolling input schema")
+                .clone(),
+            self.spec.clone(),
+            self.compiled.clone(),
+            false,
+        )?;
+        target.set_state_budget(self.state_budget)?;
+        Ok(Some((window, target)))
+    }
+
     pub(crate) fn capture_native_pages(
         &mut self,
         epoch: Epoch,

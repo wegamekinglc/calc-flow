@@ -1561,12 +1561,13 @@ class StreamingRunner:
     ) -> OperatorStateValidationReport:
         """Verify a stable offline checkpoint and decode supported operator state.
 
-        Inspect every entry in ``operators``. Snapshot SQL and native ASOF
-        decode in isolation. ASOF source replay and other operators are
-        ``not_covered``. Identity, version, terminal progress and integrity
-        errors raise. Decoder failures appear as ``failed``. No connector is
-        opened or state written. Cancellation waits for the check to settle
-        and release the runner, including any blocking reads.
+        Inspect every entry in ``operators``. Paged rolling means, snapshot SQL
+        and native ASOF decode in isolation. Opaque rolling state, ASOF source
+        replay and other unsupported operators are ``not_covered``. Identity,
+        manifest or opaque version, terminal progress and integrity errors
+        raise. Decoder failures appear as ``failed``. No connector is opened or
+        state written. Cancellation waits for the check to settle and release
+        the runner, including any blocking reads.
         """
         checkpoint, operators = await self._preflight(
             root, self._inner.validate_operator_state_async

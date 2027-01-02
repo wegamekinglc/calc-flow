@@ -1352,9 +1352,10 @@ impl StreamingRunner {
 
     /// Verifies one offline checkpoint and decodes supported state in isolation.
     ///
-    /// Use a stable, offline managed runner root. Snapshot SQL (including aligned
-    /// cuts) and native ASOF state use the target budgets and restore decoders.
-    /// ASOF source replay and other operators return
+    /// Use a stable, offline managed runner root. Paged rolling means, snapshot
+    /// SQL (including aligned cuts) and native ASOF state use the target budgets
+    /// and restore decoders. Opaque rolling state, ASOF source replay and other
+    /// unsupported operators return
     /// [`OperatorStateValidation::NotCovered`]. The check opens no connectors,
     /// takes no lease, writes no state and leaves the runner available for startup.
     /// Object verification streams the selected files. A known byte-budget

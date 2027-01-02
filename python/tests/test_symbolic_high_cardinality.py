@@ -27,6 +27,7 @@ from calc_flow import (
     Idle,
     ManagedCheckpointRuntime,
     NativeWatermarkCapability,
+    OperatorStateValidation,
     ReplayPositioning,
     Runtime,
     SinkBinding,
@@ -477,3 +478,68 @@ def test_high_cardinality_rolling_checkpoint_recovery_matches_batch(
             recovered[column].to_pylist(), expected[column].to_pylist()
         )
     assert opened_offsets == [0, pause_at]
+
+
+def test_cancelled_paged_mean_validation_leaves_pending_rows_for_restart(
+    tmp_path: Path,
+) -> None:
+    quotes = _quotes()
+    signals = quotes.with_columns(
+        FeatureSet(
+            [
+                ("avg2", ts.mean(quotes["x"], window=rows(2), min_periods=1)),
+                ("avg3", ts.mean(quotes["x"], window=rows(3), min_periods=1)),
+            ]
+        )
+    )
+    program = Program(
+        "paged-means", mode="stream", inputs=[quotes], outputs=[("signals", signals)]
+    )
+    table = _table(_rolling_rows(4))
+    sink = _CollectSink()
+    opened: list[int] = []
+
+    def runner(source: _ReplayPauseSource) -> StreamingRunner:
+        return StreamingRunner(
+            program.compile_stream(Runtime()),
+            {"input": SourceBinding(source, watermark_policy=DisabledWatermarks())},
+            {"output": [SinkBinding.ordinary("archive", sink)]},
+            ManagedCheckpointRuntime(tmp_path),
+        )
+
+    def files() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    async def exercise() -> None:
+        source = _ReplayPauseSource(table, 8, opened)
+        first = await runner(source).start_async()
+        try:
+            await asyncio.wait_for(source.paused.wait(), timeout=30)
+            assert await first.trigger_checkpoint_async() == 1
+        finally:
+            await first.cancel_async()
+
+        before = files()
+        target = runner(_ReplayPauseSource(table, None, opened))
+        check = asyncio.create_task(target.validate_operator_state_async(tmp_path))
+        await asyncio.sleep(0)
+        check.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await check
+        report = await target.validate_operator_state_async(tmp_path)
+        assert report.checkpoint.verification.pages >= 2
+        assert set(report.operators.values()) == {
+            OperatorStateValidation.PASSED,
+            OperatorStateValidation.NOT_COVERED,
+        }
+        assert files() == before
+        assert opened == [0]
+        assert not sink.tables
+
+        job = await target.start_async()
+        assert (await job.wait_async()).state == "completed"
+
+    asyncio.run(exercise())
+    assert opened == [0, 8]
+    expected = _execute_batch(program.for_mode("batch"), table)
+    assert pa.concat_tables(sink.tables).equals(expected)
