@@ -495,8 +495,10 @@ def _rust_provenance(roots: dict, output: Path) -> dict:
     return identities
 
 
-def _build_manifest(side: str, source: Path, directory: Path, identity: dict) -> dict:
-    """Bind artifacts to the inputs and Cargo evidence the runner rechecks."""
+def _rust_build_files(
+    side: str, source: Path, directory: Path, identity: dict
+) -> list[str]:
+    """Check each target's Cargo invocation and list its required artifacts."""
     features = _bench_features(source)
     overlays = identity.get("measured_harnesses", {})
     files = []
@@ -515,6 +517,12 @@ def _build_manifest(side: str, source: Path, directory: Path, identity: dict) ->
         files.extend([target, log.name, command_file.name])
         if target in overlays:
             files.append(f"build-{target}.harness.json")
+    return files
+
+
+def _build_manifest(side: str, source: Path, directory: Path, identity: dict) -> dict:
+    """Bind artifacts to the inputs and Cargo evidence the runner rechecks."""
+    files = _rust_build_files(side, source, directory, identity)
     if {path.name for path in directory.iterdir()} - {"build.json"} != set(
         files
     ) or any((directory / name).is_symlink() for name in files):
@@ -551,9 +559,10 @@ def load_rust_side(side: str, source: Path, directory: Path, identity: dict) -> 
     return binaries
 
 
-async def measure_rust(
-    shard: dict, releases: dict, roots: dict, output: Path, *, prebuilt: bool = False
-) -> dict:
+async def _rust_inputs(
+    roots: dict, output: Path, *, prebuilt: bool
+) -> tuple[dict, dict]:
+    """Read Cargo evidence after local builds or before loading prebuilt binaries."""
     if not prebuilt:
         shared = ROOT / "target/benchmark-rust-build"
         binaries = {
@@ -570,6 +579,13 @@ async def measure_rust(
         raise ValueError(
             "Rust benchmark targets removed; an explicit migration is required"
         )
+    return binaries, provenance
+
+
+async def measure_rust(
+    shard: dict, releases: dict, roots: dict, output: Path, *, prebuilt: bool = False
+) -> dict:
+    binaries, provenance = await _rust_inputs(roots, output, prebuilt=prebuilt)
     blocks = {side: [] for side in roots}
     errors = []
     migrations = load_migrations(ROOT)
