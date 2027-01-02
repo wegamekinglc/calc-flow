@@ -56,11 +56,38 @@ jobs:
         run: >-
           python -W error::ResourceWarning -m unittest -v
           scripts.test_run_rust_tests.RustTestHarnessTests.test_timeout_cleans_up_the_test_binary_process_tree_on_windows
-  # The Rust and Python legs used to share one job, so the pytest suite sat
-  # behind the maturin build for the whole Rust harness. They build disjoint
-  # artifacts, so run them as parallel jobs; the harness serializes the
-  # embedded-Python lib test itself. Keep the core suite parallel, with the
-  # checkpoint soak module isolated below.
+  rust-bindings:
+    name: Connector and PyO3 Rust tests
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Install compatible Python test dependencies
+        run: python -m pip install -r scripts/requirements-rust-tests.txt
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          key: bindings-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'vendor/**', 'rust-toolchain.toml', '.cargo/config*', '.python-version', 'scripts/run_rust_tests.py', '.github/workflows/ci-windows.yml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compile connector and Python binding tests
+        timeout-minutes: 45
+        run: python scripts/run_rust_tests.py --no-run --group bindings
+      - name: Run connector tests and bounded serial PyO3 tests
+        timeout-minutes: 30
+        run: python scripts/run_rust_tests.py --group bindings --python-stress-runs 1
+
   rust-tests:
     name: Rust tests
     needs: changes
@@ -81,6 +108,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          key: core-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'vendor/**', 'rust-toolchain.toml', '.cargo/config*', '.python-version', 'scripts/run_rust_tests.py', '.github/workflows/ci-windows.yml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Checkpoint fault/restart cases perform durable filesystem I/O; parallel
       # Windows execution can expire their five-second checkpoint deadline
       # before reaching the injected fault. The same module's generation forks
@@ -94,11 +126,11 @@ jobs:
       # Cache misses and PyO3 compilation must not consume the runtime budget.
       - name: Compile Rust tests
         timeout-minutes: 45
-        run: python scripts/run_rust_tests.py --no-run
+        run: python scripts/run_rust_tests.py --no-run --group core
       - name: Run Rust tests
         timeout-minutes: 30
         run: >-
-          python scripts/run_rust_tests.py --python-stress-runs 1
+          python scripts/run_rust_tests.py --group core
           --lib-skip runtime::streaming::soak::
           --lib-skip runtime::streaming::operator_task::tests::asof_tests::test_asof_idle_never_forwards_with_or_without_pending_left
           --lib-skip runtime::streaming::operator_task::tests::asof_tests::test_asof_minimum_watermark_has_no_underflow_and_maximum_requires_eof
@@ -160,6 +192,8 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MATURIN_PEP517_ARGS: --locked --timings
       JAX_PLATFORMS: cpu
       PYTEST_XDIST_AUTO_NUM_WORKERS: 2
     steps:
@@ -172,6 +206,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          key: editable-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'vendor/**', 'rust-toolchain.toml', '.cargo/config*', '.python-version', 'pyproject.toml', '.github/workflows/ci-windows.yml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
@@ -182,6 +221,14 @@ jobs:
         run: >-
           uv run pytest -q -n auto --dist load -p no:benchmark
           python/tests
+      - name: Retain Maturin Cargo timings
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: windows-editable-timings-${{ github.run_attempt }}
+          path: target/cargo-timings/*.html
+          if-no-files-found: warn
+          retention-days: 7
   # Clippy otherwise runs only on Linux CI, so cfg-gated code compiled out on
   # Linux (unix fsync stubs, Linux /proc soak evidence) regressed on Windows
   # unnoticed (DAL-167). Keep the gate scoped to the lint surface that carries
@@ -215,6 +262,7 @@ jobs:
       - changes
       - process-tree
       - rust-tests
+      - rust-bindings
       - python-tests
       - clippy
     runs-on: ubuntu-latest
@@ -223,6 +271,7 @@ jobs:
       CHANGES_RESULT: ${{ needs.changes.result }}
       PROCESS_TREE_RESULT: ${{ needs.process-tree.result }}
       RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
+      RUST_BINDINGS_RESULT: ${{ needs.rust-bindings.result }}
       PYTHON_TESTS_RESULT: ${{ needs.python-tests.result }}
       CLIPPY_RESULT: ${{ needs.clippy.result }}
     steps:
@@ -234,5 +283,6 @@ jobs:
           fi
           test "$PROCESS_TREE_RESULT" = success
           test "$RUST_TESTS_RESULT" = success
+          test "$RUST_BINDINGS_RESULT" = success
           test "$PYTHON_TESTS_RESULT" = success
           test "$CLIPPY_RESULT" = success

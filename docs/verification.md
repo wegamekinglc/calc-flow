@@ -69,6 +69,18 @@ the environment variables listed in [AGENTS.md](../AGENTS.md#commands).
 Missing services block an attempted full coverage run; skipping that run locally
 does not prove coverage or block a scoped handoff that records CI as unverified.
 
+Linux coverage caches third-party Rust dependencies separately from regular
+builds. The cache key includes the toolchain, lockfile, manifests, vendored
+sources and coverage configuration. Each run still cleans the workspace and
+collects a fresh combined profile with two concurrent Cargo build jobs.
+
+Windows runs the Rust harness in parallel jobs with `--group core` and
+`--group bindings`. The latter covers connectors and the bounded serial PyO3
+test. The default local command still runs both groups. Windows keeps the
+checkpoint regressions and soak tests serial. The full Windows pytest suite
+uses an editable extension built with the workspace release profile, including
+Thin LTO and one codegen unit. The job retains Cargo timings.
+
 Linux CI validates the Coveralls comparison before uploading its Rust and
 Python reports. If a base build contains only some of those flags, the
 [baseline resolver](../scripts/resolve_coverage_baseline.py) requires a complete,

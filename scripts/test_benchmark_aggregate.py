@@ -215,6 +215,7 @@ class BenchmarkAggregateTests(unittest.TestCase):
                 )
                 args = argparse.Namespace(
                     shard="engines-10",
+                    prebuilt_rust=False,
                     baseline=root,
                     candidate=root,
                     baseline_source=root,

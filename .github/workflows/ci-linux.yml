@@ -813,6 +813,15 @@ jobs:
         uses: taiki-e/install-action@537c30d2b45cc3aa3fb35e2bbcfb61ef93fd6f02 # v2.62.52
         with:
           tool: cargo-llvm-cov@0.8.7
+      # This cache holds dependencies only. The coverage harness still cleans
+      # the workspace and starts a new profile set before compiling any tests.
+      - name: Cache instrumented Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          key: llvm-cov-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'vendor/**', 'rust-toolchain.toml', '.cargo/config*', '.python-version', 'scripts/run_rust_coverage.py', 'scripts/run_rust_tests.py', '.github/workflows/ci-linux.yml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Add swap headroom for instrumented linking
         # A transient rustc/ld peak must slow the build, not stop the runner.
         run: |

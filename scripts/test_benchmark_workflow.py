@@ -7,6 +7,7 @@ import re
 import tomllib
 import unittest
 from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,62 @@ def _has_correctness_test(path: Path) -> bool:
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_only_rust_waits_for_both_builds_and_summary_requires_all_shards(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text()
+        jobs = dict(
+            re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S)
+        )
+        self.assertIn("needs: prepare", jobs["rust-build"])
+        self.assertIn("side: [baseline, candidate]", jobs["rust-build"])
+        self.assertIn("fail-fast: false", jobs["rust-build"])
+        self.assertIn("needs: [prepare, build]", jobs["suite"])
+        self.assertIn("steps.catalog.outputs.non_rust_matrix", jobs["prepare"])
+        self.assertIn("needs: [prepare, build, rust-build]", jobs["rust"])
+        self.assertIn("--shard rust --prebuilt-rust", jobs["rust"])
+        self.assertIn("timeout-minutes: 360", jobs["rust"])
+        self.assertIn(
+            "lscpu --json > target/benchmark-results/host-cpu.json", jobs["rust"]
+        )
+        self.assertIn("sha256sum --check --strict", jobs["rust"])
+        for side in ("baseline", "candidate"):
+            self.assertIn(
+                "name: benchmark-rust-build-"
+                + side
+                + "-${{ github.run_id }}-${{ github.run_attempt }}",
+                jobs["rust"],
+            )
+        self.assertIn("needs: [prepare, build, suite, rust]", jobs["summary"])
+
+    def test_rust_build_evidence_survives_skipped_measurement(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        build = workflow.split("  rust-build:\n", 1)[1].split("  rust:\n", 1)[0]
+        self.assertNotIn("continue-on-error", build)
+        steps = build.split("scripts.benchmark_suite build-rust", 1)[1].split(
+            "      - name: "
+        )
+        archives = [
+            step
+            for step in steps
+            if "actions/upload-artifact@" in step and "retention-days: 30" in step
+        ]
+        self.assertEqual(len(archives), 1)
+        archive = archives[0]
+        self.assertIn("if: always()", archive)
+        self.assertIn("if-no-files-found: error", archive)
+        for extension in ("json", "jsonl", "log"):
+            self.assertIn(
+                "target/benchmark-results/${{ matrix.side }}/**/*." + extension, archive
+            )
+        name = archive.split("          name: ", 1)[1].splitlines()[0]
+        self.assertIn(
+            "${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}", name
+        )
+        summary = workflow.split("  summary:\n", 1)[1]
+        pattern = summary.split("          pattern: ", 1)[1].splitlines()[0]
+        self.assertFalse(fnmatchcase(name, pattern))
+
     def test_recovery_preflight_accepts_only_wheel_shards(self):
         from scripts.benchmark_suite import catalog
 
@@ -100,7 +157,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         for suffix in ("json", "log", "csv"):
             self.assertIn(f"target/postgres-append-benchmark/**/*.{suffix}", job)
         summary = suite.split("  summary:\n", 1)[1].split("  postgres-append:\n", 1)[0]
-        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("needs: [prepare, build, suite, rust]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
     def test_jetstream_checkpoint_profiles_are_separate(self):
@@ -775,7 +832,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         )
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("if: always()", summary)
-        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("needs: [prepare, build, suite, rust]", summary)
         self.assertIn("--github-summary", summary)
         self.assertIn("--expected-base", summary)
         self.assertIn("--expected-head", summary)
@@ -845,13 +902,16 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             build,
         )
         measured = suite.split("  suite:\n", 1)[1].split("  summary:\n", 1)[0]
-        # Only Rust and cross-section order use the first-parent baseline.
-        first_parent = (
-            "matrix.family == 'rust' || matrix.family == 'cross-section-order'"
-        )
-        release = "matrix.family != 'rust' && matrix.family != 'cross-section-order'"
+        rust = suite.split("  rust:\n", 1)[1].split("  suite:\n", 1)[0]
+        self.assertIn("ref: ${{ needs.prepare.outputs.rust_base }}", rust)
         self.assertIn(
-            f"ref: ${{{{ ({first_parent}) && needs.prepare.outputs.rust_base "
+            "name: benchmark-release-rust-baseline-${{ github.run_id }}-", rust
+        )
+        self.assertIn("path: target/releases/baseline", rust)
+        first_parent = "matrix.family == 'cross-section-order'"
+        release = "matrix.family != 'cross-section-order'"
+        self.assertIn(
+            f"ref: ${{{{ {first_parent} && needs.prepare.outputs.rust_base "
             "|| needs.prepare.outputs.base }}",
             measured,
         )
@@ -918,7 +978,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             decode,
         )
         summary = suite.split("  summary:\n", 1)[1]
-        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("needs: [prepare, build, suite, rust]", summary)
 
     def test_mysql_snapshot_cut_runs_with_the_daily_mysql_service(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
@@ -1032,7 +1092,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         for suffix in ("json", "log", "csv"):
             self.assertIn(f"target/connector-benchmark/**/*.{suffix}", connector)
         summary = suite.split("  summary:\n", 1)[1]
-        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("needs: [prepare, build, suite, rust]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
     def test_s3_profiles_run_independently_with_live_checks_and_raw_evidence(self):
@@ -1112,8 +1172,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn(
-            "timeout-minutes: ${{ matrix.id == 'engines-10000000' && 360 || "
-            "matrix.id == 'rust' && 360 || 180 }}",
+            "timeout-minutes: ${{ matrix.id == 'engines-10000000' && 360 || 180 }}",
             suite,
         )
 
