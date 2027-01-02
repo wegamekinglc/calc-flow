@@ -39,7 +39,7 @@ use super::{
         PeriodicExecMode, PeriodicOp, PeriodicWindowOp, StddevState, advance_sum, batch_values,
     },
 };
-use crate::{Batch, operator::rolling::MonoDeque};
+use crate::{Batch, operator::rolling::MonoDeque, runtime::streaming::morsel_pool::MeanBuffers};
 
 const MAX_ROLLING_WINDOW: usize = 4096;
 
@@ -943,6 +943,7 @@ impl OrderedRolling {
         spec: RollingSpec,
         input: &Batch,
         partitions: usize,
+        buffers: Option<MeanBuffers>,
         stop: &CancellationToken,
     ) -> Option<Self> {
         let forbids_chunk = spec.ops.iter().any(|w| w.op.forbids_chunk_parallel());
@@ -973,6 +974,7 @@ impl OrderedRolling {
             spec.ops,
             forbids_chunk,
             partitions,
+            buffers,
         );
         Some(Self {
             exec,
@@ -1008,6 +1010,7 @@ fn build_rolling_exec(
     ops: Arc<[PeriodicWindowOp]>,
     forbids_chunk: bool,
     partitions: usize,
+    buffers: Option<MeanBuffers>,
 ) -> (RollingExec, usize) {
     match prepared.layout {
         EntityLayout::Periodic {
@@ -1029,7 +1032,16 @@ fn build_rolling_exec(
                 };
                 (mode, lanes)
             };
+            let mean_buffers = buffers.filter(|_| {
+                lanes == 1
+                    && ops.len() == 1
+                    && matches!(
+                        ops[0].op,
+                        PeriodicOp::Single { .. } | PeriodicOp::Diff { .. }
+                    )
+            });
             let plan = Arc::new(PeriodicPlan {
+                mean_buffers,
                 batches: prepared.batches,
                 ops,
                 output_cols,

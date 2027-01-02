@@ -1,5 +1,9 @@
 //! Leaf physical plans over immutable, run-local Arrow inputs.
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use datafusion::{
     arrow::datatypes::SchemaRef,
@@ -33,6 +37,7 @@ use crate::{
         ordered_rolling::OrderedRolling, ordered_unique::OrderedUnique,
     },
     expression::ValidatedQuery,
+    runtime::streaming::morsel_pool::MeanBuffers,
 };
 
 #[path = "datafusion_native/group_by.rs"]
@@ -133,8 +138,9 @@ impl NativeQuery {
     async fn window(
         logical: &LogicalPlan,
         tables: &BTreeMap<String, Batch>,
-        partitions: usize,
+        opts: NativePlanOptions<'_>,
     ) -> Option<Self> {
+        let partitions = opts.partitions;
         if let Some(plan) = Self::average(logical, tables, partitions).await {
             return Some(plan);
         }
@@ -147,7 +153,7 @@ impl NativeQuery {
         if let Some(plan) = Self::unique(logical, tables, partitions).await {
             return Some(plan);
         }
-        Self::rolling(logical, tables, partitions).await
+        Self::rolling(logical, tables, opts).await
     }
 
     async fn average(
@@ -209,12 +215,15 @@ impl NativeQuery {
     async fn rolling(
         logical: &LogicalPlan,
         tables: &BTreeMap<String, Batch>,
-        partitions: usize,
+        opts: NativePlanOptions<'_>,
     ) -> Option<Self> {
         let (spec, table) = OrderedRolling::spec(logical, tables)?;
+        let partitions = opts.partitions;
+        let buffers =
+            (partitions == 1).then(|| opts.mean_buffers.get_or_init(MeanBuffers::default).clone());
         let input = table.clone();
         prepare(input.num_rows(), move |stop| {
-            OrderedRolling::try_new(spec, &input, partitions, stop)
+            OrderedRolling::try_new(spec, &input, partitions, buffers, stop)
         })
         .await
         .map(|p| Self::Window(WindowNativeQuery::Rolling(p)))
@@ -322,13 +331,11 @@ async fn resolve_logical_native(
     plan: &LogicalPlan,
     tables: &BTreeMap<String, Batch>,
     schema: &SchemaRef,
-    partitions: usize,
-    allow_native_projection: bool,
-    allow_unordered_native: bool,
-    enable_rolling_rewrite: bool,
+    opts: NativePlanOptions<'_>,
 ) -> Option<NativeQuery> {
-    if allow_unordered_native && enable_rolling_rewrite {
-        if let Some(window) = NativeQuery::window(plan, tables, partitions).await {
+    let partitions = opts.partitions;
+    if opts.allow_unordered_native && opts.config.enable_rolling_rewrite {
+        if let Some(window) = NativeQuery::window(plan, tables, opts).await {
             return Some(window);
         }
         if let Some(group_by) = NativeQuery::group_by(plan, tables, schema, partitions).await {
@@ -338,7 +345,7 @@ async fn resolve_logical_native(
             return Some(dim);
         }
     }
-    allow_native_projection
+    opts.allow_native_projection
         .then(|| NativeProjection::try_new(plan, tables, schema, partitions))
         .flatten()
         .map(NativeQuery::Projection)
@@ -350,6 +357,7 @@ pub(super) struct NativePlanOptions<'a> {
     pub(super) allow_native_projection: bool,
     pub(super) allow_unordered_native: bool,
     pub(super) config: &'a DataFusionConfig,
+    pub(super) mean_buffers: &'a OnceLock<MeanBuffers>,
 }
 
 async fn resolve_spec(
@@ -364,18 +372,7 @@ async fn resolve_spec(
             Some(NativeQuery::asof(spec, opts.partitions, opts.config.batch_size, tables).await)
         }
         Some(join) => Some(NativeQuery::Join(join)),
-        None => {
-            resolve_logical_native(
-                logical?,
-                tables,
-                schema,
-                opts.partitions,
-                opts.allow_native_projection,
-                opts.allow_unordered_native,
-                opts.config.enable_rolling_rewrite,
-            )
-            .await
-        }
+        None => resolve_logical_native(logical?, tables, schema, opts).await,
     }
 }
 

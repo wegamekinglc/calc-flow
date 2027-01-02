@@ -1,18 +1,25 @@
-//! Reuse exact-size output allocations across workers in one streaming job.
+//! Reuse exact-size Arrow allocations within one streaming job or batch plan.
 
 use std::sync::{Arc, Weak};
 
-use datafusion::arrow::{buffer::Buffer, datatypes::ToByteSlice};
+use datafusion::arrow::{
+    buffer::Buffer,
+    datatypes::{ArrowNativeType, ToByteSlice},
+};
 use parking_lot::Mutex;
 use tokio_util::bytes::Bytes;
 
 // At most two columns per lane in one four-lane group.
 const SLOTS: usize = 8;
 const MAX_WORDS: usize = 65_536;
-type FreeList = Mutex<Vec<Vec<u64>>>;
+type FreeList<T> = Mutex<Vec<Vec<T>>>;
 
-#[derive(Clone, Default)]
-pub(crate) struct FilterBuffers(Arc<FreeList>);
+pub(crate) type FilterBuffers = OutputBuffers<u64, SLOTS>;
+/// At most 128 MiB of empty capacity per plan, shared across concurrent runs.
+pub(crate) type MeanBuffers = OutputBuffers<f64, 256>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputBuffers<T, const LIMIT: usize>(Arc<FreeList<T>>);
 
 impl FilterBuffers {
     pub(crate) const MAX_BYTES: usize = SLOTS * MAX_WORDS * size_of::<u64>();
@@ -29,8 +36,10 @@ impl FilterBuffers {
             free.push(Vec::with_capacity(count));
         }
     }
+}
 
-    pub(crate) fn take(&self, count: usize) -> Vec<u64> {
+impl<T: ArrowNativeType, const LIMIT: usize> OutputBuffers<T, LIMIT> {
+    pub(crate) fn take(&self, count: usize) -> Vec<T> {
         if eligible(count) {
             let mut free = self.0.lock();
             if let Some(index) = free.iter().position(|v| v.capacity() == count) {
@@ -40,11 +49,11 @@ impl FilterBuffers {
         Vec::with_capacity(count)
     }
 
-    pub(crate) fn publish(&self, words: Vec<u64>) -> Buffer {
+    pub(crate) fn publish(&self, words: Vec<T>) -> Buffer {
         if !eligible(words.len()) || words.len() != words.capacity() {
             return Buffer::from_vec(words);
         }
-        Buffer::from(Bytes::from_owner(Output {
+        Buffer::from(Bytes::from_owner(Output::<T, LIMIT> {
             words,
             free: Arc::downgrade(&self.0),
         }))
@@ -57,26 +66,26 @@ fn eligible(words: usize) -> bool {
 }
 
 // Only the last Arrow reference, including slices exported to Python, can
-// drop the owner. A held output must never extend the lifetime of the job.
-struct Output {
-    words: Vec<u64>,
-    free: Weak<FreeList>,
+// drop the owner. A held output must never extend the lifetime of the pool.
+struct Output<T, const LIMIT: usize> {
+    words: Vec<T>,
+    free: Weak<FreeList<T>>,
 }
 
-impl AsRef<[u8]> for Output {
+impl<T: ArrowNativeType, const LIMIT: usize> AsRef<[u8]> for Output<T, LIMIT> {
     fn as_ref(&self) -> &[u8] {
         self.words.as_slice().to_byte_slice()
     }
 }
 
-impl Drop for Output {
+impl<T, const LIMIT: usize> Drop for Output<T, LIMIT> {
     fn drop(&mut self) {
         let Some(free) = self.free.upgrade() else {
             return;
         };
         self.words.clear();
         let mut slots = free.lock();
-        if slots.len() == SLOTS {
+        if slots.len() == LIMIT {
             // Evict a stale size without deallocating under the lock.
             std::mem::swap(&mut slots[0], &mut self.words);
             slots.rotate_left(1);
@@ -87,12 +96,12 @@ impl Drop for Output {
 }
 
 #[cfg(test)]
-impl FilterBuffers {
+impl<T, const LIMIT: usize> OutputBuffers<T, LIMIT> {
     pub(crate) fn idle_bytes(&self) -> usize {
         self.0
             .lock()
             .iter()
-            .map(|v| v.capacity() * size_of::<u64>())
+            .map(|v| v.capacity() * size_of::<T>())
             .sum()
     }
 }

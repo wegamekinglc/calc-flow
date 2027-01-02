@@ -178,6 +178,8 @@ pub(crate) struct TemplateCandidate<'a> {
 #[derive(Default)]
 pub(crate) struct QueryTemplates {
     entries: Mutex<Vec<Arc<QueryTemplate>>>,
+    // Only empty output storage is shared. Templates never retain input or result rows.
+    pub(crate) mean_buffers: OnceLock<crate::runtime::streaming::morsel_pool::MeanBuffers>,
 }
 
 impl QueryTemplates {

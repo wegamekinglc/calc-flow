@@ -318,7 +318,7 @@ impl DataFusionRuntime {
         self.next_query.load(Ordering::Relaxed) - 1
     }
 
-    /// Reuses only immutable preparation owned by this compiled batch graph.
+    /// Reuses immutable preparation and empty output buffers owned by the batch graph.
     /// Each invocation still creates its own session, pool, metrics and tasks.
     pub(crate) fn with_batch_templates(
         config: DataFusionConfig,
@@ -1212,6 +1212,7 @@ impl DataFusionRuntime {
                 partitions,
                 allow_native_projection: allow_projection,
                 allow_unordered_native: allow_unordered,
+                mean_buffers: &self.templates.mean_buffers,
                 config: &self.config,
             },
         )

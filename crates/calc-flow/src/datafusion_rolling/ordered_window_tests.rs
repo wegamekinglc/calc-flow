@@ -1293,6 +1293,54 @@ async fn multi_node_ordered_sql_scope_blocks_unordered_when_downstream_computed(
     assert!(!up_metric.physical_plan.contains("CalcFlowOrderedAvgExec"));
 }
 
+#[tokio::test]
+async fn ordered_rolling_reuses_released_mean_columns_across_batch_runs() {
+    const ROWS: usize = 65_536;
+    const BYTES: usize = ROWS * size_of::<f64>();
+    for sql in [SMA20_SQL, DUAL_SMA_SQL] {
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        let runtime = || {
+            DataFusionRuntime::with_batch_templates(
+                DataFusionConfig {
+                    batch_size: 8192,
+                    min_rows_per_partition: 1,
+                    target_partitions: 1,
+                    enable_rolling_rewrite: true,
+                    ..DataFusionConfig::default()
+                },
+                Arc::clone(&templates),
+                true,
+            )
+            .unwrap()
+        };
+        let tables =
+            |width| BTreeMap::from([("input".to_owned(), periodic_batch(2 * ROWS, width, ROWS))]);
+        let first = runtime().sql(sql, &tables(64), None).await.unwrap();
+        let pool = templates.mean_buffers.get().unwrap();
+        let held = first.table_payload().unwrap().batches()[0]
+            .column_by_name("value")
+            .unwrap()
+            .slice(1024, 1);
+        assert_eq!(pool.idle_bytes(), 0);
+        drop(first);
+        assert_eq!(pool.idle_bytes(), BYTES);
+
+        // A different entity width changes the warmup boundary. Reuse only the
+        // released allocation, with the new values and validity bitmap.
+        let second = runtime().sql(sql, &tables(32), None).await.unwrap();
+        assert_eq!(pool.idle_bytes(), 0);
+        let values = second.table_payload().unwrap().batches()[0]
+            .column_by_name("value")
+            .unwrap();
+        assert!(values.is_valid(1024));
+        assert!(held.is_null(0));
+        drop(second);
+        assert_eq!(pool.idle_bytes(), 2 * BYTES);
+        drop(held);
+        assert_eq!(pool.idle_bytes(), 3 * BYTES);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p11_s42_ordered_rolling_preserves_65536_batches_without_8k_chopping() {
     let input = periodic_batch(2 * 65_536, 64, 65_536);

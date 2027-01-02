@@ -153,6 +153,7 @@ fn build_avg_exec(prepared: PreparedInput, partitions: usize) -> (AvgExec, usize
                 op: PeriodicOp::Cumulative,
             }]);
             let plan = Arc::new(PeriodicPlan {
+                mean_buffers: None,
                 batches: prepared.batches,
                 ops,
                 output_cols,
