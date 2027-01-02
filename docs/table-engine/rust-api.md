@@ -1067,10 +1067,11 @@ for (id, status) in report.operators {
 }
 ```
 
-`OperatorStateValidation::Passed` covers snapshot SQL and native ASOF state
-that an isolated operator accepted. Check for `Failed` on incompatible
-state or budgets and `NotCovered` on all other operators and ASOF source
-replay. Unsupported manifest and opaque operator state versions, identity
+`OperatorStateValidation::Passed` covers paged rolling means, snapshot SQL
+and native ASOF state that an isolated operator accepted. Check for `Failed`
+on incompatible state or budgets and `NotCovered` on opaque rolling state,
+ASOF source replay and other unsupported operators.
+Unsupported manifest and opaque operator state versions, identity
 mismatches, inconsistent terminal progress and object integrity failures
 return errors. Object verification streams each referenced file. When the
 manifest proves a node exceeds its byte budget, validation skips loading
