@@ -37,7 +37,7 @@ use crate::{
         ordered_rolling::OrderedRolling, ordered_unique::OrderedUnique,
     },
     expression::ValidatedQuery,
-    runtime::streaming::morsel_pool::MeanBuffers,
+    runtime::streaming::morsel_pool::WindowBuffers,
 };
 
 #[path = "datafusion_native/group_by.rs"]
@@ -147,7 +147,7 @@ impl NativeQuery {
         if let Some(plan) = Self::cs_mean(logical, tables, partitions).await {
             return Some(plan);
         }
-        if let Some(plan) = Self::arg_extrema(logical, tables, partitions).await {
+        if let Some(plan) = Self::arg_extrema(logical, tables, opts).await {
             return Some(plan);
         }
         if let Some(plan) = Self::unique(logical, tables, partitions).await {
@@ -187,12 +187,14 @@ impl NativeQuery {
     async fn arg_extrema(
         logical: &LogicalPlan,
         tables: &BTreeMap<String, Batch>,
-        partitions: usize,
+        opts: NativePlanOptions<'_>,
     ) -> Option<Self> {
         let (spec, table) = OrderedArgExtrema::spec(logical, tables)?;
+        let partitions = opts.partitions;
+        let buffers = opts.serial_window_buffers();
         let input = table.clone();
         prepare(input.num_rows(), move |stop| {
-            OrderedArgExtrema::try_new(spec, &input, partitions, stop)
+            OrderedArgExtrema::try_new(spec, &input, partitions, buffers, stop)
         })
         .await
         .map(|p| Self::Window(WindowNativeQuery::ArgExtrema(p)))
@@ -219,8 +221,7 @@ impl NativeQuery {
     ) -> Option<Self> {
         let (spec, table) = OrderedRolling::spec(logical, tables)?;
         let partitions = opts.partitions;
-        let buffers =
-            (partitions == 1).then(|| opts.mean_buffers.get_or_init(MeanBuffers::default).clone());
+        let buffers = opts.serial_window_buffers();
         let input = table.clone();
         prepare(input.num_rows(), move |stop| {
             OrderedRolling::try_new(spec, &input, partitions, buffers, stop)
@@ -357,7 +358,17 @@ pub(super) struct NativePlanOptions<'a> {
     pub(super) allow_native_projection: bool,
     pub(super) allow_unordered_native: bool,
     pub(super) config: &'a DataFusionConfig,
-    pub(super) mean_buffers: &'a OnceLock<MeanBuffers>,
+    pub(super) window_buffers: &'a OnceLock<WindowBuffers>,
+}
+
+impl NativePlanOptions<'_> {
+    fn serial_window_buffers(self) -> Option<WindowBuffers> {
+        (self.partitions == 1).then(|| {
+            self.window_buffers
+                .get_or_init(WindowBuffers::default)
+                .clone()
+        })
+    }
 }
 
 async fn resolve_spec(

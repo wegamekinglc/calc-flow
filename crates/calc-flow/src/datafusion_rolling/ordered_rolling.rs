@@ -39,7 +39,7 @@ use super::{
         PeriodicExecMode, PeriodicOp, PeriodicWindowOp, StddevState, advance_sum, batch_values,
     },
 };
-use crate::{Batch, operator::rolling::MonoDeque, runtime::streaming::morsel_pool::MeanBuffers};
+use crate::{Batch, operator::rolling::MonoDeque, runtime::streaming::morsel_pool::WindowBuffers};
 
 const MAX_ROLLING_WINDOW: usize = 4096;
 
@@ -943,7 +943,7 @@ impl OrderedRolling {
         spec: RollingSpec,
         input: &Batch,
         partitions: usize,
-        buffers: Option<MeanBuffers>,
+        buffers: Option<WindowBuffers>,
         stop: &CancellationToken,
     ) -> Option<Self> {
         let forbids_chunk = spec.ops.iter().any(|w| w.op.forbids_chunk_parallel());
@@ -1010,7 +1010,7 @@ fn build_rolling_exec(
     ops: Arc<[PeriodicWindowOp]>,
     forbids_chunk: bool,
     partitions: usize,
-    buffers: Option<MeanBuffers>,
+    buffers: Option<WindowBuffers>,
 ) -> (RollingExec, usize) {
     match prepared.layout {
         EntityLayout::Periodic {
