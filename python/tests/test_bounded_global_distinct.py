@@ -270,6 +270,39 @@ def test_distinct_spec_and_keys_are_immutable_and_validate_literals():
             events.distinct(invalid, spec=spec)
 
 
+def test_distinct_window_star_preserves_renamed_time_and_rejects_computed_time():
+    data = pa.table(
+        {
+            "ts": pa.array([0, 0, 0, 9, 10], pa.timestamp("us")),
+            "other": pa.array([1, 2, 3, 4, 5], pa.timestamp("us")),
+            "q": [1, 1, 2, 1, 3],
+        }
+    )
+    events = cf.table_input("events", schema=data.schema)
+
+    def program(time):
+        projected = events.select(event_at=time, amount=events["q"])
+        distinct = cf.sql(
+            "SELECT DISTINCT * FROM CF_DISTINCT_WINDOW('a','event_at',0,10,5,8388608)",
+            a=projected,
+        )
+        return cf.Program("unique", mode="batch", outputs={"out": distinct})
+
+    result = program(events["ts"]).collect({"events": data})["out"]
+    expected = (
+        data.select(["ts", "q"]).take([0, 2, 3]).rename_columns(["event_at", "amount"])
+    )
+    assert result.sort_by([("event_at", "ascending"), ("amount", "ascending")]).equals(
+        expected
+    )
+
+    computed = cf.row.where(events["q"] > 1, events["ts"], events["other"])
+    issues = program(computed).analyze().issues
+    assert [(issue.path, issue.code) for issue in issues] == [
+        ("outputs.out.sql.distinct.spec.history", "capability_mismatch")
+    ]
+
+
 def test_native_distinct_schema_diagnostic_keeps_literal_key_path_and_code():
     events = cf.table_input("events", schema=pa.schema([pa.field("x", pa.int64())]))
     output = cf.sql(

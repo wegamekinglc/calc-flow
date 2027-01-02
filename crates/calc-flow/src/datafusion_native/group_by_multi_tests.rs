@@ -386,13 +386,31 @@ async fn p11_s42_periodic_date_bin_window_sum_matches_datafusion_across_batch_bo
     let sql = "SELECT symbol, arrow_cast(date_bin(INTERVAL '10 seconds', ts, \
                TIMESTAMP '1970-01-01 00:00:00'), 'Timestamp(Microsecond, Some(\"UTC\"))') \
                AS window_start, SUM(val_f) AS value FROM input GROUP BY symbol, window_start";
-    super::PERIODIC_DATE_BIN_HITS.store(0, Ordering::Relaxed);
-    assert_native_matches_datafusion(sql, &batch, 4).await;
-    assert_native_matches_datafusion(sql, &batch, 1).await;
-    assert!(
-        super::PERIODIC_DATE_BIN_HITS.load(Ordering::Relaxed) >= 2,
-        "periodic monotonic date_bin window_sum must use zero-hash periodic lane fast path"
-    );
+    for partitions in [4, 1] {
+        super::PERIODIC_DATE_BIN_HITS.store(0, Ordering::Relaxed);
+        assert_native_matches_datafusion(sql, &batch, partitions).await;
+        assert!(
+            super::PERIODIC_DATE_BIN_HITS.load(Ordering::Relaxed) >= partitions,
+            "expected periodic lanes with {partitions} partitions"
+        );
+    }
+
+    // Same concatenated bytes, different offsets. Only the first two ticks repeat.
+    let shifted = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["a", "bc", "a", "bc", "ab", "c"])),
+            make_ts_array(
+                TimeUnit::Microsecond,
+                vec![Some(0), Some(0), Some(1), Some(1), Some(2), Some(2)],
+                Some("UTC"),
+            ),
+            Arc::new(Float64Array::from(vec![1., 2., 3., 4., 5., 6.])),
+        ],
+    )
+    .unwrap();
+    let shifted = Batch::table(vec![shifted], BatchMetadata::default()).unwrap();
+    assert_native_matches_datafusion(sql, &shifted, 1).await;
 
     // Ragged partial final tick (100_000 % 64 == 32) must still match DataFusion cleanly.
     let ragged = Batch::table(vec![rec.slice(0, 100_000)], BatchMetadata::default()).unwrap();

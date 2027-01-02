@@ -1,11 +1,10 @@
 //! AST authority shared by Rust and Python's explicit ordering declarations.
 use crate::{EventTime, Result, SortSpec, SortWindow, StateBudget, dataframe::invalid};
 use datafusion::sql::{
-    parser::Statement as DFStatement,
     planner::IdentNormalizer,
     sqlparser::ast::{
-        Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, SetExpr, Statement,
-        TableFactor, Value, Visit, Visitor,
+        Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, SetExpr, TableFactor, Value,
+        Visit, Visitor,
     },
 };
 use serde::Serialize;
@@ -50,15 +49,6 @@ impl Visitor for Find {
 fn error(message: impl std::fmt::Display) -> crate::CalcFlowError {
     invalid("sql.order", "capability_mismatch", message)
 }
-pub(super) fn query(statement: &DFStatement) -> Option<&Query> {
-    let DFStatement::Statement(s) = statement else {
-        return None;
-    };
-    let Statement::Query(q) = s.as_ref() else {
-        return None;
-    };
-    Some(q)
-}
 
 /// Recognizes explicit ordering macros; malformed macro shapes never fall back.
 ///
@@ -66,12 +56,10 @@ pub(super) fn query(statement: &DFStatement) -> Option<&Query> {
 /// Returns a clause/literal diagnostic outside the admitted top-level subset.
 #[doc(hidden)]
 pub fn order_query(text: &str, aliases: &[String]) -> Result<Option<OrderQuery>> {
-    let parsed = crate::expression::parse_select_query(text)
-        .map_err(|error| invalid("sql.query", "invalid_literal", error))?;
-    let statement = parsed.statement();
-    let Some(q) = query(&statement) else {
-        return Ok(None);
-    };
+    super::probe(text, aliases, recognize)
+}
+
+pub(super) fn recognize(q: &Query, aliases: &[String]) -> Result<Option<OrderQuery>> {
     if !matches!(q.visit(&mut Find), ControlFlow::Break(())) {
         return Ok(None);
     }
@@ -320,8 +308,7 @@ pub(super) fn key_column(expr: &Expr, alias: &str) -> Result<String> {
 }
 pub(super) fn validate_shape(q: &Query) -> Result<()> {
     let seed = crate::expression::parse_select_query("SELECT x FROM input")?;
-    let seed_statement = seed.statement();
-    let SetExpr::Select(seed) = query(&seed_statement).unwrap().body.as_ref() else {
+    let SetExpr::Select(seed) = super::query(&seed).unwrap().body.as_ref() else {
         unreachable!()
     };
     let mut clean = q.clone();

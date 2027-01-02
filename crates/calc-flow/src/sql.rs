@@ -25,35 +25,118 @@ pub use union::{UnionArm, UnionArmQuery, UnionPlan, plan_union_all, union_all_qu
 pub use window::{EventWindowQuery, event_window_query, sql_passthrough_columns};
 
 use crate::{
-    Result, SqlOperator, TableExpr,
+    Result, TableExpr,
     dataframe::{Relation, RelationKind, digest, invalid},
+    expression::{ValidatedQuery, parse_select_query},
 };
+use datafusion::sql::sqlparser::ast::{Query, Statement};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-fn joined_relation(query: &str, tables: &BTreeMap<String, TableExpr>) -> Result<Option<TableExpr>> {
-    let aliases = tables.keys().cloned().collect::<Vec<_>>();
-    if let Some(plan) = asof_join_query(query, &aliases)? {
-        return Ok(Some(tables[&plan.left_alias].asof_join_relation(
-            &tables[&plan.right_alias],
-            plan.spec,
-            true,
-        )));
+fn query(parsed: &ValidatedQuery) -> Option<&Query> {
+    match parsed.sql_statement()? {
+        Statement::Query(query) => Some(query),
+        _ => None,
     }
-    if let Some(plan) = inner_join_query(query, &aliases)? {
-        return tables[&plan.left_alias]
-            .interval_join_relation(
+}
+
+fn probe<T>(
+    text: &str,
+    aliases: &[String],
+    recognize: impl FnOnce(&Query, &[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let parsed =
+        parse_select_query(text).map_err(|error| invalid("sql.query", "invalid_literal", error))?;
+    match query(&parsed) {
+        Some(query) => recognize(query, aliases),
+        None => Ok(None),
+    }
+}
+
+/// Preserve which dialect claimed a query, including rejected declarations.
+#[doc(hidden)]
+pub enum NativeQuery {
+    Over(Result<OverQuery>),
+    Order(Result<OrderQuery>),
+    Distinct(Result<DistinctQuery>),
+    AsofJoin(Result<AsofJoinQuery>),
+    InnerJoin(Result<InnerJoinQuery>),
+    EventWindow(Result<EventWindowQuery>),
+}
+
+/// Both frontends try the same recognizers in diagnostic priority order.
+/// An invalid statement belongs to the first probe, as before.
+#[doc(hidden)]
+pub fn native_query(text: &str, aliases: &[String]) -> Option<NativeQuery> {
+    let parsed = match parse_select_query(text) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Some(NativeQuery::Over(Err(invalid(
+                "sql.query",
+                "invalid_literal",
+                error,
+            ))));
+        }
+    };
+    let query = query(&parsed)?;
+    over::recognize(query, aliases)
+        .transpose()
+        .map(NativeQuery::Over)
+        .or_else(|| {
+            order::recognize(query, aliases)
+                .transpose()
+                .map(NativeQuery::Order)
+        })
+        .or_else(|| {
+            distinct::recognize(query, aliases)
+                .transpose()
+                .map(NativeQuery::Distinct)
+        })
+        .or_else(|| {
+            asof_join::recognize(query, aliases)
+                .transpose()
+                .map(NativeQuery::AsofJoin)
+        })
+        .or_else(|| {
+            inner_join::recognize(query, aliases)
+                .transpose()
+                .map(NativeQuery::InnerJoin)
+        })
+        .or_else(|| {
+            window::recognize(query, aliases)
+                .transpose()
+                .map(NativeQuery::EventWindow)
+        })
+}
+
+fn native_relation(plan: NativeQuery, tables: &BTreeMap<String, TableExpr>) -> Result<TableExpr> {
+    match plan {
+        NativeQuery::Over(plan) => plan
+            .and_then(|plan| tables[&plan.alias].over_relation(plan.expressions, plan.spec, true)),
+        NativeQuery::Order(plan) => plan.and_then(|plan| {
+            tables[&plan.alias].order_relation(plan.by, plan.fetch, plan.spec, true)
+        }),
+        NativeQuery::Distinct(plan) => {
+            plan.and_then(|plan| tables[&plan.alias].distinct_sql_relation(plan.columns, plan.spec))
+        }
+        NativeQuery::AsofJoin(plan) => plan.map(|plan| {
+            tables[&plan.left_alias].asof_join_relation(&tables[&plan.right_alias], plan.spec, true)
+        }),
+        NativeQuery::InnerJoin(plan) => plan.and_then(|plan| {
+            tables[&plan.left_alias].interval_join_relation(
                 &tables[&plan.right_alias],
                 plan.spec,
                 plan.output_ordering,
                 true,
             )
-            .map(Some);
+        }),
+        NativeQuery::EventWindow(plan) => {
+            plan.and_then(|plan| tables[&plan.alias].window_relation(plan.spec, true))
+        }
     }
-    Ok(None)
 }
 
 /// Declares one read-only SELECT/CTE with explicit, uniquely normalized aliases.
@@ -80,23 +163,11 @@ pub fn sql(query: &str, tables: BTreeMap<String, TableExpr>) -> Result<TableExpr
             ));
         }
     }
-    if let Some(plan) = over_query(query, &tables.keys().cloned().collect::<Vec<_>>())? {
-        return tables[&plan.alias].over_relation(plan.expressions, plan.spec, true);
+    // Ports and aliases are valid above. The probe also validates ordinary SQL.
+    let names = tables.keys().cloned().collect::<Vec<_>>();
+    if let Some(plan) = native_query(query, &names) {
+        return native_relation(plan, &tables);
     }
-    if let Some(plan) = order_query(query, &tables.keys().cloned().collect::<Vec<_>>())? {
-        return tables[&plan.alias].order_relation(plan.by, plan.fetch, plan.spec, true);
-    }
-    if let Some(plan) = distinct_query(query, &tables.keys().cloned().collect::<Vec<_>>())? {
-        return tables[&plan.alias].distinct_sql_relation(plan.columns, plan.spec);
-    }
-    if let Some(relation) = joined_relation(query, &tables)? {
-        return Ok(relation);
-    }
-    if let Some(plan) = event_window_query(query, &tables.keys().cloned().collect::<Vec<_>>())? {
-        return tables[&plan.alias].window_relation(plan.spec, true);
-    }
-    SqlOperator::new("sql", query, tables.keys().cloned().collect(), vec![])
-        .map_err(|error| invalid("sql.query", "invalid_literal", error))?;
     let id = digest(&json!([
         "sql",
         query,

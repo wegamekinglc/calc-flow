@@ -12,13 +12,21 @@ import calc_flow.stream as stream_module
 
 
 def test_native_coroutines_skip_general_awaitable_inspection(monkeypatch) -> None:
+    from calc_flow._stream_inputs import _IterableSource
+
+    callbacks = {
+        _IterableSource.next.__code__,
+        stream_module._QueueSink.write.__code__,
+        cf.SourceBinding._native_next.__code__,
+        cf.SinkBinding._native_write.__code__,
+    }
     inspected: list[str] = []
     original_awaitable = inspect.isawaitable
     original_coroutine = inspect.iscoroutine
 
     def observe(original, value):
         code = getattr(value, "cr_code", None)
-        if code is not None and code.co_name in ("_native_next", "_native_write"):
+        if code in callbacks:
             inspected.append(code.co_name)
         return original(value)
 
@@ -28,6 +36,19 @@ def test_native_coroutines_skip_general_awaitable_inspection(monkeypatch) -> Non
     monkeypatch.setattr(
         inspect, "iscoroutine", lambda v: observe(original_coroutine, v)
     )
+
+    # The probes must also recognize the direct path used without a task factory.
+    for callback in (
+        _IterableSource.next(None),
+        stream_module._QueueSink.write(None, None),
+    ):
+        try:
+            assert inspect.isawaitable(callback)
+            assert inspect.iscoroutine(callback)
+        finally:
+            callback.close()
+    assert inspected == ["next", "next", "write", "write"]
+    inspected.clear()
 
     async def run():
         table = pa.table({"value": [1, 2]})
@@ -262,6 +283,24 @@ def test_direct_binding_dispatch_handles_suspension_errors_and_source_ids() -> N
         )
         assert ok_outcome.state == "completed"
         assert [t["output"].to_pylist() for t in sink.tables] == [[6]]
+
+        foreign_sink = _DirectSink()
+        foreign = cf.Data(
+            cf.Batch.from_pyarrow(table),
+            cf.Cursor(b"\x01", {"rows": 1}, source_id="foreign"),
+        )
+        rejected = await _run_direct_job(
+            table.schema,
+            "direct-foreign-cursor",
+            _DirectSource([foreign, None], table.schema),
+            foreign_sink,
+        )
+        assert rejected.state == "failed"
+        assert any(
+            error.component_kind == "source" and error.component_id == "input"
+            for error in rejected.errors
+        )
+        assert foreign_sink.tables == []
 
         bad_outcome = await _run_direct_job(
             table.schema,

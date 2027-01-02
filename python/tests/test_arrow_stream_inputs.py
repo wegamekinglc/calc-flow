@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import calc_flow as cf
+import calc_flow.stream as stream_module
 from calc_flow._stream_inputs import _IterableSource
 
 
@@ -306,44 +307,94 @@ def test_materialized_named_results_preserve_names_and_per_output_order() -> Non
     asyncio.run(run())
 
 
-def test_native_result_wait_preserves_delivery_when_job_finishes_first() -> None:
+class _DelayedResultQueue:
+    def __init__(self, data: pa.Table) -> None:
+        self.data = data
+        self.reading = asyncio.Event()
+        self.deliver = asyncio.Event()
+        self.read_calls = 0
+        self.close_calls = 0
+
+    async def wait_for_delivery(self) -> None:
+        self.read_calls += 1
+        self.reading.set()
+        await self.deliver.wait()
+
+    async def close_async(self) -> None:
+        self.close_calls += 1
+
+
+class _TableQueue(_DelayedResultQueue):
+    def try_next_table(self) -> None:
+        return None
+
+    async def next_table_async(self) -> tuple[str, pa.Table]:
+        await self.wait_for_delivery()
+        return "result", self.data
+
+
+class _BatchQueue(_DelayedResultQueue):
+    def try_next(self) -> None:
+        return None
+
+    async def next_async(self) -> tuple[str, cf.Batch]:
+        await self.wait_for_delivery()
+        return "result", cf.Batch.from_pyarrow(self.data)
+
+
+@pytest.mark.parametrize(
+    "queue_type", [_TableQueue, _BatchQueue], ids=["table", "batch"]
+)
+@pytest.mark.parametrize("named", [False, True], ids=["expression", "program"])
+def test_native_result_wait_preserves_delivery_when_job_finishes_first(
+    monkeypatch,
+    queue_type: type[_DelayedResultQueue],
+    named: bool,
+) -> None:
     async def run() -> None:
         data = pa.table({"value": [1, 2]})
-        results = cf.table_input("events", schema=data.schema).stream(data)
-        loop = asyncio.get_running_loop()
-        pending = loop.create_future()
-        closed = loop.create_future()
-        closed.set_result(None)
+        source = cf.table_input("events", schema=data.schema)
+        if named:
+            program = cf.Program("tail", mode="stream", outputs={"result": source})
+            results = program.stream({"events": data})
+        else:
+            results = source.stream(data)
+        queue = queue_type(data)
 
-        class Queue:
-            calls = 0
+        async def finish_job() -> None:
+            await queue.reading.wait()
 
-            def try_next(self):
-                return None
+        async def start() -> None:
+            results._job = object()
+            results._native_queue = queue
+            results._waiter = asyncio.create_task(finish_job())
 
-            def next_async(self):
-                self.calls += 1
-                return pending if self.calls == 1 else closed
+        monkeypatch.setattr(stream_module, "_ArrowResultQueue", _TableQueue)
+        monkeypatch.setattr(results, "_start", start)
+        async with results:
+            iterator = results.__aiter__()
+            pending = asyncio.create_task(iterator.__anext__())
+            await results._waiter
+            assert not pending.done()
+            assert queue.close_calls == 0
+            queue.deliver.set()
+            output = await pending
+            if named:
+                assert isinstance(output, cf.StreamOutput)
+                assert output.name == "result"
+                output = output.table
+            assert output.equals(data)
+            for _ in range(2):
+                with pytest.raises(StopAsyncIteration):
+                    await iterator.__anext__()
+                assert queue.close_calls == 1
+        with pytest.raises(StopAsyncIteration):
+            await iterator.__anext__()
+        assert queue.read_calls == 1
+        assert queue.close_calls == 1
+        assert pending.done() and not pending.cancelled()
 
-            async def close_async(self):
-                pass
-
-        queue = Queue()
-        results._native_queue = queue
-        results._waiter = asyncio.create_task(asyncio.sleep(0))
-
-        def deliver() -> None:
-            if not pending.cancelled():
-                pending.set_result(("result", cf.Batch.from_pyarrow(data)))
-
-        loop.call_later(0.01, deliver)
-        output = await results._next_native_output()
-        assert output.name == "result"
-        assert output.table.equals(data)
-        assert queue.calls == 1
-        assert not pending.cancelled()
-
-    asyncio.run(run())
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
 def test_materialized_stream_obeys_visible_byte_budget() -> None:

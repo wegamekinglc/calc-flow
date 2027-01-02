@@ -1,6 +1,6 @@
 //! Explicit analytic dialect lowered to the same data-only native declaration.
 use super::order::{
-    expression, integer, key_column, normalized, query, sequence_columns, signed, sort_key, string,
+    expression, integer, key_column, normalized, sequence_columns, signed, sort_key, string,
     validate_shape,
 };
 use crate::{
@@ -56,12 +56,10 @@ impl Visitor for Find {
 /// Rejects functions, clauses, frames, literals and mixed orders outside the subset.
 #[doc(hidden)]
 pub fn over_query(text: &str, aliases: &[String]) -> Result<Option<OverQuery>> {
-    let parsed = crate::expression::parse_select_query(text)
-        .map_err(|e| invalid("sql.query", "invalid_literal", e))?;
-    let statement = parsed.statement();
-    let Some(q) = query(&statement) else {
-        return Ok(None);
-    };
+    super::probe(text, aliases, recognize)
+}
+
+pub(super) fn recognize(q: &Query, aliases: &[String]) -> Result<Option<OverQuery>> {
     if !matches!(q.visit(&mut Find), ControlFlow::Break(())) {
         return Ok(None);
     }

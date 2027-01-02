@@ -252,6 +252,11 @@ def record_comparable_identity(
         },
     }
     workload = dict(workload_identity)
+    if workload.get("scope") in (
+        "program-execute-to-arrow",
+        "compiled-batch-execute-to-arrow",
+    ):
+        workload.setdefault("backend", benchmark.extra_info["backend"])
     if workload.get("scope") == "program-stream-lifecycle-to-arrow":
         workload.update(_stream_operator_rows(workload, benchmark.extra_info))
     benchmark.extra_info = {

@@ -24,6 +24,38 @@ _SMOKE_DEPENDENCIES = (
 
 
 class PytestHarnessTests(unittest.IsolatedAsyncioTestCase):
+    def test_execution_identity_binds_backend_without_masking_conflicts(self):
+        from scripts.benchmark_suite.identity import validate_identity
+        from scripts.benchmark_suite.pytest_driver import load_shared_module
+
+        with patch.dict(sys.modules, _dependencies()):
+            support = load_shared_module("support")
+
+        for scope, backend in (
+            ("program-execute-to-arrow", "calc-flow-program-sql"),
+            ("compiled-batch-execute-to-arrow", "calc-flow-batch-native"),
+        ):
+            with (
+                self.subTest(scope=scope),
+                patch.object(support, "version", return_value="1.0"),
+            ):
+                fixture = SimpleNamespace(
+                    extra_info={"scope": scope, "backend": backend}
+                )
+                workload = {"scope": scope}
+                support.record_comparable_identity(
+                    fixture, workload_identity=workload, dependency_packages=("pytest",)
+                )
+                validate_identity(fixture.extra_info)
+                self.assertNotIn("backend", workload)
+                with self.assertRaisesRegex(ValueError, "backend disagrees"):
+                    support.record_comparable_identity(
+                        fixture,
+                        workload_identity={**workload, "backend": "conflict"},
+                        dependency_packages=("pytest",),
+                    )
+                    validate_identity(fixture.extra_info)
+
     def test_stream_operator_identity_binds_verified_row_counts(self):
         from scripts.benchmark_suite.identity import validate_identity
         from scripts.benchmark_suite.pytest_driver import load_shared_module

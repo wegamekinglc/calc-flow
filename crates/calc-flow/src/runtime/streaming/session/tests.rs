@@ -2250,7 +2250,7 @@ fn dual_sma_plan() -> StreamExecutionPlan {
 }
 
 #[test]
-fn p9_s33_durable_session_uses_native_paged_rolling_and_parallel_restore() {
+fn durable_session_restores_dual_rolling_means_after_partial_update() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("managed");
     let mut config = session_config();
@@ -2282,14 +2282,14 @@ fn p9_s33_durable_session_uses_native_paged_rolling_and_parallel_restore() {
     assert_eq!(manifest1.operators.len(), 2);
     assert!(manifest1.operators.contains_key("rolling"));
     assert!(manifest1.operators.contains_key("project"));
-    // Epoch 2 touches only entity "a"; clean pages carry forward.
+    // Epoch 2 touches only entity "a".
     session
         .push(&input, input_batch(&[(11, "a", 3, 5.0)]), Some(micros(11)))
         .unwrap();
     assert_eq!(session.checkpoint().unwrap(), Epoch::new(2).unwrap());
     drop(session);
 
-    // Restore from native paged session checkpoint and verify exact continuation.
+    // Verify exact continuation for both updated and unchanged entities.
     let mut restored = StreamSession::restore(
         dual_sma_plan(),
         &config,

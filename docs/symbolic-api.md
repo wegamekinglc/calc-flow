@@ -74,8 +74,8 @@ paths such as `inputs.quotes: duplicate_name`. An input referenced by an
 output but missing from `inputs` is reported during analysis as an issue
 rooted at `inputs.<name>`.
 
-`Program.analyze(runtime=None, /, *, mode=None)` and
-`Program.explain(runtime=None, /, *, mode=None)` select a default `Runtime`
+`Program.analyze(runtime=None, /, *, mode=None, options=None)` and
+`Program.explain(runtime=None, /, *, mode=None, options=None)` select a default `Runtime`
 when omitted. Analysis defaults to the Program's mode. An explicit mode
 selects diagnostic analysis for that lifecycle. Pass the registered runtime
 for providers.
@@ -105,8 +105,12 @@ the analysis proves:
   reported as unbounded state.
 
 `analyze` returns an immutable `AnalysisResult` carrying `mode`,
-`program_fingerprint`, `capability_session_id`, `capability_revision`, and an
-`issues` tuple; each finding is an immutable `AnalysisIssue` with a stable
+`program_fingerprint`, `capability_session_id`, `capability_revision`, an
+`issues` tuple, and an optional `query` report. The report describes node and
+edge paths, schemas, history and lifecycle support. Pass `AnalysisOptions`
+to `analyze` or `explain` to request a
+[portability comparison](table-engine/query-history-portability.md).
+Each finding is an immutable `AnalysisIssue` with a stable
 `path`, `code`, and `message`. Paths start at a named program output or input —
 for example `outputs.signals.score`, `outputs.scores.matmul.right.shape[0]`,
 `inputs.quotes.sequence_by[0]`, and `static_inputs.weights`. Analysis is

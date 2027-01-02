@@ -292,7 +292,7 @@ fn history_extrema_key(
         .iter()
         .map(|column| {
             check()?;
-            KeyValue::from_required_scalar(&values[column.index], node)
+            KeyValue::from_required_scalar(&values[column.index], node, "rolling")
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(ExtremaKey {

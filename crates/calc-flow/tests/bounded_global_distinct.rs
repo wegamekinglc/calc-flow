@@ -629,3 +629,70 @@ async fn test_distinct_v2_finite_owned_history_and_policy() {
         assert_eq!(actual, expected);
     }
 }
+
+fn history_order_operator() -> Result<calc_flow::BoundedOrderOperator> {
+    use calc_flow::{NullPlacement, SortDirection, SortKey, SortSpec};
+    calc_flow::BoundedOrderOperator::new(
+        "order",
+        Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+        vec![SortKey::new(
+            "x",
+            SortDirection::Ascending,
+            NullPlacement::Last,
+        )?],
+        Some(1),
+        SortSpec::bounded_source(StateBudget::new(2, 8 << 20)?)?,
+    )
+}
+
+#[tokio::test]
+async fn test_corrupt_history_ipc_keeps_order_and_distinct_state() -> Result<()> {
+    use calc_flow::{
+        CalcFlowError, CancellationToken, EdgeCollector, Epoch, JsonMap, StateSegment,
+        StreamJobContext, StreamOperator, StreamOperatorContext,
+    };
+    let mut order = history_order_operator()?;
+    let mut distinct = unique_operator(2);
+    let job = StreamJobContext::new(1, "history", JsonMap::new(), None, CancellationToken::new());
+    let ops: [(&str, &mut dyn StreamOperator); 2] = [
+        ("distinct_v2", &mut distinct),
+        ("bounded_order_v1", &mut order),
+    ];
+    for (prefix, op) in ops {
+        let context = StreamOperatorContext::new(&job, prefix, None);
+        let mut output = EdgeCollector::new(op.output_ports().to_vec());
+        op.process_data("input", x_data(vec![Some(7)]), &context, &mut output)
+            .await?;
+        let before = op.checkpoint(Epoch::INITIAL)?;
+        let mut bad = before.clone();
+        let mut bytes = bad.segments["data"].bytes().to_vec();
+        bytes.pop();
+        // Keep both outer digests valid so restore reaches the IPC preflight.
+        let data = StateSegment::new(bytes);
+        let mut control: serde_json::Value =
+            serde_json::from_slice(bad.segments["control"].bytes()).unwrap();
+        control["data_sha256"] = serde_json::json!(data.sha256());
+        let control = StateSegment::new(serde_json::to_vec(&control).unwrap());
+        bad.inline_metadata
+            .insert("control_sha256".into(), serde_json::json!(control.sha256()));
+        bad.segments.insert("data".into(), data);
+        bad.segments.insert("control".into(), control);
+        let error = op.restore(&bad).unwrap_err();
+        assert!(
+            matches!(error, CalcFlowError::CheckpointMismatch { message }
+            if message == format!("{prefix}: invalid IPC trailer"))
+        );
+        assert_eq!(op.checkpoint(Epoch::INITIAL)?, before);
+        op.on_end(&context, &mut output).await?;
+        let events = output.drain("output");
+        assert_eq!(events.len(), 1);
+        let payload = events[0].as_data().unwrap().table_payload().unwrap();
+        let values = payload.batches()[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[7]);
+    }
+    Ok(())
+}

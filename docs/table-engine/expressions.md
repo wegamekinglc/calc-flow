@@ -466,14 +466,17 @@ composition, `where`, `coalesce`, `log`/`exp`/`sqrt`/`abs`/`clip`/`cast`,
 `sign`/`isnan`/`maximum`/`minimum`/`pow`, inverse trigonometric functions,
 `norminv`, `ceil`/`floor`/`round`, and the
 `table.project`/`table.filter`/`with_columns` table operations — fuse into
-one `expression` node per program output; a `where`/filter predicate becomes
-the node's `WHERE` clause. Structurally identical non-trivial subexpressions
-referenced at least twice are computed exactly once: they materialize as
-`__cf_cse_N` columns in deterministic tier nodes (`<output>__cf_cse_<k>`)
-ahead of the fused node, so a 20-output `FeatureSet` with no shared
-subexpressions compiles to a single fused node. Node IDs and the plan
-fingerprint are deterministic, and the lowered project carries strict JSON
-only.
+one `expression` node per program output when no intermediate stages are
+needed. `row.where(condition, yes, no)` lowers to `CASE WHEN` and chooses a
+value for each row. `filter(predicate)` lowers to `WHERE` and keeps only
+matching rows.
+
+The optimizer can compute repeated non-trivial subexpressions once in
+`__cf_cse_N` columns ahead of the fused node. It keeps the conditional tree
+inside `row.norminv` intact so tail calculations stay in their branches.
+Tier node IDs normally follow `<output>__cf_cse_<k>` and adjust deterministically
+to avoid collisions with output names. The plan fingerprint remains
+deterministic and the lowered project contains only strict JSON.
 
 `log`, `exp`, and `sqrt` compute floating inputs as `float64`; `clip`
 preserves its floating input type. Lowering inserts explicit conversions for

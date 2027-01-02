@@ -7,6 +7,7 @@
 //! canonical order. The same calculation kernel serves the batch and stream
 //! lifecycles; open groups are checkpointed at the aligned epoch cut.
 
+use super::time_key::KeyValue;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -2314,12 +2315,16 @@ fn buffered_row_from_values(
     let entity = compiled
         .entity_columns
         .iter()
-        .map(|column| KeyValue::from_nullable_scalar(&values[column.index], "cross_section"))
+        .map(|column| {
+            KeyValue::from_nullable_scalar(&values[column.index], "cross_section", "cross-section")
+        })
         .collect::<Result<Vec<_>>>()?;
     let sequence = compiled
         .sequence_columns
         .iter()
-        .map(|column| KeyValue::from_required_scalar(&values[column.index], "cross_section"))
+        .map(|column| {
+            KeyValue::from_required_scalar(&values[column.index], "cross_section", "cross-section")
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(BufferedRow::new(entity, sequence, event_time, values))
 }
@@ -2471,12 +2476,16 @@ fn read_row(
     let entity = compiled
         .entity_columns
         .iter()
-        .map(|column| KeyValue::from_nullable_scalar(&values[column.index], node_id))
+        .map(|column| {
+            KeyValue::from_nullable_scalar(&values[column.index], node_id, "cross-section")
+        })
         .collect::<Result<Vec<_>>>()?;
     let sequence = compiled
         .sequence_columns
         .iter()
-        .map(|column| KeyValue::from_required_scalar(&values[column.index], node_id))
+        .map(|column| {
+            KeyValue::from_required_scalar(&values[column.index], node_id, "cross-section")
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(BufferedRow::new(entity, sequence, event_time, values))
 }
@@ -2647,7 +2656,9 @@ impl CompiledCrossSectionSpec {
         let partition = self
             .partition_columns
             .iter()
-            .map(|column| KeyValue::from_nullable_scalar(&row.values[column.index], node_id))
+            .map(|column| {
+                KeyValue::from_nullable_scalar(&row.values[column.index], node_id, "cross-section")
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(GroupKey { base, partition })
     }
@@ -2664,7 +2675,9 @@ impl CompiledCrossSectionSpec {
         let partition = self
             .partition_columns
             .iter()
-            .map(|column| KeyValue::from_nullable_scalar(&row.values[column.index], node_id))
+            .map(|column| {
+                KeyValue::from_nullable_scalar(&row.values[column.index], node_id, "cross-section")
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(GroupKey { base, partition })
     }
@@ -2753,107 +2766,6 @@ fn bucket_width(width_micros: u64, node_id: &str) -> Result<i64> {
         ));
     }
     Ok(width)
-}
-
-/// One entity, partition, or sequence key component in the Arrow total
-/// order (null before non-null); floats compare with the IEEE total order
-/// (SCE-00 D4).
-#[derive(Clone, Debug)]
-enum KeyValue {
-    Boolean(bool),
-    Signed(i64),
-    Unsigned(u64),
-    Float32(f32),
-    Float64(f64),
-    String(String),
-    Date32(i32),
-    Date64(i64),
-    Timestamp(i64),
-}
-
-impl KeyValue {
-    fn from_nullable_scalar(scalar: &ScalarValue, node_id: &str) -> Result<Option<Self>> {
-        if scalar.is_null() {
-            return Ok(None);
-        }
-        Self::from_required_scalar(scalar, node_id).map(Some)
-    }
-
-    fn from_required_scalar(scalar: &ScalarValue, node_id: &str) -> Result<Self> {
-        let value = match scalar {
-            ScalarValue::Boolean(value) => value.map(Self::Boolean),
-            ScalarValue::Int8(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int16(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int32(value) => value.map(|value| Self::Signed(i64::from(value))),
-            ScalarValue::Int64(value) => value.map(Self::Signed),
-            ScalarValue::UInt8(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt16(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt32(value) => value.map(|value| Self::Unsigned(u64::from(value))),
-            ScalarValue::UInt64(value) => value.map(Self::Unsigned),
-            ScalarValue::Float32(value) => value.map(Self::Float32),
-            ScalarValue::Float64(value) => value.map(Self::Float64),
-            ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) => {
-                value.clone().map(Self::String)
-            }
-            ScalarValue::Date32(value) => value.map(Self::Date32),
-            ScalarValue::Date64(value) => value.map(Self::Date64),
-            ScalarValue::TimestampMicrosecond(value, _) => value.map(Self::Timestamp),
-            other => {
-                return Err(operator_error(
-                    node_id,
-                    &format!(
-                        "cross-section key column has unsupported value type {}",
-                        other.data_type()
-                    ),
-                ));
-            }
-        };
-        value.ok_or_else(|| operator_error(node_id, "cross-section sequence key value is null"))
-    }
-}
-
-impl PartialEq for KeyValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for KeyValue {}
-
-impl PartialOrd for KeyValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for KeyValue {
-    fn cmp(&self, other: &Self) -> Ordering {
-        fn rank(value: &KeyValue) -> u8 {
-            match value {
-                KeyValue::Boolean(_) => 0,
-                KeyValue::Signed(_) => 1,
-                KeyValue::Unsigned(_) => 2,
-                KeyValue::Float32(_) => 3,
-                KeyValue::Float64(_) => 4,
-                KeyValue::String(_) => 5,
-                KeyValue::Date32(_) => 6,
-                KeyValue::Date64(_) => 7,
-                KeyValue::Timestamp(_) => 8,
-            }
-        }
-        match (self, other) {
-            (Self::Boolean(left), Self::Boolean(right)) => left.cmp(right),
-            (Self::Unsigned(left), Self::Unsigned(right)) => left.cmp(right),
-            (Self::Float32(left), Self::Float32(right)) => left.total_cmp(right),
-            (Self::Float64(left), Self::Float64(right)) => left.total_cmp(right),
-            (Self::String(left), Self::String(right)) => left.cmp(right),
-            (Self::Date32(left), Self::Date32(right)) => i64::from(*left).cmp(&i64::from(*right)),
-            (Self::Signed(left), Self::Signed(right))
-            | (Self::Date64(left), Self::Date64(right))
-            | (Self::Timestamp(left), Self::Timestamp(right)) => left.cmp(right),
-            _ => rank(self).cmp(&rank(other)),
-        }
-    }
 }
 
 /// Canonical row identity `(event_time, entity_key..., sequence_key...)`
@@ -3273,8 +3185,12 @@ impl PreparedCrossSectionColumn {
                 .zip(&samples)
                 .map(|(value, sample)| {
                     matches!(sample, Sample::Valid(_)).then(|| {
-                        KeyValue::from_required_scalar(value, "cross_section order statistic")
-                            .expect("validated numeric order key")
+                        KeyValue::from_required_scalar(
+                            value,
+                            "cross_section order statistic",
+                            "cross-section",
+                        )
+                        .expect("validated numeric order key")
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5480,14 +5396,20 @@ mod tests {
     }
 
     fn assert_key(scalar: &ScalarValue, expected: &KeyValue) {
-        let actual = KeyValue::from_required_scalar(scalar, "cross_section").unwrap();
+        let actual =
+            KeyValue::from_required_scalar(scalar, "cross_section", "cross-section").unwrap();
         assert_eq!(&actual, expected);
     }
 
     #[test]
     fn key_values_cover_every_scalar_and_total_order_variant() {
         assert_eq!(
-            KeyValue::from_nullable_scalar(&ScalarValue::Utf8(None), "cross_section").unwrap(),
+            KeyValue::from_nullable_scalar(
+                &ScalarValue::Utf8(None),
+                "cross_section",
+                "cross-section"
+            )
+            .unwrap(),
             None
         );
         assert_key(&ScalarValue::Boolean(Some(true)), &KeyValue::Boolean(true));
@@ -5516,11 +5438,20 @@ mod tests {
             &KeyValue::Timestamp(11),
         );
         assert!(
-            KeyValue::from_required_scalar(&ScalarValue::Binary(Some(vec![1])), "cross_section")
-                .is_err()
+            KeyValue::from_required_scalar(
+                &ScalarValue::Binary(Some(vec![1])),
+                "cross_section",
+                "cross-section"
+            )
+            .is_err()
         );
         assert!(
-            KeyValue::from_required_scalar(&ScalarValue::UInt64(None), "cross_section").is_err()
+            KeyValue::from_required_scalar(
+                &ScalarValue::UInt64(None),
+                "cross_section",
+                "cross-section"
+            )
+            .is_err()
         );
 
         let pairs = [

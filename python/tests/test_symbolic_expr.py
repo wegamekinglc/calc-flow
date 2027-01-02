@@ -477,6 +477,19 @@ def test_digest_is_lowercase_sha256_hex() -> None:
     int(digest, 16)
 
 
+@pytest.mark.parametrize("operation", [cs.rank, cs.percentile])
+def test_ranking_reports_first_invalid_ordering_option(operation) -> None:
+    quotes = _quotes()
+    group = exact_time(quotes["ts"])
+    path = rf"^calc_flow\.symbolic\.cs\.{operation.__name__}\."
+    with pytest.raises(TypeError, match=path + "direction must be a string"):
+        operation(quotes["x"], group=group, direction=False, tie_method="dense")
+    with pytest.raises(ValueError, match=path + "tie_method: invalid_literal"):
+        operation(quotes["x"], group=group, tie_method="dense", null_placement="skip")
+    with pytest.raises(ValueError, match=path + "null_placement: invalid_literal"):
+        operation(quotes["x"], group=group, null_placement="skip", min_samples=0)
+
+
 def test_row_and_cs_defaults_materialize_identically() -> None:
     x = _quotes()["x"]
     group = exact_time(_quotes()["ts"])

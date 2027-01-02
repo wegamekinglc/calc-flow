@@ -14,19 +14,17 @@ use async_trait::async_trait;
 use calc_flow::{OpenedFiniteSource, ProjectSourceBinding, Result};
 use csv_core::{ReadRecordResult, Reader};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use tokio::sync::mpsc::Sender;
 
 use crate::arrow_schema::schema_from_spec;
 use crate::batch_file::{
-    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, FileFormat, FileStamp, MAX_BYTE_LIMIT, MAX_ROW_LIMIT,
-    binding_path, bounded_option, check_options, failure, invalid, open_unchanged,
-    snapshot_identity, snapshot_paths,
+    BatchSender, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, FileFormat, FileStamp, MAX_BYTE_LIMIT,
+    MAX_ROW_LIMIT, binding_path, bounded_option, check_options, failure, invalid, open_unchanged,
+    read_ordered, snapshot_identity, snapshot_paths,
 };
 use crate::options::bool_option;
 
@@ -34,8 +32,6 @@ const BUFFER_BYTES: usize = 65_536;
 const CSV_CHANNEL_CAPACITY: usize = 8;
 const MAX_CSV_WORKERS: usize = 8;
 const CSV_OFFSET_BUDGET_PER_FIELD: usize = 16;
-
-type BatchSender = Sender<datafusion::common::Result<RecordBatch>>;
 
 #[derive(Debug)]
 struct SourceOptions {
@@ -211,58 +207,22 @@ impl PartitionStream for CsvPartition {
 
 impl CsvPartition {
     fn read_all(&self, sender: &BatchSender, workers: usize) -> datafusion::common::Result<()> {
-        if workers <= 1 || self.files.len() < 2 {
-            for (path, stamp) in &*self.files {
-                if sender.is_closed() {
-                    break;
-                }
-                self.read_file(path, stamp, sender).map_err(|error| {
-                    DataFusionError::External(Box::new(error)).context(path.display().to_string())
-                })?;
-            }
-            return Ok(());
-        }
-        self.read_files_parallel_ordered(sender, workers)
-    }
-
-    fn read_files_parallel_ordered(
-        &self,
-        sender: &BatchSender,
-        workers: usize,
-    ) -> datafusion::common::Result<()> {
-        for wave in self.files.chunks(workers) {
-            if sender.is_closed() {
-                break;
-            }
-            self.read_file_wave(wave, sender)?;
-        }
-        Ok(())
-    }
-
-    fn read_file_wave(
-        &self,
-        wave: &[(PathBuf, FileStamp)],
-        sender: &BatchSender,
-    ) -> datafusion::common::Result<()> {
-        std::thread::scope(|scope| {
-            let mut receivers = Vec::with_capacity(wave.len());
-            let mut handles = Vec::with_capacity(wave.len());
-            for (path, stamp) in wave {
-                let (tx, rx) =
-                    std::sync::mpsc::sync_channel::<Result<RecordBatch>>(CSV_CHANNEL_CAPACITY);
-                receivers.push((path, rx));
-                handles.push(scope.spawn(move || self.read_file_into(path, stamp, &tx)));
-            }
-            let forward = forward_csv_receivers(receivers, sender);
-            join_csv_workers(wave, handles, forward)
-        })
+        read_ordered(
+            &self.files,
+            sender,
+            workers,
+            CSV_CHANNEL_CAPACITY,
+            "CSV",
+            |path, stamp, tx| self.read_file(path, stamp, tx),
+            |path, stamp, tx| self.read_file_into(path, stamp, tx),
+        )
     }
 
     fn read_file_into(
         &self,
         path: &Path,
         stamp: &FileStamp,
-        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+        tx: &std::sync::mpsc::SyncSender<RecordBatch>,
     ) -> Result<()> {
         let file = open_unchanged(path, stamp).map_err(|error| failure("read", error))?;
         let mut input = BufReader::with_capacity(BUFFER_BYTES, file);
@@ -276,7 +236,7 @@ impl CsvPartition {
     fn stream_csv_into(
         &self,
         input: &mut impl BufRead,
-        tx: &std::sync::mpsc::SyncSender<Result<RecordBatch>>,
+        tx: &std::sync::mpsc::SyncSender<RecordBatch>,
     ) -> Result<bool> {
         let mut decoder = self.decoder();
         let mut frames = CsvFrames::new(self.options.batch_rows, self.options.batch_bytes);
@@ -284,7 +244,7 @@ impl CsvPartition {
             let eof = frames.read_unbounded_cancel(input, || false)?;
             if let Some(batch) = decode(&mut decoder, &frames.batch, eof)? {
                 let batch = adapt_batch(batch, &self.schema, self.options.batch_bytes)?;
-                if tx.send(Ok(batch)).is_err() {
+                if tx.send(batch).is_err() {
                     return Ok(false);
                 }
             }
@@ -604,47 +564,6 @@ fn scan_unquoted_lines(buf: &[u8], max_rows: usize) -> (usize, usize, bool) {
         pos += 1;
     }
     (last_nl, rows, false)
-}
-
-fn forward_csv_receivers(
-    receivers: Vec<(&PathBuf, std::sync::mpsc::Receiver<Result<RecordBatch>>)>,
-    sender: &BatchSender,
-) -> datafusion::common::Result<()> {
-    for (path, rx) in receivers {
-        for item in rx {
-            let batch = item.map_err(|error| {
-                DataFusionError::External(Box::new(error)).context(path.display().to_string())
-            })?;
-            if sender.blocking_send(Ok(batch)).is_err() {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn join_csv_workers(
-    wave: &[(PathBuf, FileStamp)],
-    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>,
-    forward: datafusion::common::Result<()>,
-) -> datafusion::common::Result<()> {
-    let mut first_err = forward.err();
-    for ((path, _), handle) in wave.iter().zip(handles) {
-        let worker_res = handle
-            .join()
-            .map_err(|_| DataFusionError::Execution("CSV prefetch worker panicked".into()))?;
-        if first_err.is_none()
-            && let Err(error) = worker_res
-        {
-            first_err = Some(
-                DataFusionError::External(Box::new(error)).context(path.display().to_string()),
-            );
-        }
-    }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]

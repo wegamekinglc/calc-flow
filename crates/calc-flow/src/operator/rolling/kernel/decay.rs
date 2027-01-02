@@ -1029,7 +1029,7 @@ fn history_entity_key(
             if let Some(recorder) = observer {
                 recorder.add(RollingWork::ScalarValueConversions, 1);
             }
-            KeyValue::from_nullable_scalar(&value, node)
+            KeyValue::from_nullable_scalar(&value, node, "rolling")
         })
         .collect()
 }

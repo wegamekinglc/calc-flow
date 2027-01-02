@@ -1080,41 +1080,8 @@ class CsNamespace:
         null_placement: Literal["exclude", "first", "last"] = "exclude",
         min_samples: int = 1,
     ) -> ColumnExpr:
-        function = "cs.rank"
-        validated = self._group(group, function)
-        return ColumnExpr(
-            build(
-                "rank",
-                (
-                    _column(value, function, "value")._node,
-                    *self._group_args(validated),
-                ),
-                {
-                    "grouping": self._grouping(validated),
-                    "direction": _enum_value(
-                        direction,
-                        "direction",
-                        ("ascending", "descending"),
-                        function,
-                        "direction",
-                    ),
-                    "tie_method": _enum_value(
-                        tie_method,
-                        "rank_tie_method",
-                        ("average", "min", "max"),
-                        function,
-                        "tie_method",
-                    ),
-                    "null_placement": _enum_value(
-                        null_placement,
-                        "null_placement",
-                        ("exclude", "first", "last"),
-                        function,
-                        "null_placement",
-                    ),
-                    "min_samples": CInt(_min_samples(min_samples, function)),
-                },
-            )
+        return self._rank(
+            "rank", value, group, (direction, tie_method, null_placement), min_samples
         )
 
     def percentile(
@@ -1128,11 +1095,28 @@ class CsNamespace:
         null_placement: Literal["exclude", "first", "last"] = "exclude",
         min_samples: int = 1,
     ) -> ColumnExpr:
-        function = "cs.percentile"
+        return self._rank(
+            "percentile",
+            value,
+            group,
+            (direction, tie_method, null_placement),
+            min_samples,
+        )
+
+    def _rank(
+        self,
+        operation: Literal["rank", "percentile"],
+        value: ColumnExpr,
+        group: CrossSectionGroup,
+        ordering: tuple[str, str, str],
+        min_samples: int,
+    ) -> ColumnExpr:
+        direction, tie_method, null_placement = ordering
+        function = f"cs.{operation}"
         validated = self._group(group, function)
         return ColumnExpr(
             build(
-                "percentile",
+                operation,
                 (
                     _column(value, function, "value")._node,
                     *self._group_args(validated),

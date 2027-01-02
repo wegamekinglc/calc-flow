@@ -1,11 +1,8 @@
 //! The deliberately narrow bounded-ASOF SQL declaration dialect.
 use crate::{Result, StreamAsofJoinSpec, dataframe::invalid};
-use datafusion::sql::{
-    parser::Statement as DFStatement,
-    sqlparser::ast::{
-        Expr, FunctionArg, FunctionArgExpr, ObjectName, Query, Select, SelectItem, SetExpr,
-        Statement, TableFactor, Value, Visit, Visitor,
-    },
+use datafusion::sql::sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, ObjectName, Query, Select, SelectItem, SetExpr,
+    TableFactor, Value, Visit, Visitor,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
@@ -52,14 +49,10 @@ fn error(message: impl std::fmt::Display) -> crate::CalcFlowError {
 }
 #[doc(hidden)]
 pub fn asof_join_query(text: &str, aliases: &[String]) -> Result<Option<AsofJoinQuery>> {
-    let parsed = crate::expression::parse_select_query(text)
-        .map_err(|e| invalid("sql.query", "invalid_literal", e))?;
-    let DFStatement::Statement(statement) = parsed.statement() else {
-        return Ok(None);
-    };
-    let Statement::Query(query) = statement.as_ref() else {
-        return Ok(None);
-    };
+    super::probe(text, aliases, recognize)
+}
+
+pub(super) fn recognize(query: &Query, aliases: &[String]) -> Result<Option<AsofJoinQuery>> {
     if !matches!(query.visit(&mut Find), ControlFlow::Break(())) {
         return Ok(None);
     }
@@ -120,12 +113,7 @@ fn validate_shape(query: &Query, select: &Select) -> Result<()> {
     }
     let mut shape = query.clone();
     let seed = crate::expression::parse_select_query("SELECT * FROM input")?;
-    let DFStatement::Statement(seed) = seed.statement() else {
-        unreachable!()
-    };
-    let Statement::Query(seed) = seed.as_ref() else {
-        unreachable!()
-    };
+    let seed = super::query(&seed).expect("SELECT seed");
     let SetExpr::Select(clean) = shape.body.as_mut() else {
         unreachable!()
     };

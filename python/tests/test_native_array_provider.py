@@ -135,6 +135,7 @@ def test_capability_schema_five_preserves_fixed_port_defaults() -> None:
         "native_packed_rank2",
         "native_matmul",
         "native_axis_reduction",
+        "native_table_static_rhs",
     ),
 )
 def test_native_capability_rules_use_closed_versioned_identities(name: str) -> None:

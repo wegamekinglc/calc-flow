@@ -120,8 +120,14 @@ def _record(benchmark: NativeBenchmarkFixture, case: NativeCase) -> None:
         output_rows=output_rows,
         backend="native",
     )
+    # The v1 fingerprint includes the historical "fresh-per-call" label.
+    # Describe runtime reuse separately so existing samples stay comparable.
+    context = {}
+    if case.scope in ("native-array-collect-v1", "native-table-bridge-collect-v1"):
+        context["planning_context"] = "shared-runtime-cache-eligible"
     benchmark.extra_info = {
         **benchmark.extra_info,
+        **context,
         "scope": case.scope,
         "native_binary_sha256": _native_sha256(),
     }
