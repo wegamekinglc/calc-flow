@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import shutil
@@ -41,6 +40,7 @@ from scripts.benchmark_suite.rust_provenance import (
 )
 from scripts.benchmark_suite.sql_stream import sql_stream_rows
 from scripts.benchmark_suite.window_groups import window_groups_rows
+from scripts.toolkit import sha256_file, write_json
 from scripts.verify_sql_datafusion_performance import verify_report
 from scripts.write_criterion_provenance import build_provenance
 
@@ -75,20 +75,64 @@ def clear_stale_product_library(shared: Path) -> None:
             stale.unlink()
 
 
-async def build_binaries(
-    source: Path, output: Path, shared: Path, *, targets: tuple[str, ...] | None = None
-) -> dict:
-    targets = targets if targets is not None else bench_targets(source)
+def _bench_features(source: Path) -> dict[str, list[str]]:
     manifest_path = source / "crates/calc-flow/Cargo.toml"
     manifest = (
         tomllib.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest_path.is_file()
         else {}
     )
-    target_features = {
+    return {
         entry["name"]: entry.get("required-features", [])
         for entry in manifest.get("bench", [])
     }
+
+
+def _bench_command(target: str, features: list[str]) -> list[str]:
+    feature_args = ["--features", ",".join(features)] if features else []
+    # Loop alignment was added to stabilize a since-retired sub-nanosecond
+    # core getter benchmark. Removing it would shift every core timing, so
+    # it stays until a measured change retires it. Align only the bench
+    # target's loops; cargo rustc passes the extra codegen flag to that
+    # target, not its deps.
+    return (
+        [
+            "cargo",
+            "rustc",
+            "--locked",
+            "--profile",
+            "bench",
+            "-p",
+            "calc-flow",
+            *feature_args,
+            "--bench",
+            target,
+            "--message-format=json",
+            "--",
+            "-C",
+            "llvm-args=--align-loops=64",
+        ]
+        if target == "core"
+        else [
+            "cargo",
+            "bench",
+            "--locked",
+            "-p",
+            "calc-flow",
+            *feature_args,
+            "--bench",
+            target,
+            "--no-run",
+            "--message-format=json",
+        ]
+    )
+
+
+async def build_binaries(
+    source: Path, output: Path, shared: Path, *, targets: tuple[str, ...] | None = None
+) -> dict:
+    targets = targets if targets is not None else bench_targets(source)
+    target_features = _bench_features(source)
     clear_stale_product_library(shared)
     environment = {
         **child_environment(),
@@ -98,46 +142,9 @@ async def build_binaries(
     }
     binaries = {}
     for target in targets:
-        features = target_features.get(target, [])
-        feature_args = ["--features", ",".join(features)] if features else []
+        argv = _bench_command(target, target_features.get(target, []))
         log = output / f"build-{target}.jsonl"
         clear_stale_bench_binary(shared, target)
-        # Loop alignment was added to stabilize a since-retired sub-nanosecond
-        # core getter benchmark. Removing it would shift every core timing, so
-        # it stays until a measured change retires it. Align only the bench
-        # target's loops; cargo rustc passes the extra codegen flag to that
-        # target, not its deps.
-        argv = (
-            [
-                "cargo",
-                "rustc",
-                "--locked",
-                "--profile",
-                "bench",
-                "-p",
-                "calc-flow",
-                *feature_args,
-                "--bench",
-                target,
-                "--message-format=json",
-                "--",
-                "-C",
-                "llvm-args=--align-loops=64",
-            ]
-            if target == "core"
-            else [
-                "cargo",
-                "bench",
-                "--locked",
-                "-p",
-                "calc-flow",
-                *feature_args,
-                "--bench",
-                target,
-                "--no-run",
-                "--message-format=json",
-            ]
-        )
         with common_harness(source, output, target) as build_source:
             await command(
                 argv,
@@ -488,13 +495,77 @@ def _rust_provenance(roots: dict, output: Path) -> dict:
     return identities
 
 
-async def measure_rust(shard: dict, releases: dict, roots: dict, output: Path) -> dict:
-    shared = ROOT / "target/benchmark-rust-build"
-    binaries = {
-        side: await build_binaries(source, output / side, shared)
-        for side, source in roots.items()
+def _build_manifest(side: str, source: Path, directory: Path, identity: dict) -> dict:
+    """Bind artifacts to the inputs and Cargo evidence the runner rechecks."""
+    features = _bench_features(source)
+    overlays = identity.get("measured_harnesses", {})
+    files = []
+    for target in bench_targets(source):
+        log = directory / f"build-{target}.jsonl"
+        command_file = log.with_suffix(".command.json")
+        record = read_json(command_file)
+        if (
+            record.get("exit_code") != 0
+            or record.get("argv") != _bench_command(target, features[target])
+            or record.get("cwd")
+            != overlays.get(target, {}).get("build_source", str(source))
+        ):
+            raise ValueError(f"unexpected Rust build command for {side}/{target}")
+        _compiled_executable(log, target)
+        files.extend([target, log.name, command_file.name])
+        if target in overlays:
+            files.append(f"build-{target}.harness.json")
+    if {path.name for path in directory.iterdir()} - {"build.json"} != set(
+        files
+    ) or any((directory / name).is_symlink() for name in files):
+        raise ValueError(f"incomplete or unexpected Rust artifacts for {side}")
+    return {
+        "side": side,
+        "git_sha": identity["git_sha"],
+        "harness_sha256": harness_sha256(),
+        "workload_fingerprint": identity["workload_fingerprint"],
+        "dependency_identity": identity["dependency_identity"],
+        "compiled_dependency_fingerprint": identity["compiled_dependency_fingerprint"],
+        "sha256": {name: sha256_file(directory / name) for name in files},
     }
+
+
+async def build_rust_side(side: str, source: Path, output: Path) -> None:
+    directory = output / side
+    directory.mkdir(parents=True)
+    await build_binaries(source, directory, ROOT / "target/benchmark-rust-build" / side)
+    identity = _rust_provenance({side: source}, output)[side]
+    write_json(
+        directory / "build.json", _build_manifest(side, source, directory, identity)
+    )
+
+
+def load_rust_side(side: str, source: Path, directory: Path, identity: dict) -> dict:
+    expected = _build_manifest(side, source, directory, identity)
+    if read_json(directory / "build.json") != expected:
+        raise ValueError(f"Rust build provenance or file hash mismatch for {side}")
+    binaries = {name: directory / name for name in bench_targets(source)}
+    # Artifact downloads discard execute bits. Restore only verified bench files.
+    for binary in binaries.values():
+        binary.chmod(0o700)
+    return binaries
+
+
+async def measure_rust(
+    shard: dict, releases: dict, roots: dict, output: Path, *, prebuilt: bool = False
+) -> dict:
+    if not prebuilt:
+        shared = ROOT / "target/benchmark-rust-build"
+        binaries = {
+            side: await build_binaries(source, output / side, shared)
+            for side, source in roots.items()
+        }
     provenance = _rust_provenance(roots, output)
+    if prebuilt:
+        binaries = {
+            side: load_rust_side(side, source, output / side, provenance[side])
+            for side, source in roots.items()
+        }
     if set(binaries["baseline"]) - set(binaries["candidate"]):
         raise ValueError(
             "Rust benchmark targets removed; an explicit migration is required"
@@ -594,10 +665,7 @@ async def _allocation_reports(binaries: dict, roots: dict, output: Path) -> dict
 
 def _binary_hashes(binaries: dict) -> dict:
     return {
-        side: {
-            name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for name, path in values.items()
-        }
+        side: {name: sha256_file(path) for name, path in values.items()}
         for side, values in binaries.items()
     }
 

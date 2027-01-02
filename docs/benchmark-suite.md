@@ -127,12 +127,19 @@ drops a successful manifest response and independently reads the committed
 part versions. The multipart profile checks recovery after a lost completion
 response and archives the XML response from an unrelated upload.
 
-The 10M-row engine and Rust shards each have a 360-minute job budget. Other
-measurement shards have 180 minutes. These budgets include dependency setup,
-measurements and artifact retention. The Rust budget covers cold builds and
-four measured blocks, including observed multi-minute host stalls. All engine
-tiers retain the complete case inventory, two rounds of ten samples and the +5%
-regression gate.
+The 10M-row engine and Rust measurements each have a 360-minute job budget.
+Other measurement shards have 180 minutes. These budgets include dependency
+setup, measurements and artifact retention. All engine tiers retain the complete
+case inventory, two rounds of ten samples and the +5% regression gate.
+
+After ref resolution, two independent runners compile the Rust targets in
+parallel with the release wheels. Each side uses a separate Cargo target
+directory and has up to 360 minutes. Only the Rust measurement waits for
+both builds. Its runner checks the same attempt's manifest digests, source
+revisions, sealed wheels, common harness, toolchain, Cargo commands, compiled
+dependencies and binary hashes before running the four ABBA blocks and
+allocation checks serially. Missing or inconsistent artifacts fail the shard.
+The other 22 shards can start as soon as the wheels are ready.
 
 The scheduled Kafka wire-format profile compares the same compiled streaming
 job over equivalent JSON and Confluent-wire Avro records. An independent
@@ -1051,6 +1058,12 @@ A second table places every supported engine implementation side by side. No top
 filtering is applied. Build, measurement and summary artifacts retain raw
 JSON/JSONL samples, original runner formats, stdout/stderr, release/native and
 harness hashes, exact source refs and environment identities for 30 days.
+
+Each Rust build archives its available JSON, JSONL and log files for 30 days
+under `benchmark-rust-evidence-<side>-<run>-<attempt>`, even if a compile
+failure skips measurement. The one-day transfer artifact carries the binaries.
+The summary reads only `benchmark-suite-*` results, so build evidence cannot
+stand in for a missing Rust measurement.
 
 The Markdown report lists confirmed performance regressions and evidence errors
 under separate headings. In the consolidated `summary.json`, `regressions`

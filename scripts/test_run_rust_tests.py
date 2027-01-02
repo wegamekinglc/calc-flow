@@ -348,6 +348,28 @@ if arguments[:3] == ["test", "-p", "calc-flow-python"]:
             self.assertEqual(result.returncode, 2)
             self.assertIn("argument --lib-skip: must not be empty", result.stderr)
 
+    def test_windows_groups_partition_both_phases_and_propagate_failure(self):
+        for phase in ((), ("--no-run",)):
+            calls = []
+            for group in ("all", "core", "bindings"):
+                with (
+                    self.subTest(group=group, phase=phase),
+                    tempfile.TemporaryDirectory() as raw,
+                ):
+                    cargo, log, tests = self._fake_cargo(Path(raw))
+                    args = () if group == "all" else ("--group", group)
+                    result = self._run_harness(cargo, log, *phase, *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls.append(log.read_text(encoding="utf-8").splitlines())
+                    self.assertEqual(tests.exists(), not phase and group != "core")
+                    log.write_text("")
+                    failure = self._run_harness(
+                        cargo, log, *phase, *args, environment={"FAKE_CARGO_EXIT": "17"}
+                    )
+                    self.assertEqual(failure.returncode, 17, failure.stderr)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0], calls[1] + calls[2])
+
     def test_no_run_compiles_the_same_matrix_without_executing_tests(self) -> None:
         with (
             tempfile.TemporaryDirectory() as run_directory,
@@ -668,7 +690,19 @@ class WindowsCheckpointSoakIsolationTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 45", compile_step)
         self.assertIn("run: python scripts/run_rust_tests.py --no-run", compile_step)
         self.assertIn("timeout-minutes: 30", run_step)
-        self.assertIn("--python-stress-runs 1", run_step)
+        self.assertIn("--group core", compile_step)
+        self.assertIn("--group core", run_step)
+        workflow = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
+        bindings = workflow.split("  rust-bindings:\n", 1)[1].split(
+            "  rust-tests:\n", 1
+        )[0]
+        self.assertIn("--no-run --group bindings", bindings)
+        self.assertIn("--group bindings --python-stress-runs 1", bindings)
+        self.assertIn("timeout-minutes: 45", bindings)
+        self.assertIn("timeout-minutes: 30", bindings)
+        gate = workflow.split("  windows-gate:\n", 1)[1]
+        self.assertIn("needs.rust-bindings.result", gate)
+        self.assertIn('test "$RUST_BINDINGS_RESULT" = success', gate)
         self.assertNotIn("--no-run", run_step)
 
     def test_windows_runs_every_deferred_checkpoint_regression_serially(self) -> None:

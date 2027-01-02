@@ -176,6 +176,12 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run the Rust matrix with the PyO3 lib test isolated and bounded."
     )
+    parser.add_argument(
+        "--group",
+        choices=("all", "core", "bindings"),
+        default="all",
+        help="run the full matrix, just calc-flow, or the connectors and PyO3 tests",
+    )
     parser.add_argument("--cargo", default="cargo", help=argparse.SUPPRESS)
     parser.add_argument(
         "--no-run",
@@ -209,6 +215,7 @@ def _run_cargo_tests(
     *,
     no_run: bool,
     lib_skip: Sequence[str] | None,
+    group: str,
 ) -> int:
     compile_arguments = ["--no-run"] if no_run else []
     skip_arguments = (
@@ -216,8 +223,8 @@ def _run_cargo_tests(
         if lib_skip and not no_run
         else []
     )
-    commands = (
-        [
+    commands = {
+        "core": [
             "-p",
             "calc-flow",
             "--lib",
@@ -227,14 +234,16 @@ def _run_cargo_tests(
             "--all-features",
             *skip_arguments,
         ],
-        [
+        "bindings": [
             "--locked",
             "-p",
             "calc-flow-connectors",
             "--all-features",
         ],
-    )
-    for command in commands:
+    }
+    for name, command in commands.items():
+        if group not in ("all", name):
+            continue
         status = _run([cargo, "test", *command, *compile_arguments])
         if status != 0:
             return status
@@ -247,8 +256,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         options.cargo,
         no_run=options.no_run,
         lib_skip=options.lib_skip,
+        group=options.group,
     )
-    if cargo_status != 0:
+    if cargo_status != 0 or options.group == "core":
         return cargo_status
 
     compile_status, python_executable = _compile_python_test(options.cargo)

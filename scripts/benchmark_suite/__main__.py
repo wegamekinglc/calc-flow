@@ -28,6 +28,10 @@ def parse_args() -> argparse.Namespace:
     build = commands.add_parser("build")
     build.add_argument("--source", type=Path, required=True)
     build.add_argument("--output", type=Path, required=True)
+    rust = commands.add_parser("build-rust")
+    rust.add_argument("--side", choices=("baseline", "candidate"), required=True)
+    rust.add_argument("--source", type=Path, required=True)
+    rust.add_argument("--output", type=Path, required=True)
     worker = commands.add_parser("worker")
     worker.add_argument("--root", type=Path, required=True)
     run = commands.add_parser("run")
@@ -35,6 +39,7 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--baseline", type=Path, required=True)
     run.add_argument("--candidate", type=Path, required=True)
     run.add_argument("--baseline-source", type=Path)
+    run.add_argument("--prebuilt-rust", action="store_true")
     run.add_argument("--output", type=Path, required=True)
     connectors = commands.add_parser("connectors")
     connectors.add_argument("--baseline-sha", required=True)
@@ -59,6 +64,8 @@ async def run_shard(args: argparse.Namespace) -> int:
     shard = get_shard(args.shard)
     if shard["family"] == CONNECTOR_FAMILY:
         raise ValueError("use the connectors command with its dedicated services")
+    if args.prebuilt_rust and shard["family"] != "rust":
+        raise ValueError("only the Rust shard accepts prebuilt benches")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {
@@ -79,7 +86,13 @@ async def run_shard(args: argparse.Namespace) -> int:
         else:
             from scripts.benchmark_suite.legacy import measure_legacy
 
-            report = await measure_legacy(shard, releases, output, args.baseline_source)
+            report = await measure_legacy(
+                shard,
+                releases,
+                output,
+                args.baseline_source,
+                prebuilt_rust=args.prebuilt_rust,
+            )
     except Exception as error:
         report["errors"].append(f"{type(error).__name__}: {error}")
     (output / "results.json").write_text(
@@ -100,6 +113,16 @@ def main() -> int:
             if args.github_output:
                 with args.github_output.open("a", encoding="utf-8") as output:
                     output.write(f"matrix={matrix}\n")
+                    non_rust = [shard for shard in shards() if shard["id"] != "rust"]
+                    output.write(
+                        "non_rust_matrix=" + json.dumps({"include": non_rust}) + "\n"
+                    )
+        case "build-rust":
+            from scripts.benchmark_suite.rust import build_rust_side
+
+            asyncio.run(
+                build_rust_side(args.side, args.source.resolve(), args.output.resolve())
+            )
         case "build":
             from scripts.benchmark_suite.release import build_release
 

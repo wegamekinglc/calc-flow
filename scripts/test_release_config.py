@@ -676,6 +676,20 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', python_job)
         self.assertIn("uv run pytest", python_job)
 
+    def test_windows_full_pytest_uses_workspace_release_profile(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci-windows.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  python-tests:\n", 1)[1].split("  clippy:\n", 1)[0]
+        self.assertIn("run: uv sync --extra dev", job)
+        self.assertIn(
+            "uv run pytest -q -n auto --dist load -p no:benchmark python/tests",
+            " ".join(job.split()),
+        )
+        self.assertNotIn("CARGO_PROFILE_RELEASE_", workflow.split("jobs:", 1)[0] + job)
+        self.assertNotIn("--profile", job)
+        self.assertIn("MATURIN_PEP517_ARGS: --locked --timings", job)
+
     def test_sum_tool_tests_run_after_installing_dev_dependencies(self) -> None:
         workflow = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
         lint = workflow.split("  lint-and-test:\n", 1)[1].split("  package:\n", 1)[0]

@@ -487,7 +487,12 @@ async def observe_workers(
 
 
 async def measure_legacy(
-    shard: dict, releases: dict, output: Path, baseline: Path | None
+    shard: dict,
+    releases: dict,
+    output: Path,
+    baseline: Path | None,
+    *,
+    prebuilt_rust: bool = False,
 ) -> dict:
     if baseline is None:
         raise ValueError("legacy comparison requires a baseline source checkout")
@@ -496,7 +501,9 @@ async def measure_legacy(
     if shard["family"] == "rust":
         from scripts.benchmark_suite.rust import measure_rust
 
-        return await measure_rust(shard, releases, roots, output)
+        return await measure_rust(
+            shard, releases, roots, output, prebuilt=prebuilt_rust
+        )
     sites = await _setup(releases, output)
     environment = await observe_workers(sites, releases, roots, output)
     blocks = {"baseline": [], "candidate": []}

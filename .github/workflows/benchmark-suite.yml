@@ -147,7 +147,7 @@ jobs:
       baseline_kind: ${{ steps.refs.outputs.baseline_kind }}
       baseline_ref: ${{ steps.refs.outputs.baseline_ref }}
       rust_base: ${{ steps.refs.outputs.rust_base }}
-      matrix: ${{ steps.catalog.outputs.matrix }}
+      matrix: ${{ steps.catalog.outputs.non_rust_matrix }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -178,6 +178,7 @@ jobs:
           scripts.test_benchmark_diagnostics
           scripts.test_benchmark_refs
           scripts.test_benchmark_rust
+          scripts.test_benchmark_rust_build
           scripts.test_benchmark_rust_harness
           scripts.test_benchmark_rust_provenance
           scripts.test_benchmark_rust_migrations
@@ -647,15 +648,151 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  rust-build:
+    name: Compile Rust benchmarks (${{ matrix.side }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      baseline: ${{ steps.manifest.outputs.baseline }}
+      candidate: ${{ steps.manifest.outputs.candidate }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [baseline, candidate]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+          fetch-depth: 0
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        if: matrix.side == 'baseline'
+        with:
+          ref: ${{ needs.prepare.outputs.rust_base }}
+          path: target/base
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: ${{ matrix.side == 'baseline' && 'target/base -> ../benchmark-rust-build/baseline' || '. -> target/benchmark-rust-build/candidate' }}
+          key: complete-benchmark-${{ matrix.side }}-${{ hashFiles('Cargo.lock', 'target/base/Cargo.lock', 'scripts/benchmark_suite/rust*.py') }}
+          cache-workspace-crates: false
+      - name: Compile all targets and seal binaries with Cargo evidence
+        env:
+          SIDE: ${{ matrix.side }}
+          SOURCE: ${{ matrix.side == 'baseline' && 'target/base' || '.' }}
+        run: >-
+          python -m scripts.benchmark_suite build-rust
+          --side "$SIDE" --source "$SOURCE" --output target/benchmark-results
+      - name: Publish each manifest digest separately from its files
+        id: manifest
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          digest="$(sha256sum "target/benchmark-results/$SIDE/build.json" | cut -d ' ' -f1)"
+          echo "$SIDE=$digest" >> "$GITHUB_OUTPUT"
+      - name: Transfer this attempt's binaries and build evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-rust-build-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/${{ matrix.side }}
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain Rust build evidence even when measurement is skipped
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-rust-evidence-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/benchmark-results/${{ matrix.side }}/**/*.json
+            target/benchmark-results/${{ matrix.side }}/**/*.jsonl
+            target/benchmark-results/${{ matrix.side }}/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+  rust:
+    name: Benchmark rust
+    needs: [prepare, build, rust-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+          fetch-depth: 0
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.rust_base }}
+          path: target/base
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Install locked benchmark dependencies
+        run: |
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-release-rust-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/releases/baseline
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/releases/candidate
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-rust-build-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/baseline
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-rust-build-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/candidate
+      - name: Record benchmark CPU topology
+        run: |
+          mkdir -p target/benchmark-results
+          lscpu --json > target/benchmark-results/host-cpu.json
+      - name: Verify both manifests against the build jobs
+        env:
+          BASELINE: ${{ needs.rust-build.outputs.baseline }}
+          CANDIDATE: ${{ needs.rust-build.outputs.candidate }}
+        working-directory: target/benchmark-results
+        run: |
+          printf '%s  baseline/build.json\n%s  candidate/build.json\n' \
+            "$BASELINE" "$CANDIDATE" | sha256sum --check --strict
+      - name: Verify builds and run four blocks and allocation checks on one runner
+        run: >-
+          target/benchmark-venv/bin/python -m scripts.benchmark_suite run
+          --shard rust --prebuilt-rust
+          --baseline target/releases/baseline/release.json
+          --candidate target/releases/candidate/release.json
+          --baseline-source target/base --output target/benchmark-results
+      - name: Retain every measured result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-suite-rust-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/benchmark-results/**/*.json
+            target/benchmark-results/**/*.jsonl
+            target/benchmark-results/**/*.log
+            target/benchmark-results/**/*.md
+          if-no-files-found: error
+          retention-days: 30
+
   suite:
     name: Benchmark ${{ matrix.id }}
     needs: [prepare, build]
     runs-on: ubuntu-latest
     # The complete 10M engine inventory needs six hours with paired 1T/4T cases.
-    # Rust also needs six hours for cold builds and four measured blocks; measured
-    # multi-minute host stalls exhausted the former four-hour budget.
     # Include dependency setup and artifact retention in those job budgets.
-    timeout-minutes: ${{ matrix.id == 'engines-10000000' && 360 || matrix.id == 'rust' && 360 || 180 }}
+    timeout-minutes: ${{ matrix.id == 'engines-10000000' && 360 || 180 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -666,9 +803,9 @@ jobs:
           fetch-depth: 0
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          # Rust and cross-section order use the first-parent baseline unless
+          # Cross-section order uses the first-parent baseline unless
           # the caller supplied an explicit SHA.
-          ref: ${{ (matrix.family == 'rust' || matrix.family == 'cross-section-order') && needs.prepare.outputs.rust_base || needs.prepare.outputs.base }}
+          ref: ${{ matrix.family == 'cross-section-order' && needs.prepare.outputs.rust_base || needs.prepare.outputs.base }}
           path: target/base
           fetch-depth: 0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -676,12 +813,7 @@ jobs:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-        if: matrix.family == 'rust' || matrix.family == 'connectors'
-      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
-        if: matrix.family == 'rust'
-        with:
-          workspaces: . -> target/benchmark-rust-build
-          key: complete-benchmark-rust
+        if: matrix.family == 'connectors'
       - name: Install locked benchmark dependencies
         run: |
           uv venv target/benchmark-venv
@@ -704,12 +836,12 @@ jobs:
           uv pip install --python target/finance-python-venv/bin/python \
             --no-build-isolation --no-deps target/third-party/finance-python
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: matrix.family != 'rust' && matrix.family != 'cross-section-order'
+        if: matrix.family != 'cross-section-order'
         with:
           name: benchmark-release-baseline-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/releases/baseline
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: matrix.family == 'rust' || matrix.family == 'cross-section-order'
+        if: matrix.family == 'cross-section-order'
         with:
           name: benchmark-release-rust-baseline-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/releases/baseline
@@ -1822,7 +1954,7 @@ jobs:
   summary:
     name: Complete benchmark tables and regression gate
     if: always()
-    needs: [prepare, build, suite]
+    needs: [prepare, build, suite, rust]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
